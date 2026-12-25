@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #pragma once
 // Progress lines for the startup load, one per line on stderr:
 //

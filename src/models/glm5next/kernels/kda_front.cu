@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/glm5next/kernels/kda_front.cu - see kda_front.hpp: the KDA front for one token (conv+SiLU, q/k L2 norm,
 // the per-channel decay and beta).
 //
@@ -8,7 +10,7 @@
 // hc <= 1024 (the model's is 128).
 #include "models/glm5next/kernels/kda_front.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 namespace basalt::models::glm5next {
 namespace {
@@ -57,8 +59,8 @@ __global__ void kda_front_kernel(const float* __restrict__ x, size_t x_stride, c
     float sq = y[0] * y[0], sk = y[1] * y[1];
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        sq += __shfl_down_sync(0xffffffffu, sq, o);
-        sk += __shfl_down_sync(0xffffffffu, sk, o);
+        sq += w32_shfl_down(0xffffffffu, sq, o);
+        sk += w32_shfl_down(0xffffffffu, sk, o);
     }
     __shared__ float ssum_q[32], ssum_k[32], snorm_q, snorm_k;
     const int lane = ch & 31, warp = ch >> 5;
@@ -101,14 +103,14 @@ __global__ void kda_front_kernel(const float* __restrict__ x, size_t x_stride, c
 
 void kda_front(const float* x, size_t x_stride, const float* hist, const float* conv, const float* a, const float* dt,
                const float* a_neg, const float* b_raw, float* qn, float* kn, float* vout, float* g, float* beta,
-               int n_heads, int hc, cudaStream_t stream) {
+               int n_heads, int hc, hipStream_t stream) {
     if (n_heads <= 0 || hc <= 0 || hc > 1024) return;
     kda_front_kernel<<<n_heads, hc, 0, stream>>>(x, x_stride, hist, conv, a, dt, a_neg, b_raw, qn, kn, vout, g, beta,
                                                  hc, FrontStrides{});
 }
 
 void kda_front_rows(const float* ext, const float* conv, const float* a, const float* dt, const float* a_neg,
-                    const float* b_raw, float* fronts, int rows, int n_heads, int hc, cudaStream_t stream) {
+                    const float* b_raw, float* fronts, int rows, int n_heads, int hc, hipStream_t stream) {
     if (rows <= 0 || n_heads <= 0 || hc <= 0 || hc > 1024) return;
     const size_t n = (size_t) n_heads * hc, row = 3 * n, front = 4 * n + 2 * (size_t) n_heads;
     FrontStrides tok;

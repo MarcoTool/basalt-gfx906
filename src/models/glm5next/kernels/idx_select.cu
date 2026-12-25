@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/glm5next/kernels/idx_select.cu - see idx_select.hpp: top-K pool selection.
 //
 // One block per token. It finds the K-th highest finite score with a four-pass 8-bit radix select over the order-key
@@ -9,7 +11,7 @@
 // how the block got there.
 #include "models/glm5next/kernels/idx_select.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 
@@ -26,14 +28,14 @@ __device__ __forceinline__ uint32_t order_key(float f) {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
 // Exclusive scan of a 0/1 flag over the block; `total` is the block sum. wsum >= 32 ints.
 __device__ int block_scan(int flag, int& total, int* wsum) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
-    const uint32_t b = __ballot_sync(0xffffffffu, flag);
+    const uint32_t b = w32_ballot(0xffffffffu, flag);
     const int rank = __popc(b & ((1u << lane) - 1u));
     __syncthreads();
     if (lane == 0) wsum[warp] = __popc(b);
@@ -160,7 +162,7 @@ __global__ void __launch_bounds__(kThreads) idx_select_kernel(const float* __res
 }  // namespace
 
 void idx_select(const float* scores, int32_t* ids, int32_t* out_n, int n_tokens, int n_pool, int K,
-                cudaStream_t stream) {
+                hipStream_t stream) {
     if (n_tokens <= 0 || n_pool <= 0 || K <= 0 || K > kIdxTopkMax) return;
     idx_select_kernel<<<n_tokens, kThreads, 0, stream>>>(scores, n_pool, K, ids, out_n);
 }

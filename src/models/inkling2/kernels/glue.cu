@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/glue.cu - Inkling 2's fused glue for a decode window: the block-residual mixes with the norm
 // and the q8_1 rounding of the products' inputs, the loop controllers (down, up, blend, norm and rounding), the attention
 // preparation a key/value head a block, and the attention output's convolution with the residual and the MLP's mix
@@ -14,10 +16,10 @@
 #include "basalt/models/inkling2/kernels.hpp"
 #include "prep.cuh"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <cmath>
 #include <stdexcept>
@@ -42,13 +44,13 @@ struct Q81 {
 static_assert(sizeof(Q81) == 36, "a q8_1 block is 36 bytes");
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + hipGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
@@ -60,15 +62,15 @@ __device__ __forceinline__ float warp_totals12(const float (&p)[12], int lane) {
     const bool b4 = lane & 16, b3 = lane & 8, b2 = lane & 4, b1 = lane & 2;
     float q[6], r[3];
 #pragma unroll
-    for (int k = 0; k < 6; ++k) q[k] = (b4 ? p[6 + k] : p[k]) + __shfl_xor_sync(0xffffffffu, b4 ? p[k] : p[6 + k], 16);
+    for (int k = 0; k < 6; ++k) q[k] = (b4 ? p[6 + k] : p[k]) + w32_shfl_xor(0xffffffffu, b4 ? p[k] : p[6 + k], 16);
 #pragma unroll
-    for (int k = 0; k < 3; ++k) r[k] = (b3 ? q[3 + k] : q[k]) + __shfl_xor_sync(0xffffffffu, b3 ? q[k] : q[3 + k], 8);
+    for (int k = 0; k < 3; ++k) r[k] = (b3 ? q[3 + k] : q[k]) + w32_shfl_xor(0xffffffffu, b3 ? q[k] : q[3 + k], 8);
     // lanes 4 apart: the side with b2 clear goes on with values 0 and 1 of its three, the other side with value 2
-    const float g1 = __shfl_xor_sync(0xffffffffu, b2 ? r[0] : r[2], 4), g2 = __shfl_xor_sync(0xffffffffu, r[1], 4);
+    const float g1 = w32_shfl_xor(0xffffffffu, b2 ? r[0] : r[2], 4), g2 = w32_shfl_xor(0xffffffffu, r[1], 4);
     const float t0 = (b2 ? r[2] : r[0]) + g1, t1 = r[1] + g2;
     // lanes 2 apart: with b2 clear each side goes on with value b1 of its two
-    const float u = (b2 || !b1 ? t0 : t1) + __shfl_xor_sync(0xffffffffu, b2 || b1 ? t0 : t1, 2);
-    return u + __shfl_xor_sync(0xffffffffu, u, 1);
+    const float u = (b2 || !b1 ? t0 : t1) + w32_shfl_xor(0xffffffffu, b2 || b1 ? t0 : t1, 2);
+    return u + w32_shfl_xor(0xffffffffu, u, 1);
 }
 
 // The q8_1 blocks w, w + 24 and w + 48 of a row (warp w: lane l holds value l of each, y[k] for block w + 24 k): each
@@ -81,22 +83,22 @@ __device__ __forceinline__ void q8_store3(const float (&y)[kPer], Q81* row, int 
     float a[3];
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
-        const float o = __shfl_xor_sync(0xffffffffu, b4 ? y[k] : fabsf(y[k]), 16);
+        const float o = w32_shfl_xor(0xffffffffu, b4 ? y[k] : fabsf(y[k]), 16);
         a[k] = b4 ? fmaxf(fabsf(y[k]), o) : y[k] + o;
     }
     // lanes 8 apart: the side with b3 clear goes on with blocks 0 and 1, the other side with block 2
-    const float g1 = __shfl_xor_sync(0xffffffffu, b3 ? a[0] : a[2], 8), g2 = __shfl_xor_sync(0xffffffffu, a[1], 8);
+    const float g1 = w32_shfl_xor(0xffffffffu, b3 ? a[0] : a[2], 8), g2 = w32_shfl_xor(0xffffffffu, a[1], 8);
     const float s0 = b3 ? a[2] : a[0];
     const float t0 = b4 ? fmaxf(s0, g1) : s0 + g1, t1 = b4 ? fmaxf(a[1], g2) : a[1] + g2;
     // lanes 4 apart: with b3 clear each side goes on with block b2 of its two
-    const float k3 = b3 || !b2 ? t0 : t1, o3 = __shfl_xor_sync(0xffffffffu, b3 || b2 ? t0 : t1, 4);
+    const float k3 = b3 || !b2 ? t0 : t1, o3 = w32_shfl_xor(0xffffffffu, b3 || b2 ? t0 : t1, 4);
     float u = b4 ? fmaxf(k3, o3) : k3 + o3;
-    const float o4 = __shfl_xor_sync(0xffffffffu, u, 2);
+    const float o4 = w32_shfl_xor(0xffffffffu, u, 2);
     u = b4 ? fmaxf(u, o4) : u + o4;
-    const float o5 = __shfl_xor_sync(0xffffffffu, u, 1);
+    const float o5 = w32_shfl_xor(0xffffffffu, u, 1);
     u = b4 ? fmaxf(u, o5) : u + o5;
     // block k's amax at lane 16 + 4 k (k < 2) or 24, its sum at lane 4 k or 8
-    const float amax[3] = {__shfl_sync(0xffffffffu, u, 16), __shfl_sync(0xffffffffu, u, 20), __shfl_sync(0xffffffffu, u, 24)};
+    const float amax[3] = {w32_shfl(0xffffffffu, u, 16), w32_shfl(0xffffffffu, u, 20), w32_shfl(0xffffffffu, u, 24)};
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
         const float d = bk::q8_1_finite(amax[k] / 127.0f);
@@ -142,18 +144,18 @@ __device__ __forceinline__ void mix_rows(const float (&v)[kMaxMix][kPer], int n,
         // lane i (< n) takes state i: its norm and score, then the softmax over the lanes (the maximum is exact in any
         // order; the sum in state order)
         const int i2 = 2 * (lane % kMaxMix);
-        const float ii = __shfl_sync(0xffffffffu, inv_l, i2), dot = __shfl_sync(0xffffffffu, s, i2 + 1);
+        const float ii = w32_shfl(0xffffffffu, inv_l, i2), dot = w32_shfl(0xffffffffu, s, i2 + 1);
         const bool mine = lane < n;
         const float inv = mine ? ii : 0.f;
         const float sc = mine ? dot * inv * rsqrtf((float) kWidth) : -INFINITY;
         float m = sc;
 #pragma unroll
-        for (int o = 4; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));   // lanes 0..7: states, then -inf
-        m = __shfl_sync(0xffffffffu, m, 0);
+        for (int o = 4; o; o >>= 1) m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, o));   // lanes 0..7: states, then -inf
+        m = w32_shfl(0xffffffffu, m, 0);
         const float e = mine ? expf(sc - m) : 0.f;
         float den = 0.f;
 #pragma unroll
-        for (int i = 0; i < kMaxMix; ++i) den += __shfl_sync(0xffffffffu, e, i);
+        for (int i = 0; i < kMaxMix; ++i) den += w32_shfl(0xffffffffu, e, i);
         if (lane < kMaxMix) {
             hand[lane] = e / den;
             hand[kMaxMix + lane] = inv;
@@ -411,7 +413,7 @@ __device__ __forceinline__ void butterfly_halve(float (&v)[N], int lane) {
     for (int i = 0; i < L / 2; ++i) {
         const float lo = v[i], hi = v[i + L / 2];
         const float send = up ? lo : hi, keep = up ? hi : lo;
-        v[i] = keep + __shfl_xor_sync(0xffffffffu, send, M);
+        v[i] = keep + w32_shfl_xor(0xffffffffu, send, M);
     }
 }
 
@@ -476,7 +478,7 @@ __global__ void __launch_bounds__(kDownWarps * 32) ctrl_down_wide_kernel(CtrlArg
             butterfly_halve<RMAX * V / 4, 4>(v, lane);
             butterfly_halve<RMAX * V / 8, 2>(v, lane);
 #pragma unroll
-            for (int i = 0; i < V; ++i) v[i] += __shfl_xor_sync(0xffffffffu, v[i], 1);
+            for (int i = 0; i < V; ++i) v[i] += w32_shfl_xor(0xffffffffu, v[i], 1);
             if (!(lane & 1)) {
                 const int t = (lane & 16 ? 8 : 0) + (lane & 8 ? 4 : 0) + (lane & 4 ? 2 : 0) + (lane & 2 ? 1 : 0);
 #pragma unroll
@@ -626,12 +628,12 @@ __global__ void __launch_bounds__(256) ctrl_up_kernel(CtrlArgs a, int rows_all) 
     for (int t = 0; t < kDecodeRows; ++t) {
         if (t >= rows) break;
         float vg = acc_g[t], vf = acc_f[t];
-        vg += __shfl_xor_sync(0xffffffffu, vg, 1);
-        vf += __shfl_xor_sync(0xffffffffu, vf, 1);
-        vg += __shfl_xor_sync(0xffffffffu, vg, 2);
-        vf += __shfl_xor_sync(0xffffffffu, vf, 2);
-        vg += __shfl_xor_sync(0xffffffffu, vg, 4);
-        vf += __shfl_xor_sync(0xffffffffu, vf, 4);
+        vg += w32_shfl_xor(0xffffffffu, vg, 1);
+        vf += w32_shfl_xor(0xffffffffu, vf, 1);
+        vg += w32_shfl_xor(0xffffffffu, vg, 2);
+        vf += w32_shfl_xor(0xffffffffu, vf, 2);
+        vg += w32_shfl_xor(0xffffffffu, vg, 4);
+        vf += w32_shfl_xor(0xffffffffu, vf, 4);
         if (part == 0 && row < kWidth) {
             float g, f;
             asm("tanh.approx.f32 %0, %1;" : "=f"(g) : "f"(vg));
@@ -840,7 +842,7 @@ void mix_norm(const MixNorm& a, int n_out, int rows, void* stream) {
     check_rows(rows, "mix_norm");
     if (a.st.n < 1 || a.st.n > kMaxMix || n_out < 1 || (!a.mix_out && n_out > 3))
         throw std::runtime_error("inkling2 mix_norm: states or outputs");
-    bk::launch_pdl(mix_norm_kernel, dim3((unsigned) (rows + (a.kv_k ? 1 : 0)), (unsigned) n_out), dim3(kThreads), 0, (cudaStream_t) stream,
+    bk::launch_pdl(mix_norm_kernel, dim3((unsigned) (rows + (a.kv_k ? 1 : 0)), (unsigned) n_out), dim3(kThreads), 0, (hipStream_t) stream,
                    a);
     check("mix_norm");
 }
@@ -853,7 +855,7 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
     if (rows <= 0) return;
     check_rows(rows, "controllers");
     if (streams < 1 || streams > kMaxStreams || a.rank <= 0 || a.rank % 16) throw std::runtime_error("inkling2 controllers: streams or rank");
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     const unsigned z = (unsigned) ((rows + kDecodeRows - 1) / kDecodeRows);
     const int up_rows = std::min(rows, kDecodeRows);
     // 3-4 rows read their inputs once for 4 outputs (they are 8 rows x 18 KB), 5+ rows once for 2 (twice the blocks, half
@@ -864,9 +866,9 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
         const size_t sm = (size_t) O * kWidth * 4;
         static thread_local int set_dev = -1;
         int dev = 0;
-        cudaGetDevice(&dev);
+        hipGetDevice(&dev);
         if (set_dev != dev) {
-            cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
+            hipFuncSetAttribute(reinterpret_cast<const void*>(k), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
             set_dev = dev;
         }
         if (a.rank % O) throw std::runtime_error("inkling2 controllers: rank");
@@ -886,7 +888,7 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
 void decode_prepare(const AttnPrep& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_rows(rows, "decode_prepare");
-    bk::launch_pdl(prepare_kernel, dim3((unsigned) rows, kKvHeads), dim3(128), 0, (cudaStream_t) stream, a);
+    bk::launch_pdl(prepare_kernel, dim3((unsigned) rows, kKvHeads), dim3(128), 0, (hipStream_t) stream, a);
     check("decode_prepare");
 }
 
@@ -894,7 +896,7 @@ void post_attn(const PostAttn& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_rows(rows, "post_attn");
     if (a.n_blocks + (a.boundary ? 1 : 0) + 1 > kMaxMix) throw std::runtime_error("inkling2 post_attn: blocks");
-    bk::launch_pdl(post_attn_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
+    bk::launch_pdl(post_attn_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (hipStream_t) stream, a);
     check("post_attn");
 }
 

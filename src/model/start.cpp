@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/model/start.cpp - ModelAdapter::start, the start every session model runs (adapter.hpp).  Its own translation unit:
 // only a program that starts a model (and links core, which places the bytes) pulls it in.
 #include "basalt/core/load_progress.hpp"

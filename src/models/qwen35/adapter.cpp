@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture, reads its
 // pack into the shared dense stack and hands out its sessions.
 #include "basalt/models/vram_reserve.hpp"
@@ -21,7 +22,7 @@
 #include "basalt/program/qwen_forms.hpp"
 #include "models/qwen35/meta.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -147,10 +148,10 @@ public:
         model_.reset();
         for (auto& [dev, b] : blocks_) {
             const core::OnDevice on(dev);
-            cudaFree(b.base);
+            hipFree(b.base);
         }
-        if (embd_) cudaFreeHost(embd_);
-        if (experts_dev_) cudaFree(experts_dev_);
+        if (embd_) hipHostFree(embd_);
+        if (experts_dev_) hipFree(experts_dev_);
     }
 
     const model::ModelDesc& desc() const override { return desc_; }
@@ -273,7 +274,7 @@ private:
         // the token embedding stays in page-locked host memory; the kernels read the rows they need
         const TensorInfo* te = need(gg, "token_embd.weight", kTypeBf16, (int64_t) H * g.n_vocab, err);
         if (!te) return false;
-        if (cudaHostAlloc(&embd_, tensor_payload_bytes(*te), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        if (hipHostAlloc(&embd_, tensor_payload_bytes(*te), hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) {
             err = "out of page-locked memory for the token embedding";
             return false;
         }
@@ -286,8 +287,8 @@ private:
             plan_.add(it);   // (the token embedding is host memory: never the stage's)
         }
         void* dev_embd = nullptr;
-        if (cudaHostGetDevicePointer(&dev_embd, embd_, 0) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (hipHostGetDevicePointer(&dev_embd, embd_, 0) != hipSuccess) {
+            (void) hipGetLastError();
             err = "cannot map page-locked memory for the token embedding";
             return false;
         }
@@ -604,8 +605,8 @@ private:
                   std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
             return false;
         }
-        if (cudaMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (hipMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != hipSuccess) {
+            (void) hipGetLastError();
             err = "qwen35moe: out of device memory for " + std::to_string((unsigned long long) ((main_bytes + mtp_bytes) >> 20)) +
                   " MiB of experts";
             return false;
@@ -616,7 +617,7 @@ private:
             it.off = r.offset;
             it.bytes = r.bytes;
             it.dev = experts_dev_ + at;
-            cudaGetDevice(&it.device);
+            hipGetDevice(&it.device);
             plan_.add(it);
         };
         add(srcs.experts, 0);
@@ -724,10 +725,10 @@ private:
         for (const TensorInfo& t : gg.tensors())
             if (on_card(t.name, o, lo, hi)) bytes += weight_bytes(t);
         int dev = 0;
-        cudaGetDevice(&dev);
+        hipGetDevice(&dev);
         Block& b = blocks_[dev];
-        if (cudaMalloc((void**) &b.base, bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (hipMalloc((void**) &b.base, bytes) != hipSuccess) {
+            (void) hipGetLastError();
             blocks_.erase(dev);
             err = "qwen35: out of device memory for " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB of weights on CUDA" +
                   std::to_string(dev);
@@ -739,7 +740,7 @@ private:
     // `bytes` of the current device's block (256-byte aligned)
     void* take(uint64_t bytes, const std::string& name, std::string& err) {
         int dev = 0;
-        cudaGetDevice(&dev);
+        hipGetDevice(&dev);
         const auto it = blocks_.find(dev);
         const uint64_t need = (bytes + 255) & ~(uint64_t) 255;
         if (it == blocks_.end() || it->second.used + need > it->second.size) {
@@ -767,7 +768,7 @@ private:
         it.off = gg.data_start() + t.offset;
         it.bytes = tensor_payload_bytes(t);
         it.dev = dst;
-        cudaGetDevice(&it.device);
+        hipGetDevice(&it.device);
         queue_to_->add(it);
     }
 

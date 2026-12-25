@@ -8,7 +8,7 @@
 // All buffers fp32/int32 device pointers. `stream` may be null (the call then synchronises).
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 
@@ -21,6 +21,6 @@ namespace basalt::models::glm5next {
 constexpr int kIdxTopkMax = 2048;
 
 void idx_select(const float* scores, int32_t* ids, int32_t* out_n, int n_tokens, int n_pool, int K,
-                cudaStream_t stream);
+                hipStream_t stream);
 
 }  // namespace basalt::models::glm5next

@@ -1,8 +1,9 @@
+#include "hip/hip_runtime.h"
 // src/models/ernie55/kernels/dspark_parity.cpp - GPU vs FP64 CPU parity tests for ERNIE-5.5 DSpark kernels.
 #include "basalt/models/ernie55/kernels.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <cmath>
 #include <cstdio>
@@ -34,13 +35,13 @@ void test_mhc_stream_mean() {
     for (float& v : res) v = dist(rng);
 
     float *d_res = nullptr, *d_out = nullptr;
-    cudaMalloc(&d_res, res.size() * sizeof(float));
-    cudaMalloc(&d_out, out.size() * sizeof(float));
-    cudaMemset(d_out, 0, out.size() * sizeof(float));
-    cudaMemcpy(d_res, res.data(), res.size() * sizeof(float), cudaMemcpyHostToDevice);
+    hipMalloc(&d_res, res.size() * sizeof(float));
+    hipMalloc(&d_out, out.size() * sizeof(float));
+    hipMemset(d_out, 0, out.size() * sizeof(float));
+    hipMemcpy(d_res, res.data(), res.size() * sizeof(float), hipMemcpyHostToDevice);
 
     mhc_stream_mean(d_res, T, H, d_out + H, stride, nullptr);   // write into slot 1
-    cudaMemcpy(out.data(), d_out, out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    hipMemcpy(out.data(), d_out, out.size() * sizeof(float), hipMemcpyDeviceToHost);
 
     double max_err = 0.0;
     for (int t = 0; t < T; ++t) {
@@ -51,8 +52,8 @@ void test_mhc_stream_mean() {
             max_err = std::max(max_err, std::abs((double) out[(size_t) t * stride + H + c] - ref));
         }
     }
-    cudaFree(d_res);
-    cudaFree(d_out);
+    hipFree(d_res);
+    hipFree(d_out);
     check_err("mhc_stream_mean", max_err, 1e-6);
 }
 
@@ -74,19 +75,19 @@ void test_dspark_ctx_and_swa_attn() {
 
     float *d_kvin = nullptr, *d_nw = nullptr, *d_q = nullptr, *d_bkv = nullptr, *d_sink = nullptr, *d_out = nullptr;
     uint16_t* d_ring = nullptr;
-    cudaMalloc(&d_kvin, kv_in.size() * sizeof(float));
-    cudaMalloc(&d_nw, norm_w.size() * sizeof(float));
-    cudaMalloc(&d_ring, (size_t) win_cap * head_dim * sizeof(uint16_t));
-    cudaMalloc(&d_q, q.size() * sizeof(float));
-    cudaMalloc(&d_bkv, bkv.size() * sizeof(float));
-    cudaMalloc(&d_sink, sink.size() * sizeof(float));
-    cudaMalloc(&d_out, q.size() * sizeof(float));
+    hipMalloc(&d_kvin, kv_in.size() * sizeof(float));
+    hipMalloc(&d_nw, norm_w.size() * sizeof(float));
+    hipMalloc(&d_ring, (size_t) win_cap * head_dim * sizeof(uint16_t));
+    hipMalloc(&d_q, q.size() * sizeof(float));
+    hipMalloc(&d_bkv, bkv.size() * sizeof(float));
+    hipMalloc(&d_sink, sink.size() * sizeof(float));
+    hipMalloc(&d_out, q.size() * sizeof(float));
 
-    cudaMemcpy(d_kvin, kv_in.data(), kv_in.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_nw, norm_w.data(), norm_w.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_q, q.data(), q.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_bkv, bkv.data(), bkv.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sink, sink.data(), sink.size() * sizeof(float), cudaMemcpyHostToDevice);
+    hipMemcpy(d_kvin, kv_in.data(), kv_in.size() * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_nw, norm_w.data(), norm_w.size() * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_q, q.data(), q.size() * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_bkv, bkv.data(), bkv.size() * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_sink, sink.data(), sink.size() * sizeof(float), hipMemcpyHostToDevice);
 
     dspark_kv_ctx_store(d_kvin, d_nw, 0, n_ctx, head_dim, win_cap, rms_eps, rt, d_ring, nullptr);
     dspark_swa_block_attn(d_q, d_ring, d_bkv, d_sink, n_ctx, 0, n_block, n_heads, head_dim, win_size, win_cap, d_out,
@@ -94,8 +95,8 @@ void test_dspark_ctx_and_swa_attn() {
 
     std::vector<uint16_t> h_ring((size_t) win_cap * head_dim);
     std::vector<float> h_out(q.size());
-    cudaMemcpy(h_ring.data(), d_ring, h_ring.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    hipMemcpy(h_ring.data(), d_ring, h_ring.size() * sizeof(uint16_t), hipMemcpyDeviceToHost);
+    hipMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), hipMemcpyDeviceToHost);
 
     // FP64 reference for ctx_store (verify last row)
     double ring_err = 0.0;
@@ -162,7 +163,7 @@ void test_dspark_ctx_and_swa_attn() {
     }
     check_err("dspark_swa_block_attn", attn_err, 5e-3);
 
-    cudaFree(d_kvin); cudaFree(d_nw); cudaFree(d_ring); cudaFree(d_q); cudaFree(d_bkv); cudaFree(d_sink); cudaFree(d_out);
+    hipFree(d_kvin); hipFree(d_nw); hipFree(d_ring); hipFree(d_q); hipFree(d_bkv); hipFree(d_sink); hipFree(d_out);
 }
 
 void test_markov_multimax_argmax_and_conf() {
@@ -193,24 +194,24 @@ void test_markov_multimax_argmax_and_conf() {
 
     float *d_base = nullptr, *d_bias = nullptr, *d_mmr = nullptr, *d_mmt = nullptr, *d_sv = nullptr;
     int32_t *d_si = nullptr, *d_tok = nullptr;
-    cudaMalloc(&d_base, V * sizeof(float));
-    cudaMalloc(&d_bias, V * sizeof(float));
-    cudaMalloc(&d_mmr, 4 * sizeof(float));
-    cudaMalloc(&d_mmt, 4 * sizeof(float));
-    cudaMalloc(&d_sv, 256 * sizeof(float));
-    cudaMalloc(&d_si, 256 * sizeof(int32_t));
-    cudaMalloc(&d_tok, sizeof(int32_t));
-    cudaMemcpy(d_base, base.data(), V * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_bias, bias.data(), V * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_mmr, mmr.data(), 4 * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_mmt, mmt.data(), 4 * sizeof(float), cudaMemcpyHostToDevice);
+    hipMalloc(&d_base, V * sizeof(float));
+    hipMalloc(&d_bias, V * sizeof(float));
+    hipMalloc(&d_mmr, 4 * sizeof(float));
+    hipMalloc(&d_mmt, 4 * sizeof(float));
+    hipMalloc(&d_sv, 256 * sizeof(float));
+    hipMalloc(&d_si, 256 * sizeof(int32_t));
+    hipMalloc(&d_tok, sizeof(int32_t));
+    hipMemcpy(d_base, base.data(), V * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_bias, bias.data(), V * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_mmr, mmr.data(), 4 * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_mmt, mmt.data(), 4 * sizeof(float), hipMemcpyHostToDevice);
 
     dspark_markov_multimax_argmax(d_base, d_bias, d_mmr, d_mmt, V, d_sv, d_si, d_tok, nullptr);
     int32_t got_tok = -1;
-    cudaMemcpy(&got_tok, d_tok, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    hipMemcpy(&got_tok, d_tok, sizeof(int32_t), hipMemcpyDeviceToHost);
     check_err("dspark_markov_multimax_argmax", std::abs(got_tok - best_i), 0.0);
 
-    cudaFree(d_base); cudaFree(d_bias); cudaFree(d_mmr); cudaFree(d_mmt); cudaFree(d_sv); cudaFree(d_si); cudaFree(d_tok);
+    hipFree(d_base); hipFree(d_bias); hipFree(d_mmr); hipFree(d_mmt); hipFree(d_sv); hipFree(d_si); hipFree(d_tok);
 
     // Confidence head test
     std::vector<float> cw(H + R), hc(H), me(R);
@@ -223,20 +224,20 @@ void test_markov_multimax_argmax_and_conf() {
     const double ref_conf = 1.0 / (1.0 + std::exp(-dot));
 
     float *d_cw = nullptr, *d_hc = nullptr, *d_me = nullptr, *d_cf = nullptr;
-    cudaMalloc(&d_cw, cw.size() * sizeof(float));
-    cudaMalloc(&d_hc, hc.size() * sizeof(float));
-    cudaMalloc(&d_me, me.size() * sizeof(float));
-    cudaMalloc(&d_cf, sizeof(float));
-    cudaMemcpy(d_cw, cw.data(), cw.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_hc, hc.data(), hc.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_me, me.data(), me.size() * sizeof(float), cudaMemcpyHostToDevice);
+    hipMalloc(&d_cw, cw.size() * sizeof(float));
+    hipMalloc(&d_hc, hc.size() * sizeof(float));
+    hipMalloc(&d_me, me.size() * sizeof(float));
+    hipMalloc(&d_cf, sizeof(float));
+    hipMemcpy(d_cw, cw.data(), cw.size() * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_hc, hc.data(), hc.size() * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_me, me.data(), me.size() * sizeof(float), hipMemcpyHostToDevice);
 
     dspark_confidence(d_cw, d_hc, d_me, H, R, d_cf, nullptr);
     float got_conf = -1.f;
-    cudaMemcpy(&got_conf, d_cf, sizeof(float), cudaMemcpyDeviceToHost);
+    hipMemcpy(&got_conf, d_cf, sizeof(float), hipMemcpyDeviceToHost);
     check_err("dspark_confidence", std::abs((double) got_conf - ref_conf), 1e-6);
 
-    cudaFree(d_cw); cudaFree(d_hc); cudaFree(d_me); cudaFree(d_cf);
+    hipFree(d_cw); hipFree(d_hc); hipFree(d_me); hipFree(d_cf);
 }
 
 // The Q8_0 rows the runtime would carry: { fp16 d ; int8 qs[32] } per 32 columns, the ggml rounding (kernels_parity's).
@@ -315,34 +316,34 @@ void test_conf_h_and_fused_markov() {
           *d_cw = nullptr, *d_ch = nullptr;
     void* d_mw2 = nullptr;
     int32_t *d_si = nullptr, *d_tok = nullptr;
-    cudaMalloc(&d_base, V * sizeof(float));
-    cudaMalloc(&d_mw2, mw2_q8.size());
-    cudaMalloc(&d_me, R * sizeof(float));
-    cudaMalloc(&d_mmr, 4 * sizeof(float));
-    cudaMalloc(&d_mmt, 4 * sizeof(float));
-    cudaMalloc(&d_sv, 256 * sizeof(float));
-    cudaMalloc(&d_si, 256 * sizeof(int32_t));
-    cudaMalloc(&d_tok, sizeof(int32_t));
-    cudaMalloc(&d_hcout, hcout.size() * sizeof(float));
-    cudaMalloc(&d_cw, cw.size() * sizeof(float));
-    cudaMalloc(&d_ch, 3 * sizeof(float));
-    cudaMemcpy(d_base, base.data(), V * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_mw2, mw2_q8.data(), mw2_q8.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_me, me.data(), R * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_mmr, mmr.data(), 4 * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_mmt, mmt.data(), 4 * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_hcout, hcout.data(), hcout.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_cw, cw.data(), cw.size() * sizeof(float), cudaMemcpyHostToDevice);
+    hipMalloc(&d_base, V * sizeof(float));
+    hipMalloc(&d_mw2, mw2_q8.size());
+    hipMalloc(&d_me, R * sizeof(float));
+    hipMalloc(&d_mmr, 4 * sizeof(float));
+    hipMalloc(&d_mmt, 4 * sizeof(float));
+    hipMalloc(&d_sv, 256 * sizeof(float));
+    hipMalloc(&d_si, 256 * sizeof(int32_t));
+    hipMalloc(&d_tok, sizeof(int32_t));
+    hipMalloc(&d_hcout, hcout.size() * sizeof(float));
+    hipMalloc(&d_cw, cw.size() * sizeof(float));
+    hipMalloc(&d_ch, 3 * sizeof(float));
+    hipMemcpy(d_base, base.data(), V * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_mw2, mw2_q8.data(), mw2_q8.size(), hipMemcpyHostToDevice);
+    hipMemcpy(d_me, me.data(), R * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_mmr, mmr.data(), 4 * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_mmt, mmt.data(), 4 * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_hcout, hcout.data(), hcout.size() * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(d_cw, cw.data(), cw.size() * sizeof(float), hipMemcpyHostToDevice);
 
     dspark_markov_q8_multimax_argmax(d_base, d_mw2, d_me, d_mmr, d_mmt, V, R, d_sv, d_si, d_tok, nullptr);
     int32_t got_tok = -1;
-    cudaMemcpy(&got_tok, d_tok, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    hipMemcpy(&got_tok, d_tok, sizeof(int32_t), hipMemcpyDeviceToHost);
     check_err("dspark_markov_q8_multimax_argmax", std::abs(got_tok - best_i), 0.0);
 
     // the head side of the confidence, for three rows
     dspark_conf_h(d_cw, d_hcout, 3, H, d_ch, nullptr);
     float got_ch[3] = {-1.f, -1.f, -1.f};
-    cudaMemcpy(got_ch, d_ch, sizeof(got_ch), cudaMemcpyDeviceToHost);
+    hipMemcpy(got_ch, d_ch, sizeof(got_ch), hipMemcpyDeviceToHost);
     double ch_err = 0.0;
     for (int i = 0; i < 3; ++i) {
         double dot = 0.0;
@@ -351,8 +352,8 @@ void test_conf_h_and_fused_markov() {
     }
     check_err("dspark_conf_h", ch_err, 1e-5);
 
-    cudaFree(d_base); cudaFree(d_mw2); cudaFree(d_me); cudaFree(d_mmr); cudaFree(d_mmt); cudaFree(d_sv);
-    cudaFree(d_si); cudaFree(d_tok); cudaFree(d_hcout); cudaFree(d_cw); cudaFree(d_ch);
+    hipFree(d_base); hipFree(d_mw2); hipFree(d_me); hipFree(d_mmr); hipFree(d_mmt); hipFree(d_sv);
+    hipFree(d_si); hipFree(d_tok); hipFree(d_hcout); hipFree(d_cw); hipFree(d_ch);
 }
 
 }  // namespace

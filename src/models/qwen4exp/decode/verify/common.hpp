@@ -25,9 +25,9 @@ struct Bump {
 };
 
 inline bool mapped(size_t bytes, void** h, void** d) {
-    if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;   // multi-GPU: portable only with a peer - the peer card writes its rows into them
+    if (hipHostAlloc(h, bytes, hipHostMallocMapped | (peer_portable() ? hipHostMallocPortable : 0)) != hipSuccess) return false;   // multi-GPU: portable only with a peer - the peer card writes its rows into them
     std::memset(*h, 0, bytes);
-    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+    return hipHostGetDevicePointer(d, *h, 0) == hipSuccess;
 }
 
 inline basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g) {

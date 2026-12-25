@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 // src/models/qwen4exp/serve/solo.cpp - a start without slots (a KV format whose attention cannot run batch windows): the
 // one conversation's windows run on the verifier's solo path, its kept rows commit at once, and the draft layer drafts from
@@ -165,7 +166,7 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
             std::copy(r.history + (size_t) j * hn, r.history + (size_t) (j + 1) * hn, row);
         }
         const basalt::core::OnDevice on_h(hist_dev);
-        if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) rows * (size_t) hn * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+        if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) rows * (size_t) hn * sizeof(int32_t), hipMemcpyHostToDevice) != hipSuccess)
             return {Status::Error, "the penalty histories could not be staged"};
     }
     ver.set_history(hn > 0 ? d_hist : nullptr, hn);
@@ -299,7 +300,7 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     std::string e, ce;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
-    const cudaStream_t s = ver.stream();
+    const hipStream_t s = ver.stream();
     solo_drawn_n_ = 0;
     const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
     basalt::kernels::CandidateDraw draw{};
@@ -353,12 +354,12 @@ Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
     mtp.set_async(false);
     if (!drafted) return {Status::Error, e};
     if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
-    const cudaStream_t s = ver.stream();
-    cudaEvent_t done = mtp.done_event();
-    if (done) cudaStreamWaitEvent(s, done, 0);   // the block reads the MTP's outputs
+    const hipStream_t s = ver.stream();
+    hipEvent_t done = mtp.done_event();
+    if (done) hipStreamWaitEvent(s, done, 0);   // the block reads the MTP's outputs
     if (!dmtp.draft(sess, anchor, pos, s, e)) return {Status::Error, e};
     // Queue the block first. While it runs, append T1 to the anchor prefix. Verify rechecks the row keys.
-    if (issue && done && cudaEventSynchronize(done) == cudaSuccess) {
+    if (issue && done && hipEventSynchronize(done) == hipSuccess) {
         int32_t ids[basalt::core::kMtpChainMax]{};
         if (mtp.draft_more(0, ids, nullptr) > 0) {
             int32_t prev[2] = {state->ple_prev[1], anchor};
@@ -384,7 +385,7 @@ Result Engine::slot_bias(int b, const float* bias) {
     v.clear();
     if (bias != nullptr) {
         v.resize((size_t) n_vocab);
-        if (cudaMemcpy(v.data(), bias, v.size() * sizeof(float), cudaMemcpyDefault) != cudaSuccess) {
+        if (hipMemcpy(v.data(), bias, v.size() * sizeof(float), hipMemcpyDefault) != hipSuccess) {
             v.clear();
             return {Status::Error, "the logit bias could not be read"};
         }
@@ -399,7 +400,7 @@ Result Engine::solo_bias(const float* bias) {
     std::vector<float> b;
     if (bias != nullptr) {
         b.resize((size_t) n_vocab);
-        if (cudaMemcpy(b.data(), bias, b.size() * sizeof(float), cudaMemcpyDefault) != cudaSuccess)
+        if (hipMemcpy(b.data(), bias, b.size() * sizeof(float), hipMemcpyDefault) != hipSuccess)
             return {Status::Error, "the logit bias could not be read"};
     }
     if (!ver.set_logit_bias(b, e)) return {Status::Error, e};

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/hy4flash/kernels/mla.cu - the absorbed MLA of Hy4-flash over a window or chunk of rows: the per-head Q8_0
 // products, the query and cache-row preparation, and the attention over the shared latent with a per-head sink. A row's
 // result does not depend on the other rows or on how many there are.
@@ -5,10 +7,10 @@
 #include "basalt/kernels/mqa_chunk.cuh"
 #include "basalt/models/hy4flash/kernels.hpp"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <atomic>
@@ -24,13 +26,13 @@ namespace mqa = basalt::kernels::mqa;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    for (int m = 16; m; m >>= 1) v = fmaxf(v, w32_shfl_xor(0xffffffffu, v, m));
     return v;
 }
 
@@ -78,7 +80,7 @@ __device__ __forceinline__ void store_cell(uint8_t* cache, size_t cell, const fl
     __syncthreads();
     const float m = fmaxf(fmaxf(red[g * 4], red[g * 4 + 1]), fmaxf(red[g * 4 + 2], red[g * 4 + 3]));
     const float scale = exp2f(ceilf(log2f(fmaxf(m / 448.f, 1e-4f))));
-    if (c < kFp8Codes) row[c] = __nv_cvt_float_to_fp8(v / scale, __NV_SATFINITE, __NV_E4M3);
+    if (c < kFp8Codes) row[c] = __hip_cvt_float_to_fp8(v / scale, __HIP_SATFINITE, __HIP_E4M3);
     if ((c & 127) == 0 && c < kFp8Codes) reinterpret_cast<float*>(row + kFp8ScaleOff)[g] = scale;
     for (int i = threadIdx.x; i < a.rope; i += blockDim.x) reinterpret_cast<uint16_t*>(row + kFp8RopeOff)[i] = bf16_bits(rp[i]);
     __syncthreads();
@@ -341,7 +343,7 @@ struct RowF16 {
 };
 // the FP8 row: a code times its group's scale (load4's j is its group: values 4 (lane + 32 j)..)
 __device__ __forceinline__ float fp8_value(uint32_t code, float scale) {
-    const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) code, __NV_E4M3);
+    const __half_raw h = __hip_cvt_fp8_to_halfraw((__hip_fp8_storage_t) code, __HIP_E4M3);
     return __half2float(__half(h)) * scale;
 }
 struct RowFp8 {
@@ -577,12 +579,12 @@ __global__ void __launch_bounds__(256) attend_mma_kernel(const float* __restrict
             const bool valid = lane < tn;
             const float sc = valid ? sp[h * 32 + lane] + sp[(M + h) * 32 + lane] : -INFINITY;
             float mx = sc;
-            for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            for (int o = 16; o; o >>= 1) mx = fmaxf(mx, w32_shfl_xor(0xffffffffu, mx, o));
             const float nm = fmaxf(m[hh], mx);
             const float alpha = expf(m[hh] - nm);
             const float p = valid ? expf(sc - nm) : 0.f;
             float sum = p;
-            for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            for (int o = 16; o; o >>= 1) sum += w32_shfl_xor(0xffffffffu, sum, o);
             l[hh] = l[hh] * alpha + sum;
             m[hh] = nm;
             ph[h * kPLd + lane] = __half_as_ushort(__float2half_rn(p));
@@ -696,10 +698,10 @@ __global__ void __launch_bounds__(512, 1) attend_mma_512_fp8_kernel(const float*
 
     auto store_ks = [&]() {
         uint16_t* dst = ks + c_load * kLd;
-        const float sx = __shfl_sync(0xffffffffu, pre_s.x, hw_root);
-        const float sy = __shfl_sync(0xffffffffu, pre_s.y, hw_root);
-        const float sz = __shfl_sync(0xffffffffu, pre_s.z, hw_root);
-        const float sw = __shfl_sync(0xffffffffu, pre_s.w, hw_root);
+        const float sx = w32_shfl(0xffffffffu, pre_s.x, hw_root);
+        const float sy = w32_shfl(0xffffffffu, pre_s.y, hw_root);
+        const float sz = w32_shfl(0xffffffffu, pre_s.z, hw_root);
+        const float sw = w32_shfl(0xffffffffu, pre_s.w, hw_root);
         const __half2 hsc0 = __float2half2_rn((l16 < 8) ? sx : sy);
         const __half2 hsc1 = __float2half2_rn((l16 < 8) ? sz : sw);
         *reinterpret_cast<uint4*>(dst + l16 * 16) = make_uint4(
@@ -756,13 +758,13 @@ __global__ void __launch_bounds__(512, 1) attend_mma_512_fp8_kernel(const float*
             const float sc = valid ? sp[h * 32 + lane] + sp[(M + h) * 32 + lane] : -INFINITY;
             float mx = sc;
 #pragma unroll
-            for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            for (int o = 16; o; o >>= 1) mx = fmaxf(mx, w32_shfl_xor(0xffffffffu, mx, o));
             const float nm = fmaxf(m[hh], mx);
             const float alpha = __expf(m[hh] - nm);
             const float p = valid ? __expf(sc - nm) : 0.f;
             float sum = p;
 #pragma unroll
-            for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            for (int o = 16; o; o >>= 1) sum += w32_shfl_xor(0xffffffffu, sum, o);
             l[hh] = l[hh] * alpha + sum;
             m[hh] = nm;
             ph[h * kPLd + lane] = __half_as_ushort(__float2half_rn(p));
@@ -816,8 +818,8 @@ template <typename C>
 void prepare_impl(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,
                   int n_tok, int ring, float* qcur, C* cache, void* stream) {
     if (n_tok <= 0) return;
-    prepare_kernel<C><<<dim3(a.heads + 1, n_tok), kThreads, 0, (cudaStream_t) stream>>>(q, q_abs, kv_raw, kv_norm, a, pos0, ring, qcur, cache);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    prepare_kernel<C><<<dim3(a.heads + 1, n_tok), kThreads, 0, (hipStream_t) stream>>>(q, q_abs, kv_raw, kv_norm, a, pos0, ring, qcur, cache);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 template <typename C> struct RowOf;
@@ -834,18 +836,18 @@ size_t counters_bytes(int heads) { return ((size_t) kAttTok * (heads / 8) * 4 + 
 int sm_count() {
     static std::atomic<int> sms[64];
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    if (hipGetDevice(&dev) != hipSuccess) return 0;
     if (dev >= 0 && dev < 64) {
         int v = sms[dev].load(std::memory_order_relaxed);
         if (v > 0) return v;
-        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && v > 0) {
+        if (hipDeviceGetAttribute(&v, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && v > 0) {
             sms[dev].store(v, std::memory_order_relaxed);
             return v;
         }
         return 0;
     }
     int v = 0;
-    return cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess ? v : 0;
+    return hipDeviceGetAttribute(&v, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess ? v : 0;
 }
 
 template <typename C>
@@ -853,30 +855,30 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
                  int max_cells, void* work, float* o_lat, void* stream) {
     if (n_tok <= 0) return;
     if (a.rank != mqa::kLatent || a.rope != 64 || a.heads % 8) throw std::invalid_argument("mla_attend: a 512 + 64 row and heads in eights");
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     if constexpr (!std::is_same_v<C, float>) {
         if (n_tok > kAttTok && a.heads % 16 == 0) {   // a chunk of rows; a window keeps the kernel below
             const int g = mma_groups(a.heads);
             static std::atomic<bool> raised[64][2];
             int dev = 0;
-            const bool have_dev = cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64;
+            const bool have_dev = hipGetDevice(&dev) == hipSuccess && dev >= 0 && dev < 64;
             if constexpr (std::is_same_v<C, uint8_t>) {
                 if (g == 2) {
                     if (!have_dev || !raised[dev][1].load(std::memory_order_acquire)) {
-                        const cudaError_t se = cudaFuncSetAttribute(attend_mma_512_fp8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<2>());
-                        if (have_dev && se == cudaSuccess) raised[dev][1].store(true, std::memory_order_release);
+                        const hipError_t se = hipFuncSetAttribute(reinterpret_cast<const void*>(attend_mma_512_fp8_kernel), hipFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<2>());
+                        if (have_dev && se == hipSuccess) raised[dev][1].store(true, std::memory_order_release);
                     }
                     attend_mma_512_fp8_kernel<<<dim3(a.heads / 32, n_tok), 512, mma_smem<2>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
                                                                                                      r.fill, sinks, a, ring, o_lat);
-                    if (!stream) cudaStreamSynchronize(nullptr);
+                    if (!stream) hipStreamSynchronize(nullptr);
                     return;
                 }
             }
             if (!have_dev || !raised[dev][g - 1].load(std::memory_order_acquire)) {
-                const cudaError_t se =
-                    g == 2 ? cudaFuncSetAttribute(attend_mma_kernel<C, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<2>())
-                           : cudaFuncSetAttribute(attend_mma_kernel<C, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<1>());
-                if (have_dev && se == cudaSuccess) raised[dev][g - 1].store(true, std::memory_order_release);
+                const hipError_t se =
+                    g == 2 ? hipFuncSetAttribute(reinterpret_cast<const void*>(attend_mma_kernel<C, 2>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<2>())
+                           : hipFuncSetAttribute(reinterpret_cast<const void*>(attend_mma_kernel<C, 1>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<1>());
+                if (have_dev && se == hipSuccess) raised[dev][g - 1].store(true, std::memory_order_release);
             }
             if (g == 2)
                 attend_mma_kernel<C, 2><<<dim3(a.heads / 32, n_tok), 256, mma_smem<2>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
@@ -884,7 +886,7 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
             else
                 attend_mma_kernel<C, 1><<<dim3(a.heads / 16, n_tok), 256, mma_smem<1>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
                                                                                              r.fill, sinks, a, ring, o_lat);
-            if (!stream) cudaStreamSynchronize(nullptr);
+            if (!stream) hipStreamSynchronize(nullptr);
             return;
         }
     }
@@ -912,7 +914,7 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
             attend_kernel<R, 16><<<dim3(max_ch, a.heads / 16, T), mqa::kThreads, 0, st>>>(q, (const uint8_t*) cache, rt, ring, sinks, a.heads, a.scale,
                                                                                           max_ch, ml, op, counters, o);
     }
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 template <typename C>
@@ -921,9 +923,9 @@ void query_impl(const void* w_kb, const float* q, const float* kv_raw, const flo
     if (n_tok < 1 || n_tok > kAttTok) throw std::invalid_argument("mla_query: 1 to 8 rows");
     if (a.nope != 192 || ((uintptr_t) w_kb & 15)) throw std::invalid_argument("mla_query: k_b rows of 192, 16-byte aligned");
     const int nb = a.nope / 32, ltr = gemv_rows_log2(a.rank, nb, n_tok, kQueryTile), tr = 1 << ltr;
-    query_kernel<C, 6><<<a.heads * (a.rank / tr) + n_tok, kThreads, gemv_smem(tr, nb, n_tok), (cudaStream_t) stream>>>(
+    query_kernel<C, 6><<<a.heads * (a.rank / tr) + n_tok, kThreads, gemv_smem(tr, nb, n_tok), (hipStream_t) stream>>>(
         (const uint8_t*) w_kb, q, kv_raw, kv_norm, a, pos, n_tok, ring, ltr, qcur, cache);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 }  // namespace
@@ -931,8 +933,8 @@ void query_impl(const void* w_kb, const float* q, const float* kv_raw, const flo
 void head_major_ids(int32_t* ids, int32_t* bounds, int heads, int rows, void* stream) {
     if (heads <= 0 || rows < 0) return;
     const int n = std::max(heads * rows, heads + 1);
-    head_major_ids_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(ids, bounds, heads, rows);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    head_major_ids_kernel<<<(n + 255) / 256, 256, 0, (hipStream_t) stream>>>(ids, bounds, heads, rows);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void q8_0_heads_gemv(const void* w, const float* x, int x_head_stride, int x_tok_stride, int heads, int rows, int k, int n_tok,
@@ -943,10 +945,10 @@ void q8_0_heads_gemv(const void* w, const float* x, int x_head_stride, int x_tok
     const auto kern = nb == 16 ? heads_gemv_kernel<16> : heads_gemv_kernel<6>;   // v_b's rows (the latent), k_b's (the query's nope part)
     for (int t0 = 0; t0 < n_tok; t0 += kAttTok) {
         const int T = std::min(kAttTok, n_tok - t0), ltr = gemv_rows_log2(rows, nb, T, kGemvTile), tr = 1 << ltr;
-        kern<<<heads * (rows / tr), kGemvThreads, gemv_smem(tr, nb, T), (cudaStream_t) stream>>>(
+        kern<<<heads * (rows / tr), kGemvThreads, gemv_smem(tr, nb, T), (hipStream_t) stream>>>(
             (const uint8_t*) w, x + (size_t) t0 * x_tok_stride, x_head_stride, x_tok_stride, rows, heads, T, ltr, y + (size_t) t0 * heads * rows);
     }
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 size_t mla_attend_work_bytes(int heads, int max_cells, int max_rows) {

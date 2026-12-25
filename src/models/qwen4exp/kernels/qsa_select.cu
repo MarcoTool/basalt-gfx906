@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/qsa_select.cu - see include/basalt/models/qwen4exp/kernels/qsa_select.hpp.
 #include <cstdlib>
 #include <cstring>
@@ -7,7 +9,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "smem_opt_in.cuh"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cfloat>
@@ -50,7 +52,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
         const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
         float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        for (int o = 16; o > 0; o >>= 1) d += w32_shfl_xor(0xffffffffu, d, o);
         score += d > 0.0f ? d : 0.0f;
     }
     if (lane == 0) {
@@ -288,7 +290,7 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
         const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
         float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        for (int o = 16; o > 0; o >>= 1) d += w32_shfl_xor(0xffffffffu, d, o);
         score += d > 0.0f ? d : 0.0f;
     }
     if (lane == 0) {
@@ -401,8 +403,8 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float v = fmaxf(acc[n][j], 0.f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                v += w32_shfl_xor(0xffffffffu, v, 4);
+                v += w32_shfl_xor(0xffffffffu, v, 8);
                 const int half = j / 2;
                 const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
                 if ((gid & 3) == 0 && qrow[half] < nq && b < nbid[half] && b < max_blocks)
@@ -427,7 +429,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     int x = v;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        const int y = w32_shfl_up(0xffffffffu, x, o);
         if (lane >= o) x += y;
     }
     if (lane == 31) s_warp[warp] = x;
@@ -437,7 +439,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
         int z = w;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, z, o);
+            const int y = w32_shfl_up(0xffffffffu, z, o);
             if (lane >= o) z += y;
         }
         s_warp[lane] = z - w;               // exclusive per warp
@@ -462,7 +464,7 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int64_t width
     int sfx = loc;                            // inclusive sum over lanes >= this one
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_down_sync(0xffffffffu, sfx, o);
+        const int y = w32_shfl_down(0xffffffffu, sfx, o);
         if (lane + o < 32) sfx += y;
     }
     int cum = above + sfx - loc;              // above plus the bins over this lane's
@@ -472,11 +474,11 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int64_t width
         if (d < 0 && cum + h[i] >= width) { d = lane * 8 + i; ca = cum; }
         cum += h[i];
     }
-    const unsigned hit = __ballot_sync(0xffffffffu, d >= 0);
+    const unsigned hit = w32_ballot(0xffffffffu, d >= 0);
     if (hit) {
         const int src = 31 - __clz(hit);      // the highest lane with a hit holds the largest digit
-        d = __shfl_sync(0xffffffffu, d, src);
-        ca = __shfl_sync(0xffffffffu, ca, src);
+        d = w32_shfl(0xffffffffu, d, src);
+        ca = w32_shfl(0xffffffffu, ca, src);
     } else {
         d = 0;
         ca = above + sfx - h[0];                  // read on lane 0: every bin over 0
@@ -512,7 +514,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
-        __syncwarp();
+        w32_syncwarp();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
 #pragma unroll
         for (int j = 0; j < PER; ++j) {
@@ -599,7 +601,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
-        __syncwarp();
+        w32_syncwarp();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
         for (int64_t b = t; b < nb; b += TK_T) {
             const int w = weight(b);
@@ -633,8 +635,8 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        gt += __shfl_xor_sync(0xffffffffu, gt, o);
-        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+        gt += w32_shfl_xor(0xffffffffu, gt, o);
+        eq += w32_shfl_xor(0xffffffffu, eq, o);
     }
     if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
     __syncthreads();
@@ -656,11 +658,11 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         const int w = b < nb ? weight(b) : 0;
         const uint32_t k = w ? order_key(sc[b]) : 0u;
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
+        if (w32_ballot(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
         int pe = my_eq;                               // tied cells up to and with this lane
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, pe, o);
+            const int y = w32_shfl_up(0xffffffffu, pe, o);
             if (lane >= o) pe += y;
         }
         const int left = eq_budget - (run_eq + pe - my_eq);
@@ -669,13 +671,13 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         int ps = my_sel;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, ps, o);
+            const int y = w32_shfl_up(0xffffffffu, ps, o);
             if (lane >= o) ps += y;
         }
         int32_t* dst = out + run_sel + ps - my_sel;
         for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
-        run_eq += __shfl_sync(0xffffffffu, pe, 31);
-        run_sel += __shfl_sync(0xffffffffu, ps, 31);
+        run_eq += w32_shfl(0xffffffffu, pe, 31);
+        run_sel += w32_shfl(0xffffffffu, ps, 31);
     }
 }
 
@@ -749,7 +751,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
                 const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
                 float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                for (int o = 16; o > 0; o >>= 1) d += w32_shfl_xor(0xffffffffu, d, o);
                 score += d > 0.0f ? d : 0.0f;
             }
             if (lane == 0) {
@@ -765,17 +767,17 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
 // Lane 0 returns the relu-sum over the heads in head order.
 __device__ __forceinline__ float heads_score(float a0, float a1, float a2, float a3, int lane) {
     const bool hi = (lane & 16) != 0, b = (lane & 8) != 0;
-    const float r0 = __shfl_xor_sync(0xffffffffu, hi ? a0 : a2, 16);
-    const float r1 = __shfl_xor_sync(0xffffffffu, hi ? a1 : a3, 16);
+    const float r0 = w32_shfl_xor(0xffffffffu, hi ? a0 : a2, 16);
+    const float r1 = w32_shfl_xor(0xffffffffu, hi ? a1 : a3, 16);
     const float e0 = (hi ? a2 : a0) + r0, e1 = (hi ? a3 : a1) + r1;
-    const float r2 = __shfl_xor_sync(0xffffffffu, b ? e0 : e1, 8);
+    const float r2 = w32_shfl_xor(0xffffffffu, b ? e0 : e1, 8);
     float f = (b ? e1 : e0) + r2;
-    f += __shfl_xor_sync(0xffffffffu, f, 4);
-    f += __shfl_xor_sync(0xffffffffu, f, 2);
-    f += __shfl_xor_sync(0xffffffffu, f, 1);
+    f += w32_shfl_xor(0xffffffffu, f, 4);
+    f += w32_shfl_xor(0xffffffffu, f, 2);
+    f += w32_shfl_xor(0xffffffffu, f, 1);
     const float r = f > 0.0f ? f : 0.0f;
-    const float g1 = __shfl_sync(0xffffffffu, r, 8), g2 = __shfl_sync(0xffffffffu, r, 16),
-                g3 = __shfl_sync(0xffffffffu, r, 24);
+    const float g1 = w32_shfl(0xffffffffu, r, 8), g2 = w32_shfl(0xffffffffu, r, 16),
+                g3 = w32_shfl(0xffffffffu, r, 24);
     return ((r + g1) + g2) + g3;
 }
 
@@ -895,7 +897,7 @@ __device__ __forceinline__ unsigned long long cl_excl_scan64(unsigned long long 
     unsigned long long x = v;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const unsigned long long y = __shfl_up_sync(0xffffffffu, x, o);
+        const unsigned long long y = w32_shfl_up(0xffffffffu, x, o);
         if (lane >= o) x += y;
     }
     if (lane == 31) s_warp[warp] = x;
@@ -905,7 +907,7 @@ __device__ __forceinline__ unsigned long long cl_excl_scan64(unsigned long long 
         unsigned long long z = w;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const unsigned long long y = __shfl_up_sync(0xffffffffu, z, o);
+            const unsigned long long y = w32_shfl_up(0xffffffffu, z, o);
             if (lane >= o) z += y;
         }
         s_warp[lane] = z - w;
@@ -1026,7 +1028,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                 const uint32_t k = order_key(cur);
                 if ((k & hmask) == prefix) bin = (int) ((k >> shift) & 255);
             }
-            const unsigned same = __match_any_sync(0xffffffffu, bin);
+            const unsigned same = w32_match_any(0xffffffffu, bin);
             if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hl[bin], __popc(same));
         }
         __syncthreads();
@@ -1056,7 +1058,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                 tj += wtail - R;
             int stotal = tj;
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) stotal += __shfl_xor_sync(0xffffffffu, stotal, o);
+            for (int o = 16; o > 0; o >>= 1) stotal += w32_shfl_xor(0xffffffffu, stotal, o);
             if (lane < CL_N)
                 st_async1(cl_map32(smem_u32(&stot[pass][rank]), (unsigned) lane), stotal,
                           cl_map32(smem_u32(&mbar[3 * pass + 1]), (unsigned) lane));
@@ -1067,29 +1069,29 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
             int incl = sv;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int y = __shfl_up_sync(0xffffffffu, incl, o);
+                const int y = w32_shfl_up(0xffffffffu, incl, o);
                 if (lane >= o) incl += y;
             }
             const int excl = incl - sv;
-            const unsigned hit = __ballot_sync(0xffffffffu, lane < CL_N && excl < need && incl >= need);
+            const unsigned hit = w32_ballot(0xffffffffu, lane < CL_N && excl < need && incl >= need);
             // no hit cannot happen (the cells total n_kv > width); the reference would then take digit 0
             const int who = hit ? __ffs(hit) - 1 : CL_N - 1;
             const int owner = CL_N - 1 - who;
-            const int excl_s = __shfl_sync(0xffffffffu, excl, who);
+            const int excl_s = w32_shfl(0xffffffffu, excl, who);
             if ((int) rank == owner) {
                 // within the slice: bin j of the slice, from the top
                 const int needc = need - excl_s;
                 int x = tj;
 #pragma unroll
                 for (int o = 1; o < 32; o <<= 1) {
-                    const int y = __shfl_down_sync(0xffffffffu, x, o);
+                    const int y = w32_shfl_down(0xffffffffu, x, o);
                     if (lane + o < 32) x += y;
                 }
                 const int ex = x - tj;
-                const unsigned h2 = __ballot_sync(0xffffffffu, ex < needc && x >= needc);
+                const unsigned h2 = w32_ballot(0xffffffffu, ex < needc && x >= needc);
                 const int w2 = h2 ? __ffs(h2) - 1 : 0;
                 const int dig = 32 * owner + w2;
-                const int add = excl_s + __shfl_sync(0xffffffffu, ex, w2);
+                const int add = excl_s + w32_shfl(0xffffffffu, ex, w2);
                 if (lane < CL_N)
                     st_async2(cl_map32(smem_u32(&sdig[pass][0]), (unsigned) lane),
                               (unsigned long long) (uint32_t) dig | ((unsigned long long) (uint32_t) add << 32),
@@ -1165,37 +1167,37 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
     if (nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
         static std::atomic<int> grid_of[64];   // two CTAs per multiprocessor
         int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+        if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { hipGetLastError(); dev = 0; }
         int gx = grid_of[dev].load(std::memory_order_acquire);
         if (gx == 0) {
             int sms = 0;
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
             gx = 2 * (sms > 0 ? sms : 64);
             grid_of[dev].store(gx, std::memory_order_release);
         }
         const dim3 g((unsigned) gx);
         if (nq <= 2)
-            launch_pdl(block_scores_rg_kernel<2>, g, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx,
+            launch_pdl(block_scores_rg_kernel<2>, g, dim3(SCORE_WARPS * 32), 0, (hipStream_t) stream, pooled, pooled_stride, dead, q_idx,
                        steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
         else if (nq <= 4)
-            launch_pdl(block_scores_rg_kernel<4>, g, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx,
+            launch_pdl(block_scores_rg_kernel<4>, g, dim3(SCORE_WARPS * 32), 0, (hipStream_t) stream, pooled, pooled_stride, dead, q_idx,
                        steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
         else {   // rows of four queries side by side, the grid's CTAs split between them; a later row's key reads
                  // mostly hit L2
             const unsigned rows = (unsigned) ((nq + 3) / 4);
             launch_pdl(block_scores_rg_kernel<4>, dim3(g.x / rows > 0 ? g.x / rows : 1u, rows), dim3(SCORE_WARPS * 32), 0,
-                       (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
+                       (hipStream_t) stream, pooled, pooled_stride, dead, q_idx, steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
         }
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores rg: %s", cudaGetErrorString(e)); std::exit(1); }
+        const hipError_t e = hipGetLastError();
+        if (e != hipSuccess) { basalt::log::error("basalt", "qsa_block_scores rg: %s", hipGetErrorString(e)); std::exit(1); }
         return;
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const dim3 grid((unsigned) ((reach + SCORE_WARPS - 1) / SCORE_WARPS), (unsigned) nq);
-    block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks,
+    block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, (hipStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks,
                                                                               scores);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores: %s", cudaGetErrorString(e)); std::exit(1); }
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) { basalt::log::error("basalt", "qsa_block_scores: %s", hipGetErrorString(e)); std::exit(1); }
 }
 
 void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
@@ -1209,10 +1211,10 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
         basalt::log::error("basalt", "qsa_block_scores_seg: unsupported indexer geometry or row count");
         std::exit(1);
     }
-    launch_pdl(block_scores_seg_kernel, dim3(256, (unsigned) ((nq + MQS - 1) / MQS)), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, t, q_idx, steps,
+    launch_pdl(block_scores_seg_kernel, dim3(256, (unsigned) ((nq + MQS - 1) / MQS)), dim3(SCORE_WARPS * 32), 0, (hipStream_t) stream, t, q_idx, steps,
                (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg: %s", cudaGetErrorString(e)); std::exit(1); }
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg: %s", hipGetErrorString(e)); std::exit(1); }
 }
 
 namespace {
@@ -1221,11 +1223,11 @@ namespace {
 bool tc_device_ok() {
     static std::atomic<int> cc_major[64];
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { hipGetLastError(); return false; }
     int major = cc_major[dev].load(std::memory_order_acquire);
     if (major == 0) {
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            cudaGetLastError();
+        if (hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, dev) != hipSuccess) {
+            hipGetLastError();
             return false;
         }
         cc_major[dev].store(major, std::memory_order_release);
@@ -1236,9 +1238,9 @@ bool tc_device_ok() {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
         if (!attr[dev].load(std::memory_order_relaxed)) {
             const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
-            if (cudaFuncSetAttribute(block_scores_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-                cudaSuccess) {
-                cudaGetLastError();
+            if (hipFuncSetAttribute(reinterpret_cast<const void*>(block_scores_tc_kernel), hipFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+                hipSuccess) {
+                hipGetLastError();
                 return false;
             }
             attr[dev].store(true, std::memory_order_release);
@@ -1257,11 +1259,11 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t per = (int64_t) TC_NB * TC_ITER;
     const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + TC_QT - 1) / TC_QT));
-    block_scores_tc_kernel<<<grid, 128, bytes, (cudaStream_t) stream>>>(pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach,
+    block_scores_tc_kernel<<<grid, 128, bytes, (hipStream_t) stream>>>(pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach,
                                                                          scores);
-    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_tc: %s", cudaGetErrorString(e)); std::exit(1); }
+    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (hipStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) { basalt::log::error("basalt", "qsa_block_scores_tc: %s", hipGetErrorString(e)); std::exit(1); }
     return true;
 }
 
@@ -1269,11 +1271,11 @@ bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || !tc_device_ok()) return false;
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) != cudaSuccess) {
-            cudaGetLastError();
+        if (hipFuncSetAttribute(reinterpret_cast<const void*>(block_scores_bf16_kernel), hipFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) != hipSuccess) {
+            hipGetLastError();
             return false;
         }
         attr[dev].store(true, std::memory_order_release);
@@ -1288,29 +1290,29 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     if (!tc_device_ok()) return false;
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) !=
-            cudaSuccess) {
-            cudaGetLastError();
+        if (hipFuncSetAttribute(reinterpret_cast<const void*>(block_scores_bf16_kernel), hipFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) !=
+            hipSuccess) {
+            hipGetLastError();
             return false;
         }
         attr[dev].store(true, std::memory_order_release);
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     int sms = 0;
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
     // stripes of key stages per query tile: about four CTAs an SM over the call (NInfer's worker count)
     const int64_t tiles = (nq + BF_QT - 1) / BF_QT, stages = (reach + BF_NB - 1) / BF_NB;
     int64_t stripes = (4 * (int64_t) sms + tiles - 1) / tiles;
     if (stripes > stages / 8) stripes = stages / 8;   // at least eight stages a CTA: its queries' fragments amortized
     if (stripes < 1) stripes = 1;
-    block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
+    block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (hipStream_t) stream>>>(
         pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
-    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_bf16: %s", cudaGetErrorString(e)); std::exit(1); }
+    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (hipStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) { basalt::log::error("basalt", "qsa_block_scores_bf16: %s", hipGetErrorString(e)); std::exit(1); }
     return true;
 }
 
@@ -1321,9 +1323,9 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
         std::exit(1);
     }
-    block_topk_kernel<<<(unsigned) nq, TOPK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", cudaGetErrorString(e)); std::exit(1); }
+    block_topk_kernel<<<(unsigned) nq, TOPK_T, 0, (hipStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", hipGetErrorString(e)); std::exit(1); }
 }
 
 namespace {
@@ -1339,29 +1341,29 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
     // copy of this kernel is a trap - the function's PTX version says which.
     static std::atomic<int> ok[64];
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { hipGetLastError(); return false; }
     int okv = ok[dev].load(std::memory_order_acquire);
     if (okv == 0) {
         int major = 0;
-        cudaFuncAttributes fa{};
-        const bool code = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        hipFuncAttributes fa{};
+        const bool code = hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, dev) == hipSuccess &&
                           major >= 9 &&
-                          cudaFuncGetAttributes(&fa, kern) == cudaSuccess && fa.ptxVersion >= 90 &&
+                          hipFuncGetAttributes(&fa,reinterpret_cast<const void*>(kern)) == hipSuccess && fa.ptxVersion >= 90 &&
                           fa.binaryVersion >= 90;
-        cudaGetLastError();
+        hipGetLastError();
         okv = code ? 1 : 2;
         ok[dev].store(okv, std::memory_order_release);
     }
     if (okv != 1) return false;
-    cudaLaunchConfig_t cfg{};
-    cudaLaunchAttribute at[2];
+    hipLaunchConfig_t cfg{};
+    hipLaunchAttribute at[2];
     at[0].id = cudaLaunchAttributeClusterDimension;
     at[0].val.clusterDim.x = CL_N;
     at[0].val.clusterDim.y = 1;
     at[0].val.clusterDim.z = 1;
     cfg.gridDim = dim3(CL_N, (unsigned) nq, 1);
     cfg.blockDim = dim3(CL_T, 1, 1);
-    cfg.stream = (cudaStream_t) stream;
+    cfg.stream = (hipStream_t) stream;
     cfg.attrs = at;
     cfg.numAttrs = 1;
     if (pdl_launch_wanted()) {   // a dependent of the scores kernel
@@ -1369,8 +1371,8 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
         at[1].val.programmaticStreamSerializationAllowed = 1;
         cfg.numAttrs = 2;
     }
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, kern, scores, steps, max_blocks, cap, ids);
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk cluster: %s", cudaGetErrorString(e)); std::exit(1); }
+    const hipError_t e = cudaLaunchKernelEx(&cfg, kern, scores, steps, max_blocks, cap, ids);
+    if (e != hipSuccess) { basalt::log::error("basalt", "qsa_block_topk cluster: %s", hipGetErrorString(e)); std::exit(1); }
     return true;
 }
 }  // namespace
@@ -1399,14 +1401,14 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         std::exit(1);
     }
     if (reach > fit)   // past the register kernel's reach
-        block_topk_wide_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        block_topk_wide_kernel<<<(unsigned) nq, TK_T, 0, (hipStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     else
     if (reach <= (int64_t) TK_T * TK_PER)
-        block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (hipStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     else
-        block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", cudaGetErrorString(e)); std::exit(1); }
+        block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (hipStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", hipGetErrorString(e)); std::exit(1); }
 }
 
 
@@ -1461,8 +1463,8 @@ __device__ __forceinline__ void tp_keys_stage(int64_t cta, const float* __restri
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        sh = __dadd_ru(sh, __shfl_xor_sync(0xffffffffu, sh, o));
-        sl = __dadd_ru(sl, __shfl_xor_sync(0xffffffffu, sl, o));
+        sh = __dadd_ru(sh, w32_shfl_xor(0xffffffffu, sh, o));
+        sl = __dadd_ru(sl, w32_shfl_xor(0xffffffffu, sl, o));
     }
     if (lane == 0) {
         float kh = __double2float_ru(__dsqrt_ru(sh)), kl = __double2float_ru(__dsqrt_ru(sl));
@@ -1579,7 +1581,7 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
             const bool tail = hit && !unit && blk[i] == n_bid;
             const int d = (int) ((k >> shift) & 255u);
             const int g = hit && !tail ? d : 256;
-            const unsigned grp = __match_any_sync(0xffffffffu, g);   // one add per digit and warp
+            const unsigned grp = w32_match_any(0xffffffffu, g);   // one add per digit and warp
             if (g < 256 && lane == __ffs(grp) - 1) atomicAdd(&hist[d], (unit ? 1 : R) * __popc(grp));
             if (tail) atomicAdd(&hist[d], w_tail);
         }
@@ -1591,7 +1593,7 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
             int suf = local;                          // cells in this lane's digits and every higher one
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int y = __shfl_down_sync(0xffffffffu, suf, o);
+                const int y = w32_shfl_down(0xffffffffu, suf, o);
                 if (lane + o < 32) suf += y;
             }
             int cum = above + suf - local, best = -1, best_cum = 0;
@@ -1601,10 +1603,10 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
                 if (best < 0 && dd >= 1 && cum + v[j] >= width) { best = dd; best_cum = cum; }
                 cum += v[j];
             }
-            const unsigned m = __ballot_sync(0xffffffffu, best >= 0);
+            const unsigned m = w32_ballot(0xffffffffu, best >= 0);
             const int top = m ? 31 - __clz((int) m) : 0;
-            const int dsel = __shfl_sync(0xffffffffu, best, top), csel = __shfl_sync(0xffffffffu, best_cum, top);
-            const int all = __shfl_sync(0xffffffffu, suf, 0), h0 = __shfl_sync(0xffffffffu, v[0], 0);
+            const int dsel = w32_shfl(0xffffffffu, best, top), csel = w32_shfl(0xffffffffu, best_cum, top);
+            const int all = w32_shfl(0xffffffffu, suf, 0), h0 = w32_shfl(0xffffffffu, v[0], 0);
             if (lane == 0) {
                 s_misc[0] = m ? dsel : 0;
                 s_misc[1] = m ? csel : above + all - h0;   // digit 0: every cell of digits 1..255 is above it
@@ -1653,8 +1655,8 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
         double sh = __dmul_ru((double) hx, (double) hx), sl = __dmul_ru((double) lx, (double) lx);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            sh = __dadd_ru(sh, __shfl_xor_sync(0xffffffffu, sh, o));
-            sl = __dadd_ru(sl, __shfl_xor_sync(0xffffffffu, sl, o));
+            sh = __dadd_ru(sh, w32_shfl_xor(0xffffffffu, sh, o));
+            sl = __dadd_ru(sl, w32_shfl_xor(0xffffffffu, sl, o));
         }
         if (lane == 0) { s_hn[warp][0] = sh; s_hn[warp][1] = sl; }
         if (t == 0) { s_n = 0; s_bad = 0; }
@@ -1727,10 +1729,10 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        wf += __shfl_xor_sync(0xffffffffu, wf, o);
-        emax = fmaxf(emax, __shfl_xor_sync(0xffffffffu, emax, o));
+        wf += w32_shfl_xor(0xffffffffu, wf, o);
+        emax = fmaxf(emax, w32_shfl_xor(0xffffffffu, emax, o));
     }
-    bad = __any_sync(0xffffffffu, bad);
+    bad = w32_any(0xffffffffu, bad);
     if (lane == 0) { s_wf[warp] = wf; s_e[warp] = emax; if (bad) s_bad = 1; }
     __syncthreads();
     if (t == 0) {
@@ -2058,13 +2060,13 @@ bool tp_device_ok() {
     if (!tc_device_ok()) return false;
     static std::atomic<bool> attr[64];
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { hipGetLastError(); return false; }
     if (!attr[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
         if (!attr[dev].load(std::memory_order_relaxed)) {
             const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
-            if (cudaFuncSetAttribute(tp_full_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
-                cudaGetLastError();
+            if (hipFuncSetAttribute(reinterpret_cast<const void*>(tp_full_kernel), hipFuncAttributeMaxDynamicSharedMemorySize, bytes) != hipSuccess) {
+                hipGetLastError();
                 return false;
             }
             attr[dev].store(true, std::memory_order_release);
@@ -2083,9 +2085,9 @@ bool qsa_two_pass_keys(const float* pooled, int64_t pooled_stride, int64_t n_blo
     if (scratch == nullptr || scratch_bytes < L.total || (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0) return false;
     if (n_blocks <= 0) return true;
     float2* kn = reinterpret_cast<float2*>(static_cast<uint8_t*>(scratch) + L.kn);
-    tp_keys_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, n_blocks, kn);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_two_pass_keys: %s", cudaGetErrorString(e)); std::exit(1); }
+    tp_keys_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (hipStream_t) stream>>>(pooled, pooled_stride, n_blocks, kn);
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) { basalt::log::error("basalt", "qsa_two_pass_keys: %s", hipGetErrorString(e)); std::exit(1); }
     return true;
 }
 
@@ -2105,7 +2107,7 @@ bool qsa_block_scores_two_pass(const float* pooled, int64_t pooled_stride, const
     int* cnt = reinterpret_cast<int*>(base + L.cnt);
     int* ids = reinterpret_cast<int*>(base + L.ids);
     int* tiles = reinterpret_cast<int*>(base + L.tiles);
-    const cudaStream_t st = (cudaStream_t) stream;
+    const hipStream_t st = (hipStream_t) stream;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const unsigned qtiles = (unsigned) ((nq + TC_QT - 1) / TC_QT);
     const int64_t per = (int64_t) TC_NB * TP1_ITER;
@@ -2120,9 +2122,9 @@ bool qsa_block_scores_two_pass(const float* pooled, int64_t pooled_stride, const
     tp_full_kernel<<<dim3((unsigned) (ranges < 32 ? ranges : 32), qtiles), 128, bytes, st>>>(pooled, pooled_stride, q_idx, steps, nq,
                                                                                              max_blocks, reach, tiles,
                                                                                              scores);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "qsa_block_scores_two_pass: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "qsa_block_scores_two_pass: %s", hipGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -2136,24 +2138,24 @@ bool qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
     if (mark > 48 * 1024) return false;
     const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks);
     const uint8_t* base = static_cast<const uint8_t*>(scratch);
-    tp_check_kernel<<<(unsigned) nq, 256, mark, (cudaStream_t) stream>>>(
+    tp_check_kernel<<<(unsigned) nq, 256, mark, (hipStream_t) stream>>>(
         scores, ids, ref_scores, ref_ids, steps, max_blocks, cap, reinterpret_cast<const float2*>(base + L.kn),
         reinterpret_cast<const float2*>(base + L.qc), reinterpret_cast<const int*>(base + L.mode),
         reinterpret_cast<const int*>(base + L.cnt), reinterpret_cast<const int*>(base + L.ids),
         reinterpret_cast<const int*>(base + L.tiles));
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_two_pass_check: %s", cudaGetErrorString(e)); std::exit(1); }
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) { basalt::log::error("basalt", "qsa_two_pass_check: %s", hipGetErrorString(e)); std::exit(1); }
     return true;
 }
 
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {
-    const cudaStream_t st = (cudaStream_t) stream;
+    const hipStream_t st = (hipStream_t) stream;
     void* p = nullptr;
-    if (cudaGetSymbolAddress(&p, g_tp_stats) != cudaSuccess) { cudaGetLastError(); return false; }
+    if (hipGetSymbolAddress(&p,HIP_SYMBOL(g_tp_stats)) != hipSuccess) { hipGetLastError(); return false; }
     const size_t bytes = sizeof(unsigned long long) * two_pass::kStatCount;
-    if (cudaMemcpyAsync(out, p, bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-        (reset && cudaMemsetAsync(p, 0, bytes, st) != cudaSuccess) || cudaStreamSynchronize(st) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipMemcpyAsync(out, p, bytes, hipMemcpyDeviceToHost, st) != hipSuccess ||
+        (reset && hipMemsetAsync(p, 0, bytes, st) != hipSuccess) || hipStreamSynchronize(st) != hipSuccess) {
+        hipGetLastError();
         return false;
     }
     return true;

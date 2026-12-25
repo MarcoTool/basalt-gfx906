@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/core/elastic_kv.hpp - the elastic KV's shared figures: the cells a session backs at start (more come out of
 // the expert cache when a request needs them and go back when it does not), the start line that states the ceiling, and
 // the word that tells the server how far a growing session state goes.

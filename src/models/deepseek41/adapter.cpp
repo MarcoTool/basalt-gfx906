@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // DeepSeek-V4.1-Flash adapter: registers the architecture, validates and describes the file from its
 // `deepseek41.*` metadata, and loads the pack into a DsModel.
 #include "models/deepseek41/adapter.hpp"
@@ -17,7 +18,7 @@
 #include "models/deepseek41/meta.hpp"
 #include "models/deepseek41/model.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <cstdlib>

@@ -1,11 +1,12 @@
+#include "hip/hip_runtime.h"
 // Shared helpers of the DeepSeek-V4.1 kernel parity tests: error statistics, raw dumps, timing.
 #pragma once
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -21,9 +22,9 @@
 
 namespace dstest {
 
-inline void check(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt deepseek41", "%s: %s", what, cudaGetErrorString(e));
+inline void check(hipError_t e, const char* what) {
+    if (e != hipSuccess) {
+        basalt::log::error("basalt deepseek41", "%s: %s", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -33,15 +34,15 @@ struct Dev {
     T* p = nullptr;
     size_t n = 0;
     Dev() = default;
-    explicit Dev(size_t count) : n(count) { check(cudaMalloc(&p, count * sizeof(T)), "cudaMalloc"); }
+    explicit Dev(size_t count) : n(count) { check(hipMalloc(&p, count * sizeof(T)), "hipMalloc"); }
     Dev(const std::vector<T>& h) : Dev(h.size()) { up(h); }
     Dev(const Dev&) = delete;
     Dev& operator=(const Dev&) = delete;
-    ~Dev() { cudaFree(p); }
-    void up(const std::vector<T>& h) { check(basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "up"); }
+    ~Dev() { hipFree(p); }
+    void up(const std::vector<T>& h) { check(basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice), "up"); }
     std::vector<T> down() const {
         std::vector<T> h(n);
-        check(basalt::core::device_copy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost), "down");
+        check(basalt::core::device_copy(h.data(), p, n * sizeof(T), hipMemcpyDeviceToHost), "down");
         return h;
     }
 };
@@ -104,8 +105,8 @@ inline float pow2_ceil(float x) {
     const float m = std::frexp(x, &e);   // x = m 2^e, m in [0.5, 1)
     return m == 0.5f ? x : std::ldexp(1.0f, e);
 }
-inline uint8_t e4m3_code(float v) { return (uint8_t) __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3); }
-inline float e4m3_value(uint8_t q) { return __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) q, __NV_E4M3))); }
+inline uint8_t e4m3_code(float v) { return (uint8_t) __hip_cvt_float_to_fp8(v, __HIP_SATFINITE, __HIP_E4M3); }
+inline float e4m3_value(uint8_t q) { return __half2float(__half(__hip_cvt_fp8_to_halfraw((__hip_fp8_storage_t) q, __HIP_E4M3))); }
 inline float e4m3_round(float v) { return e4m3_value(e4m3_code(v)); }
 inline const float* e2m1_table() {
     static const float t[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
@@ -200,39 +201,39 @@ double flips(const std::vector<A>& got, const std::vector<B>& ref) {
 /// Mean microseconds per call of `fn` (stream-less launches, warm-up first).
 inline double bench_us(const std::function<void()>& fn, int iters = 300) {
     for (int i = 0; i < 20; ++i) fn();
-    check(cudaDeviceSynchronize(), "warmup");
-    cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
-    cudaEventRecord(a, nullptr);
+    check(hipDeviceSynchronize(), "warmup");
+    hipEvent_t a, b;
+    hipEventCreate(&a);
+    hipEventCreate(&b);
+    hipEventRecord(a, nullptr);
     for (int i = 0; i < iters; ++i) fn();
-    cudaEventRecord(b, nullptr);
-    cudaEventSynchronize(b);
+    hipEventRecord(b, nullptr);
+    hipEventSynchronize(b);
     float ms = 0;
-    cudaEventElapsedTime(&ms, a, b);
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
+    hipEventElapsedTime(&ms, a, b);
+    hipEventDestroy(a);
+    hipEventDestroy(b);
     return 1000.0 * ms / iters;
 }
 
 /// Mean microseconds per call of `fn(stream)` on a private stream, so a call does not synchronise.
 inline double bench_stream_us(const std::function<void(void*)>& fn, int iters = 500) {
-    cudaStream_t st;
-    check(cudaStreamCreate(&st), "stream");
+    hipStream_t st;
+    check(hipStreamCreate(&st), "stream");
     for (int i = 0; i < 20; ++i) fn(st);
-    check(cudaStreamSynchronize(st), "warmup");
-    cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
-    cudaEventRecord(a, st);
+    check(hipStreamSynchronize(st), "warmup");
+    hipEvent_t a, b;
+    hipEventCreate(&a);
+    hipEventCreate(&b);
+    hipEventRecord(a, st);
     for (int i = 0; i < iters; ++i) fn(st);
-    cudaEventRecord(b, st);
-    cudaEventSynchronize(b);
+    hipEventRecord(b, st);
+    hipEventSynchronize(b);
     float ms = 0;
-    cudaEventElapsedTime(&ms, a, b);
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
-    cudaStreamDestroy(st);
+    hipEventElapsedTime(&ms, a, b);
+    hipEventDestroy(a);
+    hipEventDestroy(b);
+    hipStreamDestroy(st);
     return 1000.0 * ms / iters;
 }
 

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/prefill/moe_fused.cu - see include/basalt/models/qwen4exp/prefill/moe_fused.hpp (the Q2_0 prompt experts on
 // the engine's own int8 tensor-core kernels, with the grouping on the GPU).
 //
@@ -19,8 +21,8 @@
 // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -31,9 +33,9 @@
 namespace basalt::prefill::fused {
 namespace {
 
-void ck(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "prefill fused experts: %s: %s", what, cudaGetErrorString(e));
+void ck(hipError_t e, const char* what) {
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "prefill fused experts: %s: %s", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -77,16 +79,16 @@ __global__ void quant_act_kernel(const float* __restrict__ x, int64_t nblk, uint
     float a0 = fabsf(v0), a1 = fabsf(v1);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
-        a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
+        a0 = fmaxf(a0, w32_shfl_xor(0xffffffffu, a0, o));
+        a1 = fmaxf(a1, w32_shfl_xor(0xffffffffu, a1, o));
     }
     const int q0 = a0 > 0.0f ? __float2int_rn(v0 * (127.0f / a0)) : 0;
     const int q1 = a1 > 0.0f ? __float2int_rn(v1 * (127.0f / a1)) : 0;
     int s0 = q0, s1 = q1;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        s0 += __shfl_xor_sync(0xffffffffu, s0, o);
-        s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+        s0 += w32_shfl_xor(0xffffffffu, s0, o);
+        s1 += w32_shfl_xor(0xffffffffu, s1, o);
     }
     uint8_t* out = xa + w * AB;
     out[perm32(lane)] = (uint8_t) (int8_t) q0;
@@ -115,7 +117,7 @@ __device__ int block_excl_sum(int v, int* total, int* sh) {
     int x = v;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        const int y = w32_shfl_up(0xffffffffu, x, o);
         if (lane >= o) x += y;
     }
     if (lane == 31) sh[w] = x;
@@ -124,7 +126,7 @@ __device__ int block_excl_sum(int v, int* total, int* sh) {
         int s = lane < nw ? sh[lane] : 0;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, s, o);
+            const int y = w32_shfl_up(0xffffffffu, s, o);
             if (lane >= o) s += y;
         }
         sh[lane] = s;
@@ -315,13 +317,13 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
                         am = fmaxf(am, fabsf(h[i]));
                     }
 #pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, w32_shfl_xor(0xffffffffu, am, o));
                     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
                     int qv[4], sum = 0;
 #pragma unroll
                     for (int i = 0; i < 4; ++i) { qv[i] = __float2int_rn(h[i] * inv); sum += qv[i]; }
 #pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                    for (int o = 4; o < 32; o <<= 1) sum += w32_shfl_xor(0xffffffffu, sum, o);
                     const int r = nb0 + 8 * n + 2 * tig + c;
                     if (r < nrows) {
                         uint8_t* o = out + (size_t) (row0 + r) * (10 * AB) + (blk >> 1) * AB;
@@ -360,32 +362,32 @@ DevInfo g_dev[32];
 
 const DevInfo& dev_info() {
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     std::lock_guard<std::mutex> lk(g_mu);
     DevInfo& d = g_dev[dev & 31];
     if (d.done) return d;
     d.done = true;
     int major = 0, minor = 0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
+    hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, dev);
+    hipDeviceGetAttribute(&minor, hipDeviceAttributeComputeCapabilityMinor, dev);
+    hipDeviceGetAttribute(&d.sms, hipDeviceAttributeMultiprocessorCount, dev);
     d.cc = 10 * major + minor;
     if (d.cc < 80) return d;
     // the device code of this card's arch must have the kernels (a build without a tensor-core target has an empty body)
-    cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, expert_kernel<true>) != cudaSuccess || fa.ptxVersion < 80) {
-        cudaGetLastError();
+    hipFuncAttributes fa{};
+    if (hipFuncGetAttributes(&fa,reinterpret_cast<const void*>(expert_kernel<true>)) != hipSuccess || fa.ptxVersion < 80) {
+        hipGetLastError();
         d.cc = 0;
         return d;
     }
-    ck(cudaFuncSetAttribute(expert_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes(true)),
+    ck(hipFuncSetAttribute(reinterpret_cast<const void*>(expert_kernel<true>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes(true)),
        "smem gu");
-    ck(cudaFuncSetAttribute(expert_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes(false)),
+    ck(hipFuncSetAttribute(reinterpret_cast<const void*>(expert_kernel<false>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes(false)),
        "smem down");
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_gu, expert_kernel<true>, THREADS, smem_bytes(true));
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_d, expert_kernel<false>, THREADS, smem_bytes(false));
+    hipOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_gu, expert_kernel<true>, THREADS, smem_bytes(true));
+    hipOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_d, expert_kernel<false>, THREADS, smem_bytes(false));
     if (d.occ_gu < 1 || d.occ_d < 1) d.cc = 0;                   // does not fit this card: the MMQ path
-    cudaGetLastError();
+    hipGetLastError();
     return d;
 }
 
@@ -405,8 +407,8 @@ size_t group_bytes(int64_t n, int n_expert) {   // + 64: moe_fused_iq.cu's v2 it
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
     if (rows <= 0) return;
     const int64_t nblk = rows * (cols / 64);
-    quant_act_kernel<<<blocks(nblk, 8), 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
-    ck(cudaGetLastError(), "quantize_act");
+    quant_act_kernel<<<blocks(nblk, 8), 256, 0, (hipStream_t) stream>>>(x, nblk, (uint8_t*) xa);
+    ck(hipGetLastError(), "quantize_act");
 }
 
 void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
@@ -415,23 +417,23 @@ void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, in
         basalt::log::error("basalt", "prefill fused experts: %d experts (the grouping takes 1 to 1024)", n_expert);
         std::exit(1);
     }
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     const Tables tb = tables(scratch, n_expert);
-    ck(cudaMemsetAsync(tb.cnt, 0, (size_t) n_expert * 4, s), "group memset");
+    ck(hipMemsetAsync(tb.cnt, 0, (size_t) n_expert * 4, s), "group memset");
     if (n > 0) {
         const unsigned nb = std::min<unsigned>(blocks(n, 1024), 4u * (unsigned) std::max(dev_info().sms, 1));
         count_kernel<<<nb, 1024, (size_t) n_expert * 4, s>>>(ids, n, n_expert, tb.cnt);
     }
     scan_kernel<<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, s>>>(tb, n_expert);
     if (n > 0) place_kernel<<<blocks(n, 256), 256, 0, s>>>(ids, n, k, n_expert, tb, slot, src);
-    ck(cudaGetLastError(), "group");
+    ck(hipGetLastError(), "group");
 }
 
 void experts(const Batch& b, int n_expert, int64_t n, const void* scratch, const void* xa, const int32_t* src,
              void* ha, float* dm, void* stream) {
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
     // the most tiles the batch can have: every row in it, plus a partial tile per expert
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
@@ -440,7 +442,7 @@ void experts(const Batch& b, int n_expert, int64_t n, const void* scratch, const
     expert_kernel<true><<<g_gu, THREADS, smem_bytes(true), s>>>(b, tb, (const uint8_t*) xa, src, (uint8_t*) ha,
                                                                 nullptr);
     expert_kernel<false><<<g_d, THREADS, smem_bytes(false), s>>>(b, tb, (const uint8_t*) ha, src, nullptr, dm);
-    ck(cudaGetLastError(), "experts");
+    ck(hipGetLastError(), "experts");
 }
 
 }  // namespace basalt::prefill::fused

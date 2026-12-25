@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/packed_byte.hpp - byte reads out of register values by shift.
 #pragma once
 

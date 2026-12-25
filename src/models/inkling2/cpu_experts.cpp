@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/cpu_experts.cpp - see the header.
 #include "models/inkling2/cpu_experts.hpp"
 
@@ -38,10 +39,10 @@ constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 constexpr int kDrainMs = 5000;
 
 // A CUDA call that must not fail: a visit that cannot be queued is an error, as a kernel that cannot launch is.
-void must(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        cudaGetLastError();
-        throw std::runtime_error(std::string("inkling2 cpu experts: ") + what + ": " + cudaGetErrorString(e));
+void must(hipError_t e, const char* what) {
+    if (e != hipSuccess) {
+        hipGetLastError();
+        throw std::runtime_error(std::string("inkling2 cpu experts: ") + what + ": " + hipGetErrorString(e));
     }
 }
 
@@ -60,8 +61,8 @@ struct CpuExperts::Impl {
     core::PeerExperts* peer = nullptr;             // gpu-mode peer: the second card's share of a visit, beside the pool's
     std::vector<kernels::NativeExpertLayout> layout;   // [layer] its blobs, for the second card's kernels
     std::vector<int32_t> kind;                     // [kDecodeRows * k] a pair's computer: 2 the second card, else 0
-    cudaStream_t stream = nullptr;                 // the doorbell, beside the card's experts
-    cudaEvent_t ready = nullptr, done = nullptr;
+    hipStream_t stream = nullptr;                 // the doorbell, beside the card's experts
+    hipEvent_t ready = nullptr, done = nullptr;
     // mapped: the bell, a visit's rows [kDecodeRows][kWidth] and choices [kDecodeRows][k], a pair's row
     // [kDecodeRows * k][kWidth] from the pool; each with its device address
     CpuBell* bell = nullptr;
@@ -100,7 +101,7 @@ struct CpuExperts::Impl {
                 g_owner = nullptr;
             }
         }
-        if (stream) cudaStreamSynchronize(stream);
+        if (stream) hipStreamSynchronize(stream);
         if (server.joinable()) {
             stop.store(true, std::memory_order_seq_cst);
             {
@@ -110,12 +111,12 @@ struct CpuExperts::Impl {
             server.join();
         }
         pool.reset();
-        if (seq) cudaFree(seq);
+        if (seq) hipFree(seq);
         for (void* q : {(void*) bell, (void*) input, (void*) ids, (void*) out})
-            if (q) cudaFreeHost(q);
-        if (ready) cudaEventDestroy(ready);
-        if (done) cudaEventDestroy(done);
-        if (stream) cudaStreamDestroy(stream);
+            if (q) hipHostFree(q);
+        if (ready) hipEventDestroy(ready);
+        if (done) hipEventDestroy(done);
+        if (stream) hipStreamDestroy(stream);
     }
 
     // The second card cannot finish a share: nothing may read the rows it owes, so the sticky abort word releases every
@@ -288,20 +289,20 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
     p.jobs.resize((size_t) kBatchRows * g.n_used);
     p.job_of.assign((size_t) g.n_expert, -1);
     const size_t pairs = (size_t) kBatchRows * g.n_used;
-    if (cudaStreamCreateWithFlags(&p.stream, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&p.ready, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&p.done, cudaEventDisableTiming) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.bell, sizeof(CpuBell), cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &p.bell_dev, p.bell, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.input, (size_t) kBatchRows * kWidth * 4, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &p.input_dev, p.input, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.ids, pairs * 4, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &p.ids_dev, p.ids, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.out, pairs * kWidth * 4, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &p.out_dev, p.out, 0) != cudaSuccess ||
-        cudaMalloc(&p.seq, 2 * sizeof(*p.seq)) != cudaSuccess ||
-        cudaMemsetAsync(p.seq, 0, 2 * sizeof(*p.seq), p.stream) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipStreamCreateWithFlags(&p.stream, hipStreamNonBlocking) != hipSuccess ||
+        hipEventCreateWithFlags(&p.ready, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&p.done, hipEventDisableTiming) != hipSuccess ||
+        hipHostAlloc((void**) &p.bell, sizeof(CpuBell), hipHostMallocMapped) != hipSuccess ||
+        hipHostGetDevicePointer((void**) &p.bell_dev, p.bell, 0) != hipSuccess ||
+        hipHostAlloc((void**) &p.input, (size_t) kBatchRows * kWidth * 4, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess ||
+        hipHostGetDevicePointer((void**) &p.input_dev, p.input, 0) != hipSuccess ||
+        hipHostAlloc((void**) &p.ids, pairs * 4, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess ||
+        hipHostGetDevicePointer((void**) &p.ids_dev, p.ids, 0) != hipSuccess ||
+        hipHostAlloc((void**) &p.out, pairs * kWidth * 4, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess ||
+        hipHostGetDevicePointer((void**) &p.out_dev, p.out, 0) != hipSuccess ||
+        hipMalloc(&p.seq, 2 * sizeof(*p.seq)) != hipSuccess ||
+        hipMemsetAsync(p.seq, 0, 2 * sizeof(*p.seq), p.stream) != hipSuccess) {
+        hipGetLastError();
         err = "cannot set up the CPU experts' buffers";
         return nullptr;
     }
@@ -321,30 +322,30 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
     return out;
 }
 
-void CpuExperts::rows(int l, int rows, const float* input, cudaStream_t stream) {
+void CpuExperts::rows(int l, int rows, const float* input, hipStream_t stream) {
     Impl& p = *impl_;
-    must(cudaEventRecord(p.ready, stream), "fork");
-    must(cudaStreamWaitEvent(p.stream, p.ready, 0), "fork wait");
+    must(hipEventRecord(p.ready, stream), "fork");
+    must(hipStreamWaitEvent(p.stream, p.ready, 0), "fork wait");
     moe_cpu_rows(input, rows, l, p.input_dev, p.bell_dev, p.seq, p.stream);
 }
 
-void CpuExperts::start(int l, int rows, const int32_t* ids, cudaStream_t stream) {
+void CpuExperts::start(int l, int rows, const int32_t* ids, hipStream_t stream) {
     Impl& p = *impl_;
     // the ring runs on the visit's stream, after the rows' publication and before the card's experts: those fill every
     // SM, so a ring beside them would wait for their last blocks and the CPU would start late
-    must(cudaEventRecord(p.done, p.stream), "join");
-    must(cudaStreamWaitEvent(stream, p.done, 0), "join wait");
+    must(hipEventRecord(p.done, p.stream), "join");
+    must(hipStreamWaitEvent(stream, p.done, 0), "join wait");
     moe_cpu_ring(ids, rows, p.k, p.model->layer(l).blob_table, l, p.ids_dev, p.bell_dev, p.seq, stream);
 }
 
-void CpuExperts::finish(int l, int rows, const int32_t* ids, float* out, uint32_t* tally, cudaStream_t stream) {
+void CpuExperts::finish(int l, int rows, const int32_t* ids, float* out, uint32_t* tally, hipStream_t stream) {
     Impl& p = *impl_;
     // the ring ran on this stream (start), so it has advanced `seq` before the merge reads it
     moe_cpu_merge(ids, rows, p.k, p.model->layer(l).blob_table, p.out_dev, out, tally, stream, p.bell_dev, p.seq);
 }
 
 bool CpuExperts::enter() { return impl_->gate.enter(); }
-bool CpuExperts::leave(cudaError_t synced, bool joined) {
+bool CpuExperts::leave(hipError_t synced, bool joined) {
     // the bell's abort word too: a merge the abort released was let go through that word
     const bool released = std::atomic_ref<uint32_t>(impl_->bell->abort).load(std::memory_order_acquire) != 0;
     return impl_->gate.leave(synced, joined) && !released;

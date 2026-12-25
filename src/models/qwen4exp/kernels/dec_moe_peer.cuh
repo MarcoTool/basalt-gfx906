@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/dec_moe_peer.cuh - the peer window kernel, on dec_moe.cuh's device code.  One TU a variant (dec_moe_peer_*.cu): this kernel is by far the slowest to compile.
 #pragma once
 

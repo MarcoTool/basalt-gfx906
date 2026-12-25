@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/mid_chain.cu - see include/basalt/models/qwen4exp/kernels/mid_chain.hpp.
 //
 // Its own translation unit: the device code of dense_tc.cu / gdn_window.cu / hc_fused.cu (and the helpers of
@@ -264,9 +266,9 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 const unsigned* w = lane < 24 ? flg + tl : flg + P_NTQ;
                 const unsigned need = lane < 24 ? 1u : (unsigned) nab;
                 const bool act = lane <= 24;
-                if (!__all_sync(0xffffffffu, !act || ldacq(w) >= need)) {
+                if (!w32_all(0xffffffffu, !act || ldacq(w) >= need)) {
                     const unsigned long long t0_ = mkb_now();
-                    while (!__all_sync(0xffffffffu, !act || ldacq(w) >= need))
+                    while (!w32_all(0xffffffffu, !act || ldacq(w) >= need))
                         if (mkb_now() - t0_ > basalt::kernels::kWaitPollNs && mkb_give_up(t0_, 2, __LINE__)) break;
                 }
             }
@@ -294,7 +296,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             yq[t] = conv_silu_x(hq, wq, xq, t);
             yk[t] = conv_silu_x(hk, wk, xk, t);
             float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
-            for (int o = 16; o > 0; o >>= 1) { sq += __shfl_xor_sync(0xffffffffu, sq, o); sk += __shfl_xor_sync(0xffffffffu, sk, o); }
+            for (int o = 16; o > 0; o >>= 1) { sq += w32_shfl_xor(0xffffffffu, sq, o); sk += w32_shfl_xor(0xffffffffu, sk, o); }
             if (lane == 0) { RS_.part[rank][0][t][rg] = sq; RS_.part[rank][1][t][rg] = sk; }
             if (rg == 1) {
                 yv[t] = conv_silu_x(hv, wv, xv, t);
@@ -596,7 +598,7 @@ struct MidDev {
 MidDev g_mid[16];
 MidDev& mid_dev() {
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     static MidDev none;
     if (dev < 0 || dev >= 16) return none;
     return g_mid[dev];
@@ -650,9 +652,9 @@ void MID_FN(mid_chain_init)() {
     if (d.checked) return;
     d.checked = true;
     int dev = 0, optin = 0, sms = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    hipGetDevice(&dev);
+    hipDeviceGetAttribute(&optin, hipDeviceAttributeSharedMemPerBlockOptin, dev);
+    hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
     if (!hc_fused_supported() || sms < kMidMinCtas || optin < SMEM_MAX) {
         basalt::log::warn("basalt", "mid_chain: device not covered (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", sms, optin, kMidMinCtas, SMEM_MAX);
         return;
@@ -660,23 +662,23 @@ void MID_FN(mid_chain_init)() {
     d.ctas = sms < kMidCtas ? sms : kMidCtas;
     wait_abort_init();
     unsigned long long* const word = wait_abort_device_word();
-    bool ok = cudaMalloc((void**) &d.cnt, (FLG0 + 2 * NFLG) * 4) == cudaSuccess &&
-              cudaMemset(d.cnt, 0, (FLG0 + 2 * NFLG) * 4) == cudaSuccess &&
-              cudaMalloc((void**) &d.abv, (size_t) R_HV * 2 * XT * 4) == cudaSuccess &&
-              cudaMemcpyToSymbol(mkb_word, &word, sizeof word) == cudaSuccess;
+    bool ok = hipMalloc((void**) &d.cnt, (FLG0 + 2 * NFLG) * 4) == hipSuccess &&
+              hipMemset(d.cnt, 0, (FLG0 + 2 * NFLG) * 4) == hipSuccess &&
+              hipMalloc((void**) &d.abv, (size_t) R_HV * 2 * XT * 4) == hipSuccess &&
+              hipMemcpyToSymbol(HIP_SYMBOL(mkb_word), &word, sizeof word) == hipSuccess;
     for (const int t : {1, 2, 3, 4, XT}) {
         if (!ok) break;
-        ok = cudaFuncSetAttribute((const void*) mid_pick(t, 0, 0, 0), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
-        if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, 0, 0, 0, true), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
-        if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, 14, 14, 14, true), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
-#define X(a, b, c) if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, a, b, c), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
+        ok = hipFuncSetAttribute(reinterpret_cast<const void*>((const void*) mid_pick(t, 0, 0, 0)), hipFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == hipSuccess;
+        if (ok) ok = hipFuncSetAttribute(reinterpret_cast<const void*>((const void*) mid_pick(t, 0, 0, 0, true)), hipFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == hipSuccess;
+        if (ok) ok = hipFuncSetAttribute(reinterpret_cast<const void*>((const void*) mid_pick(t, 14, 14, 14, true)), hipFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == hipSuccess;
+#define X(a, b, c) if (ok) ok = hipFuncSetAttribute(reinterpret_cast<const void*>((const void*) mid_pick(t, a, b, c)), hipFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == hipSuccess;
         MID_TRIPLES
 #undef X
     }
-    cudaDeviceSynchronize();
-    d.ok = ok && cudaGetLastError() == cudaSuccess;
+    hipDeviceSynchronize();
+    d.ok = ok && hipGetLastError() == hipSuccess;
     if (!d.ok) {
-        basalt::log::error("basalt", "mid_chain: FATAL: kernel initialisation failed on a covered device (%s)", cudaGetErrorString(cudaGetLastError()));
+        basalt::log::error("basalt", "mid_chain: FATAL: kernel initialisation failed on a covered device (%s)", hipGetErrorString(hipGetLastError()));
         std::exit(1);
     }
 }
@@ -742,11 +744,11 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     // consecutive launches of a graph alternate between two counter sets; the first zeroes both, the others clear the
     // set the next one uses once their predecessor has completed (see the kernel)
     p.par = (unsigned) (a.ord & 1);
-    if (a.ord == 0) cudaMemsetAsync(d.cnt, 0, (FLG0 + 2 * NFLG) * 4, (cudaStream_t) stream);
-    launch_pdl(mid_pick(a.T, a.type_q, a.type_z, a.type_o, a.stamps != nullptr), dim3(a.ctas > 0 ? a.ctas : d.ctas), dim3(CT), (size_t) SMEM_MAX, (cudaStream_t) stream, p);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "mid_chain: %s", cudaGetErrorString(e));
+    if (a.ord == 0) hipMemsetAsync(d.cnt, 0, (FLG0 + 2 * NFLG) * 4, (hipStream_t) stream);
+    launch_pdl(mid_pick(a.T, a.type_q, a.type_z, a.type_o, a.stamps != nullptr), dim3(a.ctas > 0 ? a.ctas : d.ctas), dim3(CT), (size_t) SMEM_MAX, (hipStream_t) stream, p);
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "mid_chain: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }

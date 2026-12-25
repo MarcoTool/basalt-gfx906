@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 #pragma once
 // src/kernels/cuda/expert_tile.cuh - grouped expert products (NVFP4 / MXFP8 weights) on tensor cores, the weights as the
 // MMA's M side. Device code only: a model's translation unit instantiates the kernels with its own finish (see
@@ -24,10 +26,10 @@
 #include "basalt/kernels/pdl.hpp"
 #include "kernels/cuda/fp4_cvt.cuh"   // e2m1x8_f16x2 / e4m3x4_f16x2, shared with the v3 prompt attention
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <type_traits>
@@ -61,31 +63,27 @@ __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) 
 
 __device__ __forceinline__ uint64_t evict_first_policy() {
     uint64_t p;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     return p;
 }
 // (the 8-byte copy takes no L2 cache hint: the hinted form traps on sm_120)
 __device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t pol) {
     (void) pol;
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void cp_commit() { __builtin_trap(); /* HIP port: NVIDIA inline asm removed */ }
 template<int N>
-__device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+__device__ __forceinline__ void cp_wait() { __builtin_trap(); /* HIP port: NVIDIA inline asm removed */ }
 
 template<bool BF>
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     if constexpr (BF)
-        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     else
-        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // e2m1x8_f16x2 and e4m3x4_f16x2 live in kernels/cuda/fp4_cvt.cuh (namespace basalt::kernels, visible from xt)
@@ -95,8 +93,7 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
 // the max with 0 (max takes the other operand of a NaN).
 __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
     uint32_t d;
-    asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
-        " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     return d;
 }
 // MXFP8's UE8M0 block scale (0xFF as 0, 0 as 2^-127)
@@ -110,7 +107,7 @@ __device__ __forceinline__ uint32_t hmul2_u(uint32_t a, uint32_t b) {
 // an f16 pair (exact E4M3 values) times a power of two, as a bf16 pair (exact)
 __device__ __forceinline__ uint32_t f16x2_scaled_bf16x2(uint32_t h, float s) {
     const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
-    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * s, f.y * s);
+    const __hip_bfloat162 b = __floats2bfloat162_rn(f.x * s, f.y * s);
     return *reinterpret_cast<const uint32_t*>(&b);
 }
 
@@ -184,7 +181,7 @@ template<int TT>
 __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
     const int lane = threadIdx.x & 31;
     if (lane == 0) s_t[0] = -1;
-    __syncwarp();
+    w32_syncwarp();
     const int ng = *P.n_groups;
     int before = 0;
     for (int g0 = 0; g0 < ng; g0 += 32) {
@@ -195,7 +192,7 @@ __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
         int inc = nt;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int v = __shfl_up_sync(0xffffffffu, inc, o);
+            const int v = w32_shfl_up(0xffffffffu, inc, o);
             if (lane >= o) inc += v;
         }
         const int ex = before + inc - nt;
@@ -205,7 +202,7 @@ __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
             s_t[1] = e0 + u * TT;
             s_t[2] = min(TT, cnt - u * TT);
         }
-        before += __shfl_sync(0xffffffffu, inc, 31);
+        before += w32_shfl(0xffffffffu, inc, 31);
     }
 }
 
@@ -457,11 +454,11 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
     if (tid < 32) {
         const int lane = tid;
         const int sg = lane < n ? f.seg(P.tok[e0 + lane]) : -1;
-        const int before = __shfl_up_sync(0xffffffffu, sg, 1);
+        const int before = w32_shfl_up(0xffffffffu, sg, 1);
         const bool head = lane < n && (lane == 0 || before != sg);
-        const unsigned heads = __ballot_sync(0xffffffffu, head);
+        const unsigned heads = w32_ballot(0xffffffffu, head);
         if (lane == 0) s_nfin = 0;
-        __syncwarp();
+        w32_syncwarp();
         if (head) {
             const unsigned later = heads & ~((2u << lane) - 1u);
             const int m = (later ? __ffs((int) later) - 1 : n) - lane;
@@ -474,7 +471,7 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
                 }
             }
         }
-        __syncwarp();
+        w32_syncwarp();
         if (lane == 0 && s_nfin) __threadfence();
     }
     __syncthreads();

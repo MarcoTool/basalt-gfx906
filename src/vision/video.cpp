@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/vision/video.cpp - see basalt/vision/video.hpp.
 #include "basalt/vision/video.hpp"
 

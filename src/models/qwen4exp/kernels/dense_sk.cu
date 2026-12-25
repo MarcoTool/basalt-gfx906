@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/dense_sk.cu - int8-row projections of a decode window of any width: tiles of 1 to 8 tokens
 // in one pass over the weights, and windows past 8 tokens in dense_sk_mma_kernel, the same arithmetic on tensor cores.
 // In the tile kernel a warp owns a weight row and every lane holds a contiguous run of it in registers before the
@@ -14,8 +16,8 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cstdint>
@@ -116,7 +118,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     for (int st = 0; st < C::kSteps; ++st) {
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-            const float in = __shfl_sync(0xffffffffu, acc[t], pred);
+            const float in = w32_shfl(0xffffffffu, acc[t], pred);
             if (my_step == st) {
                 float a = st == 0 ? 0.0f : in;
 #pragma unroll
@@ -127,7 +129,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     }
 #pragma unroll
     for (int t = 0; t < T; ++t) part[warp][t][lane] = acc[t];
-    __syncwarp();
+    w32_syncwarp();
     if (lane < T) {   // the logical warps' sums: h = w(0, h) + w(1, h) + .., then (h0 + h1) + (h2 + h3)
         const float* pw = part[warp][lane];
         float h[4];
@@ -340,15 +342,15 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_
 }
 
 template <int CH, int BM, int BN, int WM, int WN, int ST>
-void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, hipStream_t s) {
     constexpr int bytes = ST * (BM * 128 + BN * 4 * kQ81B);
     static_assert(bytes <= 99 * 1024, "the stages fit a CTA's shared memory");
     constexpr int kMaxDevices = 16;   // the attribute belongs to the device's copy of the kernel: once a device
     static std::atomic<bool> done[kMaxDevices];
     int dev = 0;
-    (void) cudaGetDevice(&dev);
+    (void) hipGetDevice(&dev);
     if (bytes > 48 * 1024 && (dev < 0 || dev >= kMaxDevices || !done[dev].load(std::memory_order_acquire))) {
-        (void) cudaFuncSetAttribute(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        (void) hipFuncSetAttribute(reinterpret_cast<const void*>(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST>), hipFuncAttributeMaxDynamicSharedMemorySize, bytes);
         if (dev >= 0 && dev < kMaxDevices) done[dev].store(true, std::memory_order_release);
     }
     launch_pdl(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST>, dim3((unsigned) ((n0 + n1) / BM), (unsigned) ((ncols + BN - 1) / BN)),
@@ -356,14 +358,14 @@ void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, fl
 }
 
 template <int T, int CH>
-void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, hipStream_t s) {
     launch_pdl(dense_sk_kernel<T, CH>, dim3((unsigned) ((n0 + n1) / kRowsPerCta), (unsigned) tiles), dim3(kRowsPerCta * 32), (size_t) 0,
                s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
 }
 
 // tiles of eight columns in one launch, then the last tile of fewer (its own launch)
 template <int CH>
-void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, hipStream_t s) {
     constexpr int NB = Chain<CH>::NB;
     // the tensor-core form past eight columns, the same bits; a projection of few rows keeps the tiles of eight up to 32
     // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
@@ -409,12 +411,12 @@ bool dense_sk_supported(int n_in, int ncols, int n_out0, int n_out1, const void*
 
 void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in, int ncols,
               void* stream) {
-    const auto s = (cudaStream_t) stream;
+    const auto s = (hipStream_t) stream;
     if (n_in == 2048) launch_ch<4>(ncols, w0, y0, n_out0, w1, y1, w1 ? n_out1 : 0, x_q8_1, s);
     else launch_ch<8>(ncols, w0, y0, n_out0, w1, y1, w1 ? n_out1 : 0, x_q8_1, s);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "dense_sk: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "dense_sk: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }

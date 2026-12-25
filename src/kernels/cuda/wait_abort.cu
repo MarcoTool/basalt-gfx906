@@ -1,8 +1,9 @@
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/wait_abort.cu - see include/basalt/kernels/wait_abort.hpp.
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cstdio>
@@ -21,9 +22,9 @@ std::atomic<unsigned long long*> g_abort_dev[kAbortDevs];
 
 bool wait_abort_try_init() {
     int dev = 0;
-    if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) {
-        (void) cudaGetLastError();
-        basalt::log::error("basalt", "wait abort word: %s", cudaGetErrorString(e));
+    if (const hipError_t e = hipGetDevice(&dev); e != hipSuccess) {
+        (void) hipGetLastError();
+        basalt::log::error("basalt", "wait abort word: %s", hipGetErrorString(e));
         return false;
     }
     if (dev < 0 || dev >= kAbortDevs) {
@@ -37,56 +38,56 @@ bool wait_abort_try_init() {
 
     if (g_abort_shared != nullptr) {
         void* d = nullptr;
-        if (cudaHostGetDevicePointer(&d, g_abort_shared, 0) == cudaSuccess) {
+        if (hipHostGetDevicePointer(&d, g_abort_shared, 0) == hipSuccess) {
             g_abort_host[dev].store(g_abort_shared, std::memory_order_release);
             g_abort_dev[dev].store((unsigned long long*) d, std::memory_order_release);
             return true;
         }
-        (void) cudaGetLastError();
+        (void) hipGetLastError();
     }
 
     int count = 1;
-    if (cudaGetDeviceCount(&count) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (hipGetDeviceCount(&count) != hipSuccess) {
+        (void) hipGetLastError();
         count = 1;
     }
 
     if (g_abort_shared == nullptr && count > 1) {
         void* p = nullptr;
-        const cudaError_t pe = cudaHostAlloc(&p, 64, cudaHostAllocMapped | cudaHostAllocPortable);
-        if (pe == cudaSuccess) {
+        const hipError_t pe = hipHostAlloc(&p, 64, hipHostMallocMapped | hipHostMallocPortable);
+        if (pe == hipSuccess) {
             *(volatile unsigned long long*) p = 0;
             void* d = nullptr;
-            const cudaError_t de = cudaHostGetDevicePointer(&d, p, 0);
-            if (de == cudaSuccess) {
+            const hipError_t de = hipHostGetDevicePointer(&d, p, 0);
+            if (de == hipSuccess) {
                 g_abort_shared = (unsigned long long*) p;
                 g_abort_host[dev].store(g_abort_shared, std::memory_order_release);
                 g_abort_dev[dev].store((unsigned long long*) d, std::memory_order_release);
                 return true;
             }
-            (void) cudaGetLastError();
-            (void) cudaFreeHost(p);
+            (void) hipGetLastError();
+            (void) hipHostFree(p);
             basalt::log::warn("basalt", "wait abort word: portable device alias failed on device %d (%s); falling back to per-device mapped memory",
-                              dev, cudaGetErrorString(de));
+                              dev, hipGetErrorString(de));
         } else {
-            (void) cudaGetLastError();
+            (void) hipGetLastError();
             basalt::log::warn("basalt", "wait abort word: portable allocation failed on device %d (%s); falling back to per-device mapped memory",
-                              dev, cudaGetErrorString(pe));
+                              dev, hipGetErrorString(pe));
         }
     }
 
     void* p = nullptr;
-    if (const cudaError_t e = cudaHostAlloc(&p, 64, cudaHostAllocMapped); e != cudaSuccess) {
-        (void) cudaGetLastError();
-        basalt::log::error("basalt", "wait abort word: mapped allocation failed on device %d: %s", dev, cudaGetErrorString(e));
+    if (const hipError_t e = hipHostAlloc(&p, 64, hipHostMallocMapped); e != hipSuccess) {
+        (void) hipGetLastError();
+        basalt::log::error("basalt", "wait abort word: mapped allocation failed on device %d: %s", dev, hipGetErrorString(e));
         return false;
     }
     *(volatile unsigned long long*) p = 0;
     void* d = nullptr;
-    if (const cudaError_t e = cudaHostGetDevicePointer(&d, p, 0); e != cudaSuccess) {
-        (void) cudaGetLastError();
-        (void) cudaFreeHost(p);
-        basalt::log::error("basalt", "wait abort word: device alias failed on device %d: %s", dev, cudaGetErrorString(e));
+    if (const hipError_t e = hipHostGetDevicePointer(&d, p, 0); e != hipSuccess) {
+        (void) hipGetLastError();
+        (void) hipHostFree(p);
+        basalt::log::error("basalt", "wait abort word: device alias failed on device %d: %s", dev, hipGetErrorString(e));
         return false;
     }
     g_abort_host[dev].store((unsigned long long*) p, std::memory_order_release);
@@ -98,8 +99,8 @@ void wait_abort_init() { (void) wait_abort_try_init(); }
 
 unsigned long long* wait_abort_device_word() {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kAbortDevs) {
-        (void) cudaGetLastError();
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kAbortDevs) {
+        (void) hipGetLastError();
         return nullptr;
     }
     unsigned long long* w = g_abort_dev[dev].load(std::memory_order_acquire);

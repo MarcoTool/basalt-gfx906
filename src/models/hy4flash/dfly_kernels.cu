@@ -1,10 +1,12 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/hy4flash/dfly_kernels.cu - kernels of the DFly2 drafter (include/basalt/models/hy4flash/dfly_kernels.hpp).
 #include "basalt/models/hy4flash/dfly_kernels.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <stdexcept>
 
@@ -15,7 +17,7 @@ constexpr int kMaxRows = 8;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
@@ -105,7 +107,7 @@ __global__ void gather_fp8_kernel(const uint8_t* __restrict__ cache, const int32
     for (int c = threadIdx.x; c < kDflyRowWidth; c += blockDim.x) {
         uint16_t v;
         if (c < kDflyRank) {
-            const float f = __half2float(__half(__nv_cvt_fp8_to_halfraw(src[c], __NV_E4M3))) * scale[c >> 7];
+            const float f = __half2float(__half(__hip_cvt_fp8_to_halfraw(src[c], __HIP_E4M3))) * scale[c >> 7];
             v = __half_as_ushort(__float2half_rn(f));   // exact: the value is an fp16 one
         } else {
             v = __half_as_ushort(__float2half_rn(__uint_as_float((uint32_t) rope[c - kDflyRank] << 16)));
@@ -124,31 +126,31 @@ __global__ void gate_add_kernel(const float* __restrict__ base, const float* __r
 
 void dfly_absorb_k(const uint16_t* kvb, const float* q, int q_stride, int q_head, int rows, int heads, float* q_abs, void* stream) {
     if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("dfly_absorb_k: rows");
-    absorb_k_kernel<<<dim3(heads, kDflyRank / 128), dim3(64, kAbsorbSlices), 0, (cudaStream_t) stream>>>(kvb, q, q_stride, q_head, rows, q_abs, heads);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    absorb_k_kernel<<<dim3(heads, kDflyRank / 128), dim3(64, kAbsorbSlices), 0, (hipStream_t) stream>>>(kvb, q, q_stride, q_head, rows, q_abs, heads);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void dfly_expand_v(const uint16_t* kvb, const float* olat, int rows, int heads, float* out, void* stream) {
     if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("dfly_expand_v: rows");
-    expand_v_kernel<<<dim3(heads, kDflyV / 8), 256, 0, (cudaStream_t) stream>>>(kvb, olat, rows, heads, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    expand_v_kernel<<<dim3(heads, kDflyV / 8), 256, 0, (hipStream_t) stream>>>(kvb, olat, rows, heads, out);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void dfly_gather_rows(const uint16_t* cache, const int32_t* cells, int n, int width, uint16_t* out, void* stream) {
     if (n < 1) return;
-    gather_kernel<<<n, 192, 0, (cudaStream_t) stream>>>(cache, cells, width, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    gather_kernel<<<n, 192, 0, (hipStream_t) stream>>>(cache, cells, width, out);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void dfly_gather_rows_fp8(const uint8_t* cache, const int32_t* cells, int n, uint16_t* out, void* stream) {
     if (n < 1) return;
-    gather_fp8_kernel<<<n, 192, 0, (cudaStream_t) stream>>>(cache, cells, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    gather_fp8_kernel<<<n, 192, 0, (hipStream_t) stream>>>(cache, cells, out);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void dfly_gate_add(const float* base, const float* fused, const float* gate, int n, float* out, void* stream) {
-    gate_add_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(base, fused, gate, n, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    gate_add_kernel<<<(n + 255) / 256, 256, 0, (hipStream_t) stream>>>(base, fused, gate, n, out);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 }  // namespace basalt::models::hy4flash

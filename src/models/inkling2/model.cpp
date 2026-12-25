@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/model.cpp - loads an Inkling 2 pack: every weight to the main card (with the layer split the later
 // layers' to the second), the embedding to mapped host memory, then the context sized from what the weights leave.
 #include "basalt/models/vram_reserve.hpp"
@@ -35,7 +36,7 @@
 #include "models/inkling2/wide_chunk.hpp"
 #include "models/inkling2/peer_prefill_arena.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -160,26 +161,26 @@ InklingModel::InklingModel() = default;
 InklingModel::~InklingModel() {
     // an upload that may still run keeps everything it reads or writes (and the stream it runs on)
     if (!drain_loan_upload() || loan_stuck_) return;
-    if (loan_event_) cudaEventDestroy((cudaEvent_t) loan_event_);
-    if (loan_stream_) cudaStreamDestroy((cudaStream_t) loan_stream_);
+    if (loan_event_) hipEventDestroy((hipEvent_t) loan_event_);
+    if (loan_stream_) hipStreamDestroy((hipStream_t) loan_stream_);
     peer_.reset();
     for (const auto& [d, p] : peer_bufs_) {
-        cudaSetDevice(d);
-        cudaFree(p);
+        hipSetDevice(d);
+        hipFree(p);
     }
-    if (!peer_bufs_.empty()) cudaSetDevice(device_);
-    for (void* p : dev_) cudaFree(p);
+    if (!peer_bufs_.empty()) hipSetDevice(device_);
+    for (void* p : dev_) hipFree(p);
     for (size_t g = 0; g < copy_maps_.size(); ++g) core::vmm::unmap(copies_va_ + g * copy_lay_.gran, copy_lay_.gran, copy_maps_[g]);
     if (copies_va_) core::vmm::release_range(copies_va_, copy_reserved_);
     if (loan_stage_) {
         core::vmm::unmap_only(loan_stage_, loan_stage_bytes_);
         core::vmm::release_range(loan_stage_, loan_stage_bytes_);
     }
-    if (loan_addr_) cudaFreeHost(loan_addr_);
+    if (loan_addr_) hipHostFree(loan_addr_);
     release_expert_ranges();
     for (unsigned long long h : staging_) core::vmm::release(h);
-    if (spill_host_) cudaFreeHost(spill_host_);
-    if (embd_host_) cudaFreeHost(embd_host_);
+    if (spill_host_) hipHostFree(spill_host_);
+    if (embd_host_) hipHostFree(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -192,7 +193,7 @@ float* InklingModel::small(const std::string& name, uint64_t floats, core::LoadP
     }
     void* p = dst;
     if (!p) {
-        if (cudaMalloc(&p, t->bytes) != cudaSuccess) {
+        if (hipMalloc(&p, t->bytes) != hipSuccess) {
             err = "out of device memory loading " + name;
             return nullptr;
         }
@@ -217,7 +218,7 @@ uint16_t* InklingModel::small_bf16(const std::string& name, uint64_t values, cor
     }
     void* p = dst;
     if (!p) {
-        if (cudaMalloc(&p, t->bytes) != cudaSuccess) {
+        if (hipMalloc(&p, t->bytes) != hipSuccess) {
             err = "out of device memory loading " + name;
             return nullptr;
         }
@@ -248,7 +249,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         program::log_vram_reserve("basalt inkling2", reserve);
         spare_ = reserve.how == program::VramReserve::How::Default ? 0 : (uint64_t) reserve.mib * kMiB;   // (0: each step's own default)
     }
-    cudaGetDevice(&device_);
+    hipGetDevice(&device_);
     ldev_ = device_;
     fp8_ = req.kv == "fp8";
     nvfp4_ = req.kv == "nvfp4";
@@ -271,7 +272,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
     auto device_buf = [&](uint64_t bytes) -> uint8_t* {
         void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+        if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
         dev_.push_back(p);
         return static_cast<uint8_t*>(p);
     };
@@ -281,9 +282,9 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     {
         const TensorRef* t = pack_.find("token_embd.weight");
         if (!t || t->type != kTypeBF16 || t->bytes != n_vocab * n_embd * 2) return fail("token_embd.weight is not BF16 [n_embd][n_vocab]");
-        if (cudaHostAlloc((void**) &embd_host_, t->bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
+        if (hipHostAlloc((void**) &embd_host_, t->bytes, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess)
             return fail("cannot pin the token embedding's host memory");
-        if (cudaHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != cudaSuccess) return fail("cannot map the token embedding");
+        if (hipHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != hipSuccess) return fail("cannot map the token embedding");
         core::LoadItem it;
         it.file = file;
         it.off = t->offset;
@@ -322,7 +323,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         bool runs = false;
         for (int l = g.loop_start; l < g.loop_end; ++l) runs = runs || card_of(l) == c;
         if (!runs) continue;
-        cudaSetDevice(card_device(c));
+        hipSetDevice(card_device(c));
         if (!(msg_queries_[c] = reinterpret_cast<float*>(device_buf((uint64_t) (g.loop_end - g.loop_start) * msg_floats * 4))))
             return fail("out of device memory loading the loop's message queries");
     }
@@ -334,15 +335,15 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     for (int l = 0; l < g.n_layers; ++l) {
         LayerWeights& w = layers_[(size_t) l];
         ldev_ = card_device(card_of(l));   // the layer's weights on its card
-        cudaSetDevice(ldev_);
+        hipSetDevice(ldev_);
         const bool full = !g.swa[(size_t) l];
         const std::string b = "blk." + std::to_string(l) + ".";
         // the fused projection
         if (!(w.proj = device_buf((uint64_t) kProj * kQ8Row))) return fail("out of device memory loading layer " + std::to_string(l));
-        cudaMemset(w.proj, 0, (size_t) kProj * kQ8Row);
+        hipMemset(w.proj, 0, (size_t) kProj * kQ8Row);
         if (trunk_bf16_ && !(w.proj_bf16 = reinterpret_cast<uint16_t*>(device_buf((uint64_t) kProj * kWidth * 2))))
             return fail("out of device memory loading the BF16 trunk of layer " + std::to_string(l));
-        if (w.proj_bf16 != nullptr) cudaMemset(w.proj_bf16, 0, (size_t) kProj * kWidth * 2);
+        if (w.proj_bf16 != nullptr) hipMemset(w.proj_bf16, 0, (size_t) kProj * kWidth * 2);
         for (const ProjPart& part : kProjParts) {
             if (part.full_only && !full) continue;
             const TensorRef* t = pack_.find(b + part.suffix);
@@ -444,7 +445,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         w.expert_stride = expert_stride(el.gu_type, el.d_type, el.blob_bytes);
     }
     ldev_ = device_;
-    cudaSetDevice(device_);
+    hipSetDevice(device_);
     fp8_ = req.kv == "fp8";
     int8_ = req.kv == "int8";
     nvfp4_ = req.kv == "nvfp4";
@@ -530,23 +531,23 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             if (req.expert_cache > 0) return fail("--expert-cache takes one card; the layer split keeps every expert on its card");
             if (model::Result r = load_experts(reads, file, experts); !r.ok()) return r;
             for (int c = 0; c < 2; ++c) {
-                cudaSetDevice(card_device(c));
+                hipSetDevice(card_device(c));
                 size_t fb = 0, tb = 0;
                 basalt::core::gpu_mem_info(&fb, &tb);
                 if (model::Result r = size_pool(c, fb); !r.ok()) {
-                    cudaSetDevice(device_);
+                    hipSetDevice(device_);
                     return r;
                 }
             }
-            cudaSetDevice(device_);
+            hipSetDevice(device_);
             ctx_ = want;
         } else {
         // the experts: all on the card when they fit beside the slots' own buffers and the least pool; else the least routed
         // go to RAM, just enough (spill.hpp). --expert-cache N keeps at most N on the card (a diagnostic).
         {
             size_t free_b = 0, total_b = 0;
-            if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
-                return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));
+            if (const hipError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != hipSuccess)
+                return fail(std::string("cannot read the card's memory: ") + hipGetErrorString(e));
             std::vector<uint64_t> stride;
             for (const LayerWeights& w : layers_) stride.push_back(w.expert_stride);
             const bool vmm = core::vmm::supported();
@@ -654,16 +655,16 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 compute_prefill_arena_();
                 if (!adaptive) {
                     if (model::Result r = load_experts(reads, file, experts); !r.ok()) return r;
-                    if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
-                        return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));
+                    if (const hipError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != hipSuccess)
+                        return fail(std::string("cannot read the card's memory: ") + hipGetErrorString(e));
                     if (model::Result r = size_pool(0, free_b); !r.ok()) return r;
                     break;
                 }
                 core::LoadPlan expert_reads;
                 const int expert_file = expert_reads.file_fd(fd_);
                 if (model::Result r = load_experts(expert_reads, expert_file, experts); !r.ok()) return r;
-                if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
-                    return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));
+                if (const hipError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != hipSuccess)
+                    return fail(std::string("cannot read the card's memory: ") + hipGetErrorString(e));
                 const model::Result budget = size_pool(0, free_b);
                 if (budget.ok()) {
                     reads.append(expert_reads);
@@ -678,8 +679,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 expert_reads = {};
                 if (model::Result r = discard_start_experts(first_buffer); !r.ok()) return r;
                 experts = 0;
-                if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
-                    return fail(std::string("cannot read the card's memory after cleanup: ") + cudaGetErrorString(e));
+                if (const hipError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != hipSuccess)
+                    return fail(std::string("cannot read the card's memory after cleanup: ") + hipGetErrorString(e));
                 short_b = std::max(short_b, short_now());
                 if (rank.empty() && !req.expert_profile.empty()) {
                     uint64_t pb = 0;
@@ -759,12 +760,12 @@ bool InklingModel::release_expert_ranges() {
 
 model::Result InklingModel::discard_start_experts(size_t first_buffer) {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "inkling2: expert placement cleanup: " + e}; };
-    const auto checked = [&](cudaError_t e, const char* call) {
-        return e == cudaSuccess ? model::Result{} : fail(std::string(call) + ": " + cudaGetErrorString(e));
+    const auto checked = [&](hipError_t e, const char* call) {
+        return e == hipSuccess ? model::Result{} : fail(std::string(call) + ": " + hipGetErrorString(e));
     };
-    if (model::Result r = checked(cudaDeviceSynchronize(), "cudaDeviceSynchronize"); !r.ok()) return r;
+    if (model::Result r = checked(hipDeviceSynchronize(), "hipDeviceSynchronize"); !r.ok()) return r;
     while (dev_.size() > first_buffer) {
-        if (model::Result r = checked(cudaFree(dev_.back()), "cudaFree"); !r.ok()) return r;
+        if (model::Result r = checked(hipFree(dev_.back()), "hipFree"); !r.ok()) return r;
         dev_.pop_back();
     }
     if (!release_expert_ranges()) return fail("cannot release expert mappings");
@@ -773,7 +774,7 @@ model::Result InklingModel::discard_start_experts(size_t first_buffer) {
         staging_.pop_back();
     }
     if (spill_host_) {
-        if (model::Result r = checked(cudaFreeHost(spill_host_), "cudaFreeHost"); !r.ok()) return r;
+        if (model::Result r = checked(hipHostFree(spill_host_), "hipHostFree"); !r.ok()) return r;
         spill_host_ = nullptr;
     }
     for (LayerWeights& w : layers_) {
@@ -794,7 +795,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
     auto device_buf = [&](uint64_t bytes) -> uint8_t* {
         void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+        if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
         dev_.push_back(p);
         return static_cast<uint8_t*>(p);
     };
@@ -812,7 +813,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             host_at[(size_t) l] = host;
             host += (uint64_t) spill_.n_spill[(size_t) l] * layers_[(size_t) l].expert_stride;
         }
-        if (cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable) != cudaSuccess)
+        if (hipHostAlloc((void**) &spill_host_, host, hipHostMallocPortable) != hipSuccess)
             return fail("cannot pin " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card" +
                         platform::commit_headroom_note());
         std::memset(spill_host_, 0, host);
@@ -829,7 +830,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
         std::vector<unsigned long long> table((size_t) g.n_expert);
         const std::vector<int32_t>& slot = spill_.slot.empty() ? std::vector<int32_t>() : spill_.slot[(size_t) l];
         const int dev = card_device(card_of(l));   // the layer's card (a spill runs on one card only)
-        cudaSetDevice(dev);
+        hipSetDevice(dev);
         if (slot.empty()) {
             // the prompt path reads the last expert's down rows (n_ff 1152 columns) on to a multiple of 256 values: zeros there
             const uint64_t past = std::max<uint64_t>(
@@ -849,7 +850,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             } else if (!(w.experts = device_buf(eb + past))) {
                 return fail("out of device memory loading layer " + std::to_string(l) + "'s experts");
             }
-            if (past) cudaMemset(w.experts + eb, 0, past);
+            if (past) hipMemset(w.experts + eb, 0, past);
             if (w.expert_stride == el.blob_bytes) {
                 core::LoadItem it;
                 it.file = file;
@@ -859,7 +860,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
                 it.device = dev;
                 reads.add(it);
             } else {
-                cudaMemset(w.experts, 0, eb);
+                hipMemset(w.experts, 0, eb);
                 for (int e = 0; e < g.n_expert; ++e) {
                     core::LoadItem it;
                     it.file = file;
@@ -897,7 +898,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             uint8_t* host = spill_host_ + host_at[(size_t) l];
             w.spill_host = host;
             spill_arena_[(size_t) l] = host;
-            if (w.expert_stride != el.blob_bytes && r.own) cudaMemset(w.experts, 0, r.own);
+            if (w.expert_stride != el.blob_bytes && r.own) hipMemset(w.experts, 0, r.own);
             for (int e = 0; e < g.n_expert; ++e) {
                 const int s = slot[(size_t) e];
                 core::LoadItem it;
@@ -923,19 +924,19 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             for (int e = 0; e < g.n_expert; ++e)
                 if (peer_held(l, e)) by_slot[(size_t) e] = -1;
             int32_t* map = reinterpret_cast<int32_t*>(device_buf((uint64_t) g.n_expert * 4));
-            if (!map || basalt::core::device_copy(map, by_slot.data(), (size_t) g.n_expert * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+            if (!map || basalt::core::device_copy(map, by_slot.data(), (size_t) g.n_expert * 4, hipMemcpyHostToDevice) != hipSuccess)
                 return fail("out of device memory loading layer " + std::to_string(l) + "'s expert slots");
             w.slot_map = map;
             int32_t* full = reinterpret_cast<int32_t*>(device_buf((uint64_t) g.n_expert * 4));
-            if (!full || basalt::core::device_copy(full, slot.data(), (size_t) g.n_expert * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+            if (!full || basalt::core::device_copy(full, slot.data(), (size_t) g.n_expert * 4, hipMemcpyHostToDevice) != hipSuccess)
                 return fail("out of device memory loading layer " + std::to_string(l) + "'s expert slots");
             w.slot_full = full;
         }
         if (!(w.blob_table = reinterpret_cast<unsigned long long*>(device_buf(table.size() * 8))) ||
-            basalt::core::device_copy(w.blob_table, table.data(), table.size() * 8, cudaMemcpyHostToDevice) != cudaSuccess)
+            basalt::core::device_copy(w.blob_table, table.data(), table.size() * 8, hipMemcpyHostToDevice) != hipSuccess)
             return fail("out of device memory loading layer " + std::to_string(l) + "'s expert table");
     }
-    cudaSetDevice(device_);
+    hipSetDevice(device_);
     return {};
 }
 
@@ -986,11 +987,11 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
                    (req.spec >= 2 ? 1000ull << 20 : 0),
                kCardSpare + shared_bytes(g, false, false, n_sess) + slot_rest * n_sess};
     for (const model::GpuCards::Card& card : c.cards) {
-        cudaSetDevice(card.device);
+        hipSetDevice(card.device);
         size_t free_b = 0, total_b = 0;
-        s.room.push_back(basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0);
+        s.room.push_back(basalt::core::gpu_mem_info(&free_b, &total_b) == hipSuccess ? free_b : 0);
     }
-    cudaSetDevice(device_);
+    hipSetDevice(device_);
     return s;
 }
 
@@ -1087,7 +1088,7 @@ void InklingModel::fill_prefill_arena() {
     arena_filled_ = true;
     const Geometry& g = pack_.geo;
     const int peer_dev = peer_->device();
-    cudaSetDevice(peer_dev);
+    hipSetDevice(peer_dev);
     int64_t filled = 0, peer_total = 0;
     double filled_bytes = 0;
     for (int l = 0; l < g.n_layers; ++l) {
@@ -1125,10 +1126,10 @@ void InklingModel::fill_prefill_arena() {
             }
             uint8_t* dst = arena + plan[j].dst_offset;
             const uint8_t* src = base + plan[j].src_offset;
-            const cudaError_t err = cudaMemcpy(dst, src, static_cast<size_t>(plan[j].bytes), cudaMemcpyDeviceToHost);
-            if (err != cudaSuccess) {
+            const hipError_t err = hipMemcpy(dst, src, static_cast<size_t>(plan[j].bytes), hipMemcpyDeviceToHost);
+            if (err != hipSuccess) {
                 missing_ids.push_back(e);
-                (void) cudaGetLastError();
+                (void) hipGetLastError();
                 continue;
             }
         }
@@ -1148,7 +1149,7 @@ void InklingModel::fill_prefill_arena() {
                 filled_bytes += (double) stride;
             }
     }
-    cudaSetDevice(device_);
+    hipSetDevice(device_);
     if (filled > 0) {
         basalt::log::info("basalt inkling2", "gpu-mode peer arena: %lld of the second card's %lld experts filled into %.2f GiB of arena; prompts run part of each arena-filled layer's rows on the main card",
                           (long long) filled, (long long) peer_total, filled_bytes / (double) kGiB);
@@ -1194,8 +1195,8 @@ bool InklingModel::peer_place(const model::PeerPlacement& p, std::string& err) {
     uint64_t bytes = 0;
     for (int64_t b : sizes) bytes += (uint64_t) (b + 255) / 256 * 256;
     peer_bytes_ = bytes - (uint64_t) ((int64_t) kSlotGuard);
-    cudaSetDevice(peer_->device());
-    cudaMemset(peer_->slot_ptr(0), 0, bytes);   // the padding after each blob and the guard
+    hipSetDevice(peer_->device());
+    hipMemset(peer_->slot_ptr(0), 0, bytes);   // the padding after each blob and the guard
     peer_map_.assign((size_t) g.n_layers, nullptr);
     for (int l = 0; l < g.n_layers; ++l) {
         if (peer_n_[(size_t) l] == 0) continue;
@@ -1208,15 +1209,15 @@ bool InklingModel::peer_place(const model::PeerPlacement& p, std::string& err) {
             }
         peer_n_[(size_t) l] = j;   // the count is the map's own: the held run it numbered
         void* d = nullptr;
-        if (cudaMalloc(&d, (size_t) ne * 4) != cudaSuccess || basalt::core::device_copy(d, map.data(), (size_t) ne * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
-            cudaSetDevice(device_);
+        if (hipMalloc(&d, (size_t) ne * 4) != hipSuccess || basalt::core::device_copy(d, map.data(), (size_t) ne * 4, hipMemcpyHostToDevice) != hipSuccess) {
+            hipSetDevice(device_);
             err = "gpu-mode peer: out of device memory for the expert maps";
             return false;
         }
         peer_bufs_.emplace_back(peer_->device(), d);
         peer_map_[(size_t) l] = static_cast<int32_t*>(d);
     }
-    cudaSetDevice(device_);
+    hipSetDevice(device_);
     // the main card's slots: a layer's RAM experts first, the second card's last (a chunk stages the first run only)
     for (int l = 0; l < g.n_layers; ++l) {
         if (peer_n_[(size_t) l] == 0) continue;
@@ -1243,30 +1244,30 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         const size_t out_b = (size_t) E * (size_t) (3072 / 32 * 34);
         const int64_t nb_e = E / 32;
         for (int c = 0; c < cards(); ++c) {
-            if (const auto error = cudaSetDevice(card_device(c)); error != cudaSuccess) {
-                cudaSetDevice(device_);
-                return {model::Status::Error, std::string("inkling2: cannot select the layer's device: ") + cudaGetErrorString(error)};
+            if (const auto error = hipSetDevice(card_device(c)); error != hipSuccess) {
+                hipSetDevice(device_);
+                return {model::Status::Error, std::string("inkling2: cannot select the layer's device: ") + hipGetErrorString(error)};
             }
             if (int8_) {
                 try {
                     attention_decode_int8_init();
                 } catch (const std::runtime_error& error) {
-                    cudaSetDevice(device_);
+                    hipSetDevice(device_);
                     return {model::Status::Error, error.what()};
                 }
             }
             void* tmp = nullptr;
-            if (cudaMalloc(&tmp, std::max(proj_b, out_b)) != cudaSuccess) {
-                cudaSetDevice(device_);
+            if (hipMalloc(&tmp, std::max(proj_b, out_b)) != hipSuccess) {
+                hipSetDevice(device_);
                 return {model::Status::Error, "inkling2: out of device memory converting Q8_0 projections to planes"};
             }
             for (int l = 0; l < pack_.geo.n_layers; ++l) {
                 if (card_of(l) != c) continue;
                 LayerWeights& w = layers_[(size_t) l];
                 kernels::wgemm::q8_planes(w.proj, kProj, E, tmp, nullptr);
-                basalt::core::device_copy(w.proj, tmp, proj_b, cudaMemcpyDeviceToDevice);
+                basalt::core::device_copy(w.proj, tmp, proj_b, hipMemcpyDeviceToDevice);
                 kernels::wgemm::q8_planes(w.out, E, 3072, tmp, nullptr);
-                basalt::core::device_copy(w.out, tmp, out_b, cudaMemcpyDeviceToDevice);
+                basalt::core::device_copy(w.out, tmp, out_b, hipMemcpyDeviceToDevice);
                 const uint16_t* proj_sc = reinterpret_cast<const uint16_t*>(w.proj + (size_t) kProj * (size_t) E);
                 prefill::q8::transpose_scales(proj_sc, kProjQ, E, w.proj_q_sc_t, nullptr);
                 prefill::q8::transpose_scales(proj_sc + (size_t) kRowK * nb_e, kProjKV, E, w.proj_k_sc_t, nullptr);
@@ -1274,24 +1275,24 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                 const uint16_t* out_sc = reinterpret_cast<const uint16_t*>(w.out + (size_t) E * 3072);
                 prefill::q8::transpose_scales(out_sc, E, 3072, w.out_sc_t, nullptr);
             }
-            cudaDeviceSynchronize();
-            cudaFree(tmp);
+            hipDeviceSynchronize();
+            hipFree(tmp);
         }
-        cudaSetDevice(device_);
+        hipSetDevice(device_);
     }
     if (dspark_)   // DSPARK HOOK: the drafter's head folds, once the reads have landed
         if (model::Result r = dspark_->finish(head_, embd_dev_, embed_norm_, nullptr); !r.ok()) return r;
     {   // Repack lm_head from Q8_0 blocks to aligned q8_planes in-place (zero extra persistent VRAM).
         const int64_t V = pack_.geo.n_vocab, E = pack_.geo.n_embd;
         const size_t head_b = (size_t) V * (size_t) (E / 32 * 34);
-        cudaSetDevice(device_);
+        hipSetDevice(device_);
         void* tmp = nullptr;
-        if (cudaMalloc(&tmp, head_b) != cudaSuccess)
+        if (hipMalloc(&tmp, head_b) != hipSuccess)
             return {model::Status::Error, "inkling2: out of device memory converting lm_head to q8_planes"};
         kernels::wgemm::q8_planes(head_, V, E, tmp, nullptr);
-        basalt::core::device_copy(head_, tmp, head_b, cudaMemcpyDeviceToDevice);
-        cudaDeviceSynchronize();
-        cudaFree(tmp);
+        basalt::core::device_copy(head_, tmp, head_b, hipMemcpyDeviceToDevice);
+        hipDeviceSynchronize();
+        hipFree(tmp);
     }
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
@@ -1300,7 +1301,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
     // that cannot be met is never silently served
     if (spare_) {
         size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b < spare_) {
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == hipSuccess && free_b < spare_) {
             return {model::Status::Error,
                     "inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) + " MiB cannot be met after loading: only " +
                         std::to_string(free_b / kMiB) + " MiB free; lower --max-context or --spec, or use a bigger card"};
@@ -1371,8 +1372,8 @@ model::Result InklingModel::settle_start() {
         return {};
     }
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {   // the count stays as it was
-        (void) cudaGetLastError();
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != hipSuccess) {   // the count stays as it was
+        (void) hipGetLastError();
         return {model::Status::Error, "inkling2: the card's free memory could not be read after the server took its buffers"};
     }
     uint64_t free_now = free_b;
@@ -1397,7 +1398,7 @@ model::Result InklingModel::settle_start() {
 
 void InklingModel::sync_room() {
     size_t free_b = 0, total_b = 0;
-    room_ = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (int64_t) free_b : 0;
+    room_ = basalt::core::gpu_mem_info(&free_b, &total_b) == hipSuccess ? (int64_t) free_b : 0;
 }
 
 std::vector<size_t> InklingModel::copy_candidates() const {
@@ -1427,7 +1428,7 @@ const uint8_t* InklingModel::copy_source(size_t pair) const {
 bool InklingModel::join_placement() {
     if (wedged()) return false;
     // every reader of the tables and copies (the sessions' streams, the CPU experts' merge, the loan's uploads) is done
-    if (cudaDeviceSynchronize() == cudaSuccess) return true;
+    if (hipDeviceSynchronize() == hipSuccess) return true;
     wedge();
     basalt::log::error("basalt inkling2", "expert copy placement could not be confirmed; restart the engine");
     return false;
@@ -1436,7 +1437,7 @@ bool InklingModel::join_placement() {
 bool InklingModel::publish_copy(size_t pair, const void* ptr) {
     const size_t ne = geo().n_expert, l = pair / ne, e = pair % ne;
     const unsigned long long addr = ptr ? (unsigned long long) ptr : 0;
-    if (basalt::core::device_copy(layers_[l].blob_table + e, &addr, sizeof(addr), cudaMemcpyHostToDevice) == cudaSuccess) return true;
+    if (basalt::core::device_copy(layers_[l].blob_table + e, &addr, sizeof(addr), hipMemcpyHostToDevice) == hipSuccess) return true;
     wedge();
     basalt::log::error("basalt inkling2", "an expert copy table update failed; restart the engine");
     return false;
@@ -1493,7 +1494,7 @@ uint64_t InklingModel::promote_pairs(const std::vector<size_t>& pairs, uint64_t 
             break;
         }
         uint8_t* ptr = copies_va_ + start;
-        if (basalt::core::device_copy(ptr, copy_source(pair), stride, cudaMemcpyDefault) != cudaSuccess) {
+        if (basalt::core::device_copy(ptr, copy_source(pair), stride, hipMemcpyDefault) != hipSuccess) {
             wedge();
             basalt::log::error("basalt inkling2", "an expert copy upload failed; restart the engine");
             return moved;
@@ -1523,7 +1524,7 @@ void InklingModel::log_copy_change(const char* event, int64_t before, uint64_t t
     const int64_t after = card_copies();
     if (before == after && !always && !wedged()) return;
     size_t free_b = 0, total_b = 0;
-    const std::string free_mib = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess
+    const std::string free_mib = basalt::core::gpu_mem_info(&free_b, &total_b) == hipSuccess
         ? std::to_string(free_b / kMiB) : "unknown";
     const auto log = warning || wedged() ? basalt::log::warn : basalt::log::info;
     // which experts have a copy, paid or loaned, as one number: equal runs log equal sets
@@ -1619,16 +1620,16 @@ bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_pee
                 card[(size_t) (s - keep)] = copy_[(size_t) l * ne + e];
                 has[(size_t) (s - keep)] = card[(size_t) (s - keep)] != nullptr;
             }
-    const cudaStream_t st = (cudaStream_t) stream;
+    const hipStream_t st = (hipStream_t) stream;
     for (const StageOp& op : stage_plan(n, has.data(), want ? want + keep : nullptr, keep > 0)) {
         uint8_t* dst = w.experts + (uint64_t) (keep + op.slot) * w.expert_stride;
-        const cudaError_t e =
-            op.kind == StageOp::Guard ? cudaMemsetAsync(dst, 0, kSlotGuard, st)
+        const hipError_t e =
+            op.kind == StageOp::Guard ? hipMemsetAsync(dst, 0, kSlotGuard, st)
             : op.kind == StageOp::Card
-                ? cudaMemcpyAsync(dst, card[(size_t) op.slot], w.expert_stride, cudaMemcpyDeviceToDevice, st)
-                : cudaMemcpyAsync(dst, w.spill_host + (uint64_t) op.slot * w.expert_stride, (size_t) op.n * w.expert_stride,
-                                  cudaMemcpyHostToDevice, st);
-        if (e != cudaSuccess) return false;
+                ? hipMemcpyAsync(dst, card[(size_t) op.slot], w.expert_stride, hipMemcpyDeviceToDevice, st)
+                : hipMemcpyAsync(dst, w.spill_host + (uint64_t) op.slot * w.expert_stride, (size_t) op.n * w.expert_stride,
+                                  hipMemcpyHostToDevice, st);
+        if (e != hipSuccess) return false;
     }
     return true;
 }
@@ -1666,7 +1667,7 @@ bool InklingModel::demote(uint64_t bytes, uint64_t& freed) {
         if (dst != copy_[pair]) {
             // Device copies cannot overlap; the original RAM blob is still available.
             const bool overlaps = dst + stride > static_cast<uint8_t*>(copy_[pair]);
-            if (basalt::core::device_copy(dst, overlaps ? copy_source(pair) : copy_[pair], stride, cudaMemcpyDefault) != cudaSuccess) {
+            if (basalt::core::device_copy(dst, overlaps ? copy_source(pair) : copy_[pair], stride, hipMemcpyDefault) != hipSuccess) {
                 wedge();
                 basalt::log::error("basalt inkling2", "expert copy compaction failed; restart the engine");
                 return false;
@@ -1700,7 +1701,7 @@ int InklingModel::rebalance(int max_swaps) {
         uint8_t* ptr = static_cast<uint8_t*>(copy_[swap.out]);
         const auto at = std::lower_bound(copy_lay_.at.begin(), copy_lay_.at.end(), (uint64_t) (ptr - copies_va_));
         if (!publish_copy(swap.out, nullptr)) break;
-        if (basalt::core::device_copy(ptr, copy_source(swap.in), copy_stride(swap.in), cudaMemcpyDefault) != cudaSuccess) {
+        if (basalt::core::device_copy(ptr, copy_source(swap.in), copy_stride(swap.in), hipMemcpyDefault) != hipSuccess) {
             wedge();
             basalt::log::error("basalt inkling2", "an expert copy swap failed; restart the engine");
             break;
@@ -1740,19 +1741,19 @@ bool InklingModel::loan_ready() {
     if (loan_state_ != 0) return loan_state_ > 0;
     if (!copies() || sessions() != 1 || cards() != 1 || !loan_arena_ || spill_.ram.empty() || !core::vmm::supported()) return false;
     loan_state_ = -1;
-    if (cudaHostAlloc((void**) &loan_addr_, spill_.ram.size() * sizeof(unsigned long long), cudaHostAllocPortable) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipHostAlloc((void**) &loan_addr_, spill_.ram.size() * sizeof(unsigned long long), hipHostMallocPortable) != hipSuccess) {
+        hipGetLastError();
         loan_addr_ = nullptr;
         return false;
     }
-    cudaStream_t copy = nullptr;
-    cudaEvent_t uploaded = nullptr;
-    if (cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&uploaded, cudaEventDisableTiming) != cudaSuccess) {
-        if (copy) cudaStreamDestroy(copy);
-        cudaFreeHost(loan_addr_);
+    hipStream_t copy = nullptr;
+    hipEvent_t uploaded = nullptr;
+    if (hipStreamCreateWithFlags(&copy, hipStreamNonBlocking) != hipSuccess ||
+        hipEventCreateWithFlags(&uploaded, hipEventDisableTiming) != hipSuccess) {
+        if (copy) hipStreamDestroy(copy);
+        hipHostFree(loan_addr_);
         loan_addr_ = nullptr;
-        cudaGetLastError();
+        hipGetLastError();
         return false;
     }
     loan_stream_ = copy;
@@ -1781,14 +1782,14 @@ bool InklingModel::loan_ready() {
 // Queues the plan's next uploads on the copy stream, `budget` bytes of them (at least one). An upload is queued whether or
 // not its expert has a paid copy by then: which ones publish is decided at publication, from the placement there.
 bool InklingModel::queue_loan(uint64_t budget) {
-    const cudaStream_t copy = (cudaStream_t) loan_stream_;
+    const hipStream_t copy = (hipStream_t) loan_stream_;
     uint64_t bytes = 0;
     while (loan_next_ < loan_plan_.size()) {
         const auto& [pair, ptr] = loan_plan_[loan_next_];
         const uint64_t stride = copy_stride(pair);
         if (bytes && (bytes >= budget || stride > budget - bytes)) break;
         loan_inflight_ = true;
-        if (cudaMemcpyAsync(ptr, copy_source(pair), stride, cudaMemcpyDefault, copy) != cudaSuccess) {
+        if (hipMemcpyAsync(ptr, copy_source(pair), stride, hipMemcpyDefault, copy) != hipSuccess) {
             wedge();
             basalt::log::error("basalt inkling2", "a prompt loan upload could not be queued; restart the engine");
             return false;
@@ -1796,7 +1797,7 @@ bool InklingModel::queue_loan(uint64_t budget) {
         ++loan_next_;
         bytes += stride;
     }
-    if (bytes > 0 && cudaEventRecord((cudaEvent_t) loan_event_, copy) != cudaSuccess) {
+    if (bytes > 0 && hipEventRecord((hipEvent_t) loan_event_, copy) != hipSuccess) {
         wedge();
         basalt::log::error("basalt inkling2", "a prompt loan completion event could not be queued; restart the engine");
         return false;
@@ -1831,7 +1832,7 @@ bool InklingModel::publish_loan(void* stream, int64_t at) {
     loan_publish_at_ = -1;
     if (!queue_loan(~0ull)) return false;
     // the whole plan becomes visible here, at a position the token stream fixes, however long its uploads took
-    if (loan_inflight_ && basalt::core::window_sync::host_sync((cudaEvent_t) loan_event_) != cudaSuccess) {
+    if (loan_inflight_ && basalt::core::window_sync::host_sync((hipEvent_t) loan_event_) != hipSuccess) {
         wedge();
         basalt::log::error("basalt inkling2", "a prompt loan upload failed; restart the engine");
         return false;
@@ -1845,8 +1846,8 @@ bool InklingModel::publish_loan(void* stream, int64_t at) {
         auto& addr = loan_addr_[loan_list_.size()];
         addr = (unsigned long long) ptr;
         // every reader of the tables runs on the decode stream or forks from it
-        if (cudaMemcpyAsync(layers_[l].blob_table + e, &addr, sizeof(addr), cudaMemcpyHostToDevice,
-                            (cudaStream_t) stream) != cudaSuccess) {
+        if (hipMemcpyAsync(layers_[l].blob_table + e, &addr, sizeof(addr), hipMemcpyHostToDevice,
+                            (hipStream_t) stream) != hipSuccess) {
             wedge();
             log_copy_change("prompt loan failed", before);
             return false;
@@ -1867,7 +1868,7 @@ bool InklingModel::publish_loan(void* stream, int64_t at) {
 bool InklingModel::drain_loan_upload() {
     if (loan_stuck_) return false;
     if (!loan_inflight_) return true;
-    if (cudaStreamSynchronize((cudaStream_t) loan_stream_) == cudaSuccess) {
+    if (hipStreamSynchronize((hipStream_t) loan_stream_) == hipSuccess) {
         loan_inflight_ = false;
         return true;
     }
@@ -1891,7 +1892,7 @@ bool InklingModel::recall_loan(void* stream, const std::string& event) {
     if (loaned() == 0) return true;
     const int64_t before = card_copies();
     const int ne = geo().n_expert;
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     if (!join_placement()) {   // a reader of the loaned copies may still run
         loan_stuck_ = true;
         return false;
@@ -1900,12 +1901,12 @@ bool InklingModel::recall_loan(void* stream, const std::string& event) {
     size_t queued = 0;
     for (auto it = loan_list_.rbegin(); it != loan_list_.rend(); ++it, ++queued) {
         const size_t i = *it;
-        if (cudaMemsetAsync(layers_[i / (size_t) ne].blob_table + i % (size_t) ne, 0, 8, st) != cudaSuccess) {
-            cudaGetLastError();
+        if (hipMemsetAsync(layers_[i / (size_t) ne].blob_table + i % (size_t) ne, 0, 8, st) != hipSuccess) {
+            hipGetLastError();
             break;
         }
     }
-    if (cudaStreamSynchronize(st) != cudaSuccess) {   // the cleared entries are not confirmed: a reader may still run
+    if (hipStreamSynchronize(st) != hipSuccess) {   // the cleared entries are not confirmed: a reader may still run
         loan_stuck_ = true;
         wedge();
         basalt::log::error("basalt inkling2", "the prompt loan's copies could not be recalled");
@@ -2004,7 +2005,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
         Range& r = ranges_[i];
         if (!r.handle) continue;
         std::unique_ptr<uint8_t[]> keep(new (std::nothrow) uint8_t[r.own]);
-        if (!keep || basalt::core::device_copy(keep.get(), r.va, r.own, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (!keep || basalt::core::device_copy(keep.get(), r.va, r.own, hipMemcpyDeviceToHost) != hipSuccess) {
             err = "no RAM for the experts the image encoder borrows from";
             break;
         }
@@ -2031,7 +2032,7 @@ void InklingModel::refill() {
     for (auto it = lent_ranges_.rbegin(); it != lent_ranges_.rend(); ++it) {
         Range& r = ranges_[it->range];
         if (!(r.handle = core::vmm::map(r.va, r.own)) ||
-            basalt::core::device_copy(r.va, it->bytes.get(), r.own, cudaMemcpyHostToDevice) != cudaSuccess) {
+            basalt::core::device_copy(r.va, it->bytes.get(), r.own, hipMemcpyHostToDevice) != hipSuccess) {
             // nothing may run on these experts now: the card is out of memory it just had
             basalt::log::error("basalt inkling2", "the experts lent to the image encoder cannot come back to the card");
             std::abort();

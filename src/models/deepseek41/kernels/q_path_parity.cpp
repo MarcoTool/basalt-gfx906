@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // Query-path parity: q_latent's normed latent against a double-precision CPU norm of the same projection, its fused
 // q8_1 rows against native_quantize_q8_1 of the latent (byte for byte), each token independent of the call's width.
 // Prints a microbench line.
@@ -5,7 +6,7 @@
 #include "basalt/models/deepseek41/attn.hpp"
 #include "test_util.hpp"
 
-#include <cuda_fp16.h>
+#include <hip/hip_fp16.h>
 
 #include <random>
 
@@ -26,8 +27,8 @@ void put_half(uint8_t* p, float v) {
 
 int main() {
     dstest::Verdict v;
-    cudaStream_t st;
-    dstest::check(cudaStreamCreate(&st), "stream");
+    hipStream_t st;
+    dstest::check(hipStreamCreate(&st), "stream");
     std::vector<uint8_t> w((size_t) kAttnQRank * kBlocks * kBsz);
     std::mt19937 g(99);
     for (auto& b : w) b = (uint8_t) g();
@@ -49,7 +50,7 @@ int main() {
     const size_t xb = K::native_q8_1_bytes(kAttnEmbd, 1);
     for (int t = 0; t < TM; ++t)
         q_latent(xq.p + t * xb, qw, 1, qr1.p + (size_t) t * kAttnQRank, q81.p + t * qb, st);
-    dstest::check(cudaStreamSynchronize(st), "q_latent");
+    dstest::check(hipStreamSynchronize(st), "q_latent");
     const auto got = qr.down(), r = raw.down(), got1 = qr1.down();
     const auto b = q8.down(), bref = q8_ref.down(), b1 = q81.down();
     double se = 0, sr = 0, worst = 0;

@@ -1,6 +1,7 @@
 // src/kernels/cpu/native_expert.cpp - native (GGUF-form) experts on the CPU through the extracted ggml dot products.
 // See the header.  The activation quantizers and the row dot products here are ggml's (src/kernels/cpu/ggml), so an
 // IQ expert computes what llama.cpp's CPU backend computes for it.
+#include "basalt/core/dprof.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
@@ -24,6 +25,15 @@
 #include <algorithm>
 #include <cstring>
 #include <vector>
+
+extern "C" int basalt_iq1s_fast_on;   // ggml_cpu_dots.c (AVX2 build): the gfx906 port's IQ1_S dot switch
+namespace {
+const bool g_fast_hook_set = [] {
+    basalt::dprof::fast_hook = [](int v) { basalt_iq1s_fast_on = v; };
+    if (const char* e = std::getenv("BASALT_IQ1S_FAST")) basalt_iq1s_fast_on = std::atoi(e);
+    return true;
+}();
+}  // namespace
 
 namespace basalt::kernels::cpu {
 namespace {

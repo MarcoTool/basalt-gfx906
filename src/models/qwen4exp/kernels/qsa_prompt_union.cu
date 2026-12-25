@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/qsa_prompt_union.cu - see include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp.
 //
 // Query-tile block-union sparse GQA for the prompt path, adapted from NInfer (Apache-2.0, see THIRD_PARTY_LICENSES),
@@ -13,8 +15,8 @@
 #include "basalt/log.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cmath>
@@ -165,7 +167,7 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
         int inc = s;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int v = __shfl_up_sync(0xffffffffu, inc, o);
+            const int v = w32_shfl_up(0xffffffffu, inc, o);
             if (lane >= o) inc += v;
         }
         if (lane == 31) wsum[w] = inc;
@@ -211,7 +213,7 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
         base += total;
         __syncthreads();
     }
-    const unsigned lv = __ballot_sync(0xffffffffu, n > 0);
+    const unsigned lv = w32_ballot(0xffffffffu, n > 0);
     if (lane == 0) wsum[w] = lv != 0u;
     __syncthreads();
     if (t == 0) {
@@ -402,7 +404,7 @@ __global__ void __launch_bounds__(256, 1)
         else stage(false);
         cp_commit();
         // a stage none of this warp's query's cells reach leaves its state as it is (alpha 1, p 0): skip its MMAs
-        const bool mine = __any_sync(0xffffffffu, lane < N / 4 && (s.mask[lane] & (0x01010101u << warp)));
+        const bool mine = w32_any(0xffffffffu, lane < N / 4 && (s.mask[lane] & (0x01010101u << warp)));
         float score[N / 16][4];
 #pragma unroll
         for (int n = 0; n < N / 16; ++n) {
@@ -444,7 +446,7 @@ __global__ void __launch_bounds__(256, 1)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
 #pragma unroll
-            for (int o = 4; o <= 16; o <<= 1) m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], o));
+            for (int o = 4; o <= 16; o <<= 1) m[h] = fmaxf(m[h], w32_shfl_xor(0xffffffffu, m[h], o));
             const float prev = mx[h];
             mx[h] = fmaxf(mx[h], m[h]);
             smx[h] = mx[h] == -INFINITY ? 0.0f : mx[h] * scale;
@@ -464,8 +466,8 @@ __global__ void __launch_bounds__(256, 1)
             const int src = lid * 8 + gid / 2;
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                const unsigned lo = __shfl_sync(0xffffffffu, packed[j], src);
-                const unsigned hi = __shfl_sync(0xffffffffu, packed[j], src + 4);
+                const unsigned lo = w32_shfl(0xffffffffu, packed[j], src);
+                const unsigned hi = w32_shfl(0xffffffffu, packed[j], src + 4);
                 pf[n][j] = __byte_perm(lo, hi, (gid & 1) ? 0x7632 : 0x5410);
             }
         }
@@ -493,7 +495,7 @@ __global__ void __launch_bounds__(256, 1)
         for (int h = 0; h < 2; ++h) {
             float l = sum[h];
 #pragma unroll
-            for (int o = 4; o <= 16; o <<= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
+            for (int o = 4; o <= 16; o <<= 1) l += w32_shfl_xor(0xffffffffu, l, o);
             inv[h] = l > 0.0f ? 1.0f / l : 0.0f;
         }
         // acc[n][j]: dim 16 n + gid + 8 (j / 2), head 2 lid + j % 2; lanes of even gid write the pair (dim, dim + 1)
@@ -502,7 +504,7 @@ __global__ void __launch_bounds__(256, 1)
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float x = acc[n][j] * inv[j % 2];
-                const float y = __shfl_xor_sync(0xffffffffu, x, 4);
+                const float y = w32_shfl_xor(0xffffffffu, x, 4);
                 if (!(gid & 1)) {
                     const int h = head * UHEADS + lid * 2 + j % 2, d = n * 16 + gid + (j / 2) * 8;
                     const size_t at = ((size_t) qi * n_head + h) * 256 + d;
@@ -637,7 +639,7 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int k = j * 4 + (lane >> 3), c = slice * 8 + (lane & 7);
-                const int r = __shfl_sync(0xffffffffu, rows, k);
+                const int r = w32_shfl(0xffffffffu, rows, k);
                 uint8_t* dst = s.c.codes + (first_key + k) * 256 + c * 16;
                 if (r >= 0) cp16(dst, codes + (size_t) r * 256 + c * 16);
                 else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
@@ -653,7 +655,7 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int k = slice * 8 + j, row = first_key + k, d = lane * 8;
-                const int r = __shfl_sync(0xffffffffu, rows, k);
+                const int r = w32_shfl(0xffffffffu, rows, k);
                 uint16_t* dst = base + row * 256 + swz(row, d);
                 if (r >= 0) cp16(dst, pool + (size_t) r * 256 + d);
                 else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
@@ -702,7 +704,7 @@ __global__ void __launch_bounds__(256, 2)
         cp_wait0();
         pair_sync();   // K arrived (and the previous stage's PV is done with the decoded tile)
         expand(slice);   // each D warp decodes the K half it staged and reads
-        __syncwarp();   // ... and only then stages V's codes over that half
+        w32_syncwarp();   // ... and only then stages V's codes over that half
         stage(false, rows);
         cp_commit();
         float score[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -716,7 +718,7 @@ __global__ void __launch_bounds__(256, 2)
         }
         // the partial logits into this warp's expired K slice (its 16 keys' rows, its half of the dimensions: no other
         // warp reads it, and the swizzle stays inside the half)
-        __syncwarp();
+        w32_syncwarp();
         *reinterpret_cast<float4*>(s.c.dec + (first_key + (lane >> 3)) * 256 + slice * 128 + (lane & 7) * 8) =
             make_float4(score[0], score[1], score[2], score[3]);
         cp_wait0();
@@ -732,7 +734,7 @@ __global__ void __launch_bounds__(256, 2)
             if (start + first_key + gid + (j / 2) * 8 >= end) score[j] = -INFINITY;
         // each D warp decodes V into the partner's half: the only bytes of it still read are the partner's logits,
         // which this warp has just read
-        __syncwarp();
+        w32_syncwarp();
         expand(slice ^ 1);
         pair_sync();   // V decoded (and the K area's logits read before the next K lands)
         const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
@@ -749,7 +751,7 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
 #pragma unroll
-            for (int o = 4; o <= 16; o <<= 1) m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], o));
+            for (int o = 4; o <= 16; o <<= 1) m[h] = fmaxf(m[h], w32_shfl_xor(0xffffffffu, m[h], o));
             const float prev = mx[h];
             mx[h] = fmaxf(mx[h], m[h]);
             smx[h] = mx[h] == -INFINITY ? 0.0f : mx[h] * scale;
@@ -768,8 +770,8 @@ __global__ void __launch_bounds__(256, 2)
             const int src = lid * 8 + gid / 2;
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                const unsigned lo = __shfl_sync(0xffffffffu, packed[j], src);
-                const unsigned hi = __shfl_sync(0xffffffffu, packed[j], src + 4);
+                const unsigned lo = w32_shfl(0xffffffffu, packed[j], src);
+                const unsigned hi = w32_shfl(0xffffffffu, packed[j], src + 4);
                 pf[j] = __byte_perm(lo, hi, (gid & 1) ? 0x7632 : 0x5410);
             }
         }
@@ -793,7 +795,7 @@ __global__ void __launch_bounds__(256, 2)
     for (int h = 0; h < 2; ++h) {
         float l = sum[h];
 #pragma unroll
-        for (int o = 4; o <= 16; o <<= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
+        for (int o = 4; o <= 16; o <<= 1) l += w32_shfl_xor(0xffffffffu, l, o);
         if (gid == 0 && slice == 0) {
             s.fin.mxs[seq * UHEADS + lid * 2 + h] = l > 0.0f ? smx[h] : -INFINITY;
             s.fin.sums[seq * UHEADS + lid * 2 + h] = l;
@@ -874,12 +876,12 @@ template <bool Q8, bool GATE, bool BF>
 bool split_d_ready() {
     static std::atomic<bool> attr[64];
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(split_d_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int) sizeof(SplitSmem<Q8>)) != cudaSuccess) {
-            cudaGetLastError();
+        if (hipFuncSetAttribute(reinterpret_cast<const void*>(split_d_kernel<Q8, GATE, BF>), hipFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(SplitSmem<Q8>)) != hipSuccess) {
+            hipGetLastError();
             return false;
         }
         attr[dev].store(true, std::memory_order_release);
@@ -890,12 +892,12 @@ template <bool Q8, bool GATE, bool BF>
 bool union_attn_ready() {
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(union_attn_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int) sizeof(UnionSmem<Q8>)) != cudaSuccess) {
-            cudaGetLastError();
+        if (hipFuncSetAttribute(reinterpret_cast<const void*>(union_attn_kernel<Q8, GATE, BF>), hipFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(UnionSmem<Q8>)) != hipSuccess) {
+            hipGetLastError();
             return false;
         }
         attr[dev].store(true, std::memory_order_release);
@@ -906,7 +908,7 @@ bool union_attn_ready() {
 template <bool Q8, bool GATE, bool BF>
 bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                     const UnionTile* tiles, int64_t n_q, const QsaShapes& s, float* attn, const void* qf,
-                    uint16_t* o16, RowQ rq, cudaStream_t st) {
+                    uint16_t* o16, RowQ rq, hipStream_t st) {
     if (!split_d_ready<Q8, GATE, BF>()) return false;
     const int bytes = (int) sizeof(SplitSmem<Q8>);
     // one KV head's pages stay resident across neighboring query CTAs (z is the head)
@@ -917,7 +919,7 @@ bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids
 
 template <bool Q8, bool GATE, bool BF>
 bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
-                 const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
+                 const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, hipStream_t st) {
     if (!union_attn_ready<Q8, GATE, BF>()) return false;
     const int bytes = (int) sizeof(UnionSmem<Q8>);
     union_attn_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
@@ -938,12 +940,12 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
     if (pools.k_q80 || pools.k_q4 || pools.v_q4 || pools.v_q51) return false;
     const bool q8 = pools.k_q != nullptr;
     if (q8 ? (!pools.v_q || !pools.k_scale || !pools.v_scale) : (!pools.k_pool || !pools.v_pool)) return false;
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     UnionTile* tiles = reinterpret_cast<UnionTile*>(((uintptr_t) scratch + 255) & ~(uintptr_t) 255);
     const int groups = (int) ((n_q + UQ - 1) / UQ);
     RowQ rq{q_codes, q_scales, reinterpret_cast<int*>(tiles + groups), nullptr};
     rq.pamax = reinterpret_cast<float*>(rq.count + n_q);
-    if (q_codes) cudaMemsetAsync(rq.count, 0, (size_t) n_q * sizeof(int), st);
+    if (q_codes) hipMemsetAsync(rq.count, 0, (size_t) n_q * sizeof(int), st);
     // the cap: BASALT_QSA_UNION_CAP (blocks, 1 .. ULIMIT) for a sweep, else ULIMIT; the output is deterministic for a cap
     static const int limit = [] {
         const char* e = std::getenv("BASALT_QSA_UNION_CAP");
@@ -962,9 +964,9 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
                          launch_split_d<false, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
                    : launch_attn<false, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
                          launch_split_d<false, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "qsa_prompt_attn_union: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "qsa_prompt_attn_union: %s", hipGetErrorString(e));
         std::exit(1);
     }
     return ok;
@@ -973,9 +975,9 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
 }  // namespace
 
 void qsa_prompt_union_warm() {
-    cudaFuncAttributes a;
-    (void) cudaFuncGetAttributes(&a, union_kernel);
-    (void) cudaGetLastError();
+    hipFuncAttributes a;
+    (void) hipFuncGetAttributes(&a,reinterpret_cast<const void*>(union_kernel));
+    (void) hipGetLastError();
     // the int8 KV's gated kernels (the prompt's default): their first call otherwise loads them inside the first prompt
     (void) union_attn_ready<true, true, true>();
     (void) split_d_ready<true, true, true>();

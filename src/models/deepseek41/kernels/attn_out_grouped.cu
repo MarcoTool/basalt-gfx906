@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d:
 // ggml/src/ggml-cuda/{quantize.cu,vecdotq.cuh,mmvq.cu,common.cuh}
 // and ggml/src/ggml-common.h.
@@ -24,11 +26,12 @@
 // Each output row runs the arithmetic of native_q5_k_mmvq / native_q6_k_mmvq / native_q8_0_mmvq with one column
 // (same q8_1 activation, same per-block order, same cross-warp and shuffle reduction), so the results are bitwise equal.
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/g906_mv.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "attn_out_grouped.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -75,7 +78,7 @@ __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
 
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
-    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
+    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += w32_shfl_xor(0xffffffff, x, offset, WARP);
     return x;
 }
 
@@ -275,7 +278,7 @@ wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Blo
 }
 
 template <typename F>
-void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, cudaStream_t s) {
+void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, hipStream_t s) {
     const dim3 grid(kAttnOutRank, kAttnGroups), block(WARP, WARPS);
     const auto* w = static_cast<const typename F::Block*>(wo_a);
     const auto* x = static_cast<const Q81Block*>(xq);
@@ -294,13 +297,20 @@ void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, cudaStrea
 }  // namespace
 
 bool wo_a_grouped(int type, const void* wo_a, const void* xq, float* oa, int n_tokens, void* stream) {
-    const auto s = static_cast<cudaStream_t>(stream);
+    const auto s = static_cast<hipStream_t>(stream);
     if (type != 14 && type != 13 && type != 8) return false;
     if (n_tokens < 1 || n_tokens > 8) throw std::invalid_argument("wo_a_grouped: tokens");
+    // gfx906: token t's group g column is q8_1 column t * 8 + g; output row g * 1024 + r of token t at t * 8192
+    if (kernels::g906_mv_grouped(type, wo_a, xq, oa, kAttnGroupIn, kAttnGroups * kAttnOutRank, kAttnOutRank, n_tokens,
+                                 kAttnGroups * (kAttnGroupIn / 32), kAttnGroupIn / 32, kAttnGroups * kAttnOutRank,
+                                 stream)) {
+        if (hipGetLastError() != hipSuccess) throw std::runtime_error("wo_a_grouped: launch failed");
+        return true;
+    }
     if (type == 14) launch<Q6Fmt>(wo_a, xq, oa, n_tokens, s);
     else if (type == 13) launch<Q5Fmt>(wo_a, xq, oa, n_tokens, s);
     else launch<Q8Fmt>(wo_a, xq, oa, n_tokens, s);
-    if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("wo_a_grouped: launch failed");
+    if (hipGetLastError() != hipSuccess) throw std::runtime_error("wo_a_grouped: launch failed");
     return true;
 }
 

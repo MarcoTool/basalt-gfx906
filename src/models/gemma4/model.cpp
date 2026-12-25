@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/gemma4/model.cpp - loads a Gemma 4 pack: the dense weights to the main card, the embedding to mapped host
 // memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
 // many as the rest of it holds and the others in RAM.
@@ -17,7 +18,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -155,9 +156,9 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
     s.keep_homes = true;   // a prompt stages the RAM experts beside the homes, it borrows no slot
-    if (cudaHostAlloc((void**) &tier_rows_, (size_t) kMoePairs * g.n_embd * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
-        cudaSuccess) {
-        cudaGetLastError();
+    if (hipHostAlloc((void**) &tier_rows_, (size_t) kMoePairs * g.n_embd * sizeof(float), hipHostMallocMapped | hipHostMallocPortable) !=
+        hipSuccess) {
+        hipGetLastError();
         tier_rows_ = nullptr;
         err = "cannot pin the experts' host rows";
         return false;
@@ -172,16 +173,16 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
 Gemma4Model::~Gemma4Model() {
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
-    if (clear_stream_) cudaStreamDestroy(clear_stream_);
-    if (tier_rows_) cudaFreeHost(tier_rows_);
-    for (void* p : dev_) cudaFree(p);
-    if (embd_host_) cudaFreeHost(embd_host_);
+    if (clear_stream_) hipStreamDestroy(clear_stream_);
+    if (tier_rows_) hipHostFree(tier_rows_);
+    for (void* p : dev_) hipFree(p);
+    if (embd_host_) hipHostFree(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
 void* Gemma4Model::device_buf(uint64_t bytes) {
     void* p = nullptr;
-    if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+    if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
     dev_.push_back(p);
     return p;
 }
@@ -248,7 +249,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "gemma4: " + err};
     flags_ = req;
-    cudaGetDevice(&device_);
+    hipGetDevice(&device_);
     kv_ = req.kv == "fp8" ? KvType::F8 : KvType::F16;
     const Geometry& g = pack_.geo;
     desc_.arch = "gemma4";
@@ -273,9 +274,9 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     {
         const TensorRef* t = pack_.find("token_embd.weight");
         if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd.weight is not BF16 [n_embd][n_vocab]");
-        if (cudaHostAlloc((void**) &embd_host_, t->bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
+        if (hipHostAlloc((void**) &embd_host_, t->bytes, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess)
             return fail("cannot pin the token embedding's host memory");
-        if (cudaHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != cudaSuccess) return fail("cannot map the token embedding");
+        if (hipHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != hipSuccess) return fail("cannot map the token embedding");
         core::LoadItem it;
         it.file = file;
         it.off = t->offset;
@@ -290,7 +291,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     {   // the router input's unweighted norm
         std::vector<float> one((size_t) E, 1.f);
         if (!(ones_ = (float*) device_buf((uint64_t) E * 4)) ||
-            core::device_copy(ones_, one.data(), one.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+            core::device_copy(ones_, one.data(), one.size() * 4, hipMemcpyHostToDevice) != hipSuccess)
             return fail("out of device memory for the small tables");
     }
     // the rotary tables of the two layer kinds, for the longest context the model takes
@@ -302,8 +303,8 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         rope_tables(sh.hd, sh.rot, kind == 0 ? g.rope_base_swa : g.rope_base, want, lo.data(), hi.data());
         float* dl = (float*) device_buf(lo.size() * 4);
         float* dh = (float*) device_buf(hi.size() * 4);
-        if (!dl || !dh || core::device_copy(dl, lo.data(), lo.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
-            core::device_copy(dh, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+        if (!dl || !dh || core::device_copy(dl, lo.data(), lo.size() * 4, hipMemcpyHostToDevice) != hipSuccess ||
+            core::device_copy(dh, hi.data(), hi.size() * 4, hipMemcpyHostToDevice) != hipSuccess)
             return fail("out of device memory for the rotary tables");
         (kind == 0 ? rope_swa_ : rope_full_) = {dl, dh};
     }
@@ -481,8 +482,8 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
     }
     if (pooled_) {
         int lo = 0, hi = 0;
-        cudaDeviceGetStreamPriorityRange(&lo, &hi);
-        if (cudaStreamCreateWithPriority(&clear_stream_, cudaStreamNonBlocking, hi) != cudaSuccess)
+        hipDeviceGetStreamPriorityRange(&lo, &hi);
+        if (hipStreamCreateWithPriority(&clear_stream_, hipStreamNonBlocking, hi) != hipSuccess)
             return {model::Status::Error, "gemma4: cannot create a stream"};
     }
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {

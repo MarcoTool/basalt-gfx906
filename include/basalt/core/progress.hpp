@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/core/progress.hpp - whether a request is still moving, and where it is.
 //
 // The engine's host loop and the GPU wait on each other through flags; a protocol bug there does not crash, it

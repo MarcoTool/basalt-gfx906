@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -15,7 +16,7 @@
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -380,7 +381,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
 void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids, int64_t k) {
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;
-    cudaStream_t cs = (cudaStream_t) stream;
+    hipStream_t cs = (hipStream_t) stream;
 
     if (phase == HitPhase::Launch) {
         d.decided = false;
@@ -433,9 +434,9 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         // `hit_out` is ZEROED rather than overwritten: the kernel writes only the rows this layer's hits own,
         // so a row that was a hit last layer and a miss this one would still hold last layer's expert and
         // `add_inplace` would sum it in.  Finite, plausible, wrong.
-        if (cudaMemsetAsync(d.hit_out, 0, (size_t) d.parts_elems * sizeof(float), cs) != cudaSuccess ||
-            cudaMemcpyAsync(d.d_slot, d.h_slot.data(), list_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
-            cudaMemcpyAsync(d.d_dst, d.h_dst.data(), list_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+        if (hipMemsetAsync(d.hit_out, 0, (size_t) d.parts_elems * sizeof(float), cs) != hipSuccess ||
+            hipMemcpyAsync(d.d_slot, d.h_slot.data(), list_bytes, hipMemcpyHostToDevice, cs) != hipSuccess ||
+            hipMemcpyAsync(d.d_dst, d.h_dst.data(), list_bytes, hipMemcpyHostToDevice, cs) != hipSuccess) {
             d.hit_fail = "the hit list could not be staged";
             d.failed = true;
             d.fail = d.hit_fail;
@@ -461,10 +462,10 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 d.x_q8_0_hit, d.hit_scratch, d.hit_out, cs, d.x_q8_0_hit_scale);
         d.hit_pending = true;
         if (d.hit_done != nullptr) {
-            cudaEventRecord((cudaEvent_t) d.hit_done, cs);
+            hipEventRecord((hipEvent_t) d.hit_done, cs);
             // ONE driver entry here: if the work was waiting for the host to enter the driver, this is what lets it
             // start while the pool runs.
-            (void) cudaEventQuery((cudaEvent_t) d.hit_done);
+            (void) hipEventQuery((hipEvent_t) d.hit_done);
         }
         return;
     }
@@ -476,7 +477,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
     // so it is the LAST chance to observe a late start: a NOT-READY here means the work had not finished by the
     // time the pool returned, and with no poke in front of it that can only be because it began after.
     if (d.hit_done != nullptr) {
-        if (cudaEventQuery((cudaEvent_t) d.hit_done) == cudaSuccess) ++d.hit_ready;
+        if (hipEventQuery((hipEvent_t) d.hit_done) == hipSuccess) ++d.hit_ready;
         else ++d.hit_late;
     }
     basalt::kernels::add_inplace(d.parts_out, d.hit_out, d.parts_elems, cs);

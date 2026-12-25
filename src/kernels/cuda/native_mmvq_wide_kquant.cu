@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // Exact wide-column (ncols > 8) Q6_K, Q5_K, and Q4_K MMVQ on int8 tensor cores (mma.sync.aligned.m16n8k32.s8).
 //
 // Q6_K: each 256-element block splits into 4 byte-disjoint quarters hs = 0..3 (iqs = 8 * hs + q, q = 0..7),
@@ -166,7 +168,7 @@ native_q6k_mma_wide_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Bloc
     }
     __syncthreads();
     wide_reduce_epilogue<NTILES, 128>(s_part, y, row0, c0, nc, n_out, std::size_t(n_out));
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP port: the trap, not an empty kernel
     __trap();
 #endif
 }
@@ -296,10 +298,10 @@ native_q45k_mma_wide_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4
                                         mine ? v10_a : 0u, mine ? v10_b : 0u, b0_0, b1_0);
                     detail::wide_mma_s8(d1, mine ? v01_a : 0u, mine ? v01_b : 0u,
                                         mine ? v11_a : 0u, mine ? v11_b : 0u, b0_1, b1_1);
-                    const int d2_0_c0 = __shfl_sync(0xffffffff, d2_0_my, 4 * (2 * t) + q);
-                    const int d2_0_c1 = __shfl_sync(0xffffffff, d2_0_my, 4 * (2 * t + 1) + q);
-                    const int d2_1_c0 = __shfl_sync(0xffffffff, d2_1_my, 4 * (2 * t) + q);
-                    const int d2_1_c1 = __shfl_sync(0xffffffff, d2_1_my, 4 * (2 * t + 1) + q);
+                    const int d2_0_c0 = w32_shfl(0xffffffff, d2_0_my, 4 * (2 * t) + q);
+                    const int d2_0_c1 = w32_shfl(0xffffffff, d2_0_my, 4 * (2 * t + 1) + q);
+                    const int d2_1_c0 = w32_shfl(0xffffffff, d2_1_my, 4 * (2 * t) + q);
+                    const int d2_1_c1 = w32_shfl(0xffffffff, d2_1_my, 4 * (2 * t + 1) + q);
 
                     float sd0 = 0.0f, sm0 = 0.0f;
                     sd0 += d8_0_c0 * (d0[0] * sc0_a); sm0 += d8_0_c0 * (d2_0_c0 * m0_a);
@@ -341,7 +343,7 @@ native_q45k_mma_wide_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4
     }
     __syncthreads();
     wide_reduce_epilogue<NTILES, 256>(s_part, y, row0, c0, nc, n_out, std::size_t(n_out));
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP port: the trap, not an empty kernel
     __trap();
 #endif
 }
@@ -356,42 +358,45 @@ std::mutex& kquant_wide_mutex() {
 int kquant_wide_mma_ready() {
     static std::atomic<int> state[64];   // 0 unknown, -1 unsupported, 1 <=32 KiB smem, 2 <=64 KiB dynamic smem
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void) cudaGetLastError();
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void) hipGetLastError();
         return 0;
     }
+#if defined(BASALT_HIP)
+    return 0;   // HIP port: no int8 tensor cores on gfx906; callers take the dp4a kernels
+#endif
     int v = state[dev].load(std::memory_order_acquire);
     if (v == 0) {
         std::lock_guard<std::mutex> lk(kquant_wide_mutex());
         v = state[dev].load(std::memory_order_relaxed);
         if (v == 0) {
             int major = 0, sms = 0;
-            cudaFuncAttributes fa[7]{};
+            hipFuncAttributes fa[7]{};
             const bool ok =
-                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[0], native_q6k_mma_wide_kernel) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[1], native_q45k_mma_wide_kernel<true, 1>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[2], native_q45k_mma_wide_kernel<true, 2>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[3], native_q45k_mma_wide_kernel<true, 4>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[4], native_q45k_mma_wide_kernel<false, 1>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[5], native_q45k_mma_wide_kernel<false, 2>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[6], native_q45k_mma_wide_kernel<false, 4>) == cudaSuccess &&
+                hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, dev) == hipSuccess &&
+                hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+                hipFuncGetAttributes(&fa[0],reinterpret_cast<const void*>(native_q6k_mma_wide_kernel)) == hipSuccess &&
+                hipFuncGetAttributes(&fa[1],reinterpret_cast<const void*>(native_q45k_mma_wide_kernel<true, 1>)) == hipSuccess &&
+                hipFuncGetAttributes(&fa[2],reinterpret_cast<const void*>(native_q45k_mma_wide_kernel<true, 2>)) == hipSuccess &&
+                hipFuncGetAttributes(&fa[3],reinterpret_cast<const void*>(native_q45k_mma_wide_kernel<true, 4>)) == hipSuccess &&
+                hipFuncGetAttributes(&fa[4],reinterpret_cast<const void*>(native_q45k_mma_wide_kernel<false, 1>)) == hipSuccess &&
+                hipFuncGetAttributes(&fa[5],reinterpret_cast<const void*>(native_q45k_mma_wide_kernel<false, 2>)) == hipSuccess &&
+                hipFuncGetAttributes(&fa[6],reinterpret_cast<const void*>(native_q45k_mma_wide_kernel<false, 4>)) == hipSuccess &&
                 major >= 8 && sms > 0 &&
                 fa[0].ptxVersion >= 80 && fa[1].ptxVersion >= 80 && fa[2].ptxVersion >= 80 &&
                 fa[3].ptxVersion >= 80 && fa[4].ptxVersion >= 80 && fa[5].ptxVersion >= 80 &&
                 fa[6].ptxVersion >= 80;
             if (!ok) {
-                (void) cudaGetLastError();
+                (void) hipGetLastError();
                 v = -1;
             } else {
                 const int smem64 = int(wide_part_smem_bytes<4>());
                 const bool s64 =
-                    cudaFuncSetAttribute(native_q45k_mma_wide_kernel<true, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         smem64) == cudaSuccess &&
-                    cudaFuncSetAttribute(native_q45k_mma_wide_kernel<false, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         smem64) == cudaSuccess;
-                if (!s64) (void) cudaGetLastError();
+                    hipFuncSetAttribute(reinterpret_cast<const void*>(native_q45k_mma_wide_kernel<true, 4>), hipFuncAttributeMaxDynamicSharedMemorySize,
+                                         smem64) == hipSuccess &&
+                    hipFuncSetAttribute(reinterpret_cast<const void*>(native_q45k_mma_wide_kernel<false, 4>), hipFuncAttributeMaxDynamicSharedMemorySize,
+                                         smem64) == hipSuccess;
+                if (!s64) (void) hipGetLastError();
                 v = s64 ? 2 : 1;
             }
             state[dev].store(v, std::memory_order_release);
@@ -402,7 +407,7 @@ int kquant_wide_mma_ready() {
 
 template <bool IsQ5K>
 bool launch_q45k(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
-                 int sms, int cap, cudaStream_t s) {
+                 int sms, int cap, hipStream_t s) {
     using Block = std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4KBlock>;
     const auto* w = static_cast<const Block*>(weights);
     const auto* x = static_cast<const WideQ81Block*>(x_q8_1);
@@ -440,7 +445,8 @@ bool launch_kquant_wide(int ggml_type, const void* weights, const void* x_q8_1, 
     const int sms = wide_device_sms();
     const int cap = sms > 0 ? kquant_wide_mma_ready() : 0;
     if (cap == 0) return false;
-    const auto s = static_cast<cudaStream_t>(stream);
+    BASALT_GFX906_STUB("native_q6k/q45k_mma_wide_kernel (int8 mma.sync)");   // HIP port M0 (unreachable: cap is 0 on HIP)
+    const auto s = static_cast<hipStream_t>(stream);
     if (ggml_type == 14) {
         // Fall back to the 2-row tiled kernel when 16-row W16 tiles would not occupy every SM.
         const auto* w = static_cast<const WideQ6KBlock*>(weights);

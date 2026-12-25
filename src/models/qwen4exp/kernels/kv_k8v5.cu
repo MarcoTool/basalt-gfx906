@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/kv_k8v5.cu - see include/basalt/models/qwen4exp/kernels/kv_k8v5.hpp.
 //
 // The packers quantize against the STORED fp16 scales (as kv_q8.cu does), so a kernel and a host reference that
@@ -6,7 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdlib>
 #include "basalt/log.hpp"
@@ -15,9 +16,9 @@ namespace basalt::kernels {
 namespace {
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "kv_k8v5: %s: %s", what, cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "kv_k8v5: %s: %s", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -162,7 +163,7 @@ void kv_append_k8v5_step(uint8_t* k_q80, uint8_t* v_q51, const int32_t* page_tab
                          uint8_t* hk_q80, uint8_t* hv_q51) {
     validate(s, "kv_append_k8v5");
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / K8V5_BLOCK), 2);
-    kv_append_k8v5_kernel<<<grid, K8V5_BLOCK, 0, (cudaStream_t) stream>>>(
+    kv_append_k8v5_kernel<<<grid, K8V5_BLOCK, 0, (hipStream_t) stream>>>(
         k_q80, v_q51, hk_q80, hv_q51, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
     check("kv_append_k8v5 launch");
 }
@@ -173,7 +174,7 @@ void kv_append_k8v5(uint8_t* k_q80, uint8_t* v_q51, const int32_t* page_table, i
     if (T <= 0) return;
     validate(s, "kv_append_k8v5");
     const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (2 * (s.head_dim / K8V5_BLOCK)));
-    kv_append_k8v5_batch_kernel<<<grid, K8V5_BLOCK, 0, (cudaStream_t) stream>>>(
+    kv_append_k8v5_batch_kernel<<<grid, K8V5_BLOCK, 0, (hipStream_t) stream>>>(
         k_q80, v_q51, hk_q80, hv_q51, sk_q80, sv_q51, page_table, pos0, K, V, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
     check("kv_append_k8v5 batch launch");
 }
@@ -185,7 +186,7 @@ void kv_gather_k8v5_step(const uint8_t* k_q80, const uint8_t* v_q51, const int32
     if (max_ids <= 0) return;
     const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
     const unsigned blocks = (unsigned) ((total + 255) / 256);
-    kv_gather_k8v5_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+    kv_gather_k8v5_kernel<<<blocks, 256, 0, (hipStream_t) stream>>>(
         k_q80, v_q51, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
         v_scratch);
     check("kv_gather_k8v5 launch");

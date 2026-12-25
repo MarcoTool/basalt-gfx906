@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/engine.hpp - Flash-Next's serving state, ordered by resource lifetime.
 #pragma once
 
@@ -70,7 +71,7 @@ namespace basalt::models::qwen4exp { std::shared_ptr<basalt::program::ProbePeerP
 #include <cerrno>
 #include <cstddef>   // std::ptrdiff_t
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <array>
 #include <chrono>
@@ -215,13 +216,13 @@ private:
     // The worker feeds copies; the serving thread alone publishes residency.
     struct LoanReturn {
         serve_loans::LoanReturnState state;
-        std::vector<cudaEvent_t> events;
+        std::vector<hipEvent_t> events;
         std::atomic<size_t> recorded{0};
         std::atomic<bool> done{false};
         size_t windows = 0;
         std::string copy_error;
-        cudaStream_t stream = nullptr;
-        cudaEvent_t tail = nullptr;   // drain fence for an incompletely submitted batch
+        hipStream_t stream = nullptr;
+        hipEvent_t tail = nullptr;   // drain fence for an incompletely submitted batch
         bool residency_pending = false;   // reload from the host table before the next consumer
         std::thread worker;
 
@@ -296,11 +297,11 @@ private:
     // and nothing below runs).  It needs the adaptive tier's counts and the residency table.
     std::vector<double> heat{};
     Clock::time_point profile_saved_at{};
-    cudaStream_t adapt_stream{};
+    hipStream_t adapt_stream{};
     // swaps in flight - (residency index, slot) admitted when adapt_ev has completed
     std::vector<std::pair<int32_t, int32_t>> pending{};
     std::vector<std::array<int32_t, 3>> promoted{};   // (layer, in, out) of swaps from the peer
-    cudaEvent_t adapt_ev{};
+    hipEvent_t adapt_ev{};
     bool peer_landing{};
     std::vector<uint8_t> xlanding{};
     std::vector<std::pair<int32_t, int32_t>> pending_spare{};   // the RAM places the incoming experts free once resident
@@ -335,7 +336,7 @@ private:
     uint32_t xq_no{};
     bool xq_words{};
     uint32_t* xq_pin{};
-    cudaEvent_t p2p_ev{};
+    hipEvent_t p2p_ev{};
     bool xq_unsettled{};
     std::vector<std::pair<int32_t, int32_t>> xq_released{};
     std::vector<std::pair<int32_t, int32_t>> xq_spare_released{};
@@ -400,7 +401,7 @@ private:
     int home_dev_ = -1;
     void* rows_host_ = nullptr;      // a layer split: pinned host bounce of the last stage's rows to the MTP drafter on CUDA0
     size_t rows_host_bytes_ = 0;
-    int home_dev() { if (home_dev_ < 0 && cudaGetDevice(&home_dev_) != cudaSuccess) home_dev_ = -1; return home_dev_; }
+    int home_dev() { if (home_dev_ < 0 && hipGetDevice(&home_dev_) != hipSuccess) home_dev_ = -1; return home_dev_; }
     int64_t chunk_full{};
     int64_t kKvGrowCells{};
     static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifySegMaxT + 64;   // a decoding session's next window

@@ -1,8 +1,10 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/cvec.cu - see include/basalt/models/qwen4exp/kernels/cvec.hpp.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <stdexcept>
 
@@ -21,21 +23,21 @@ DevTables g_dev[kDevices];
 std::vector<float> g_dir_host, g_s_host;
 int cur_device() {
     int d = 0;
-    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kDevices) d = 0;
+    if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= kDevices) d = 0;
     return d;
 }
 bool upload_here(std::string& err) {
     DevTables& t = g_dev[cur_device()];
     if (t.dir != nullptr) return true;
     const int flag = g_on_host ? 1 : 0;
-    if (cudaMalloc(&t.dir, g_dir_host.size() * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&t.s, g_s_host.size() * sizeof(float)) != cudaSuccess || cudaMalloc(&t.on, sizeof(int)) != cudaSuccess ||
-        basalt::core::device_copy(t.dir, g_dir_host.data(), g_dir_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-        basalt::core::device_copy(t.s, g_s_host.data(), g_s_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-        basalt::core::device_copy(t.on, &flag, sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) {
-        if (t.dir != nullptr) cudaFree(t.dir);
-        if (t.s != nullptr) cudaFree(t.s);
-        if (t.on != nullptr) cudaFree(t.on);
+    if (hipMalloc(&t.dir, g_dir_host.size() * sizeof(float)) != hipSuccess ||
+        hipMalloc(&t.s, g_s_host.size() * sizeof(float)) != hipSuccess || hipMalloc(&t.on, sizeof(int)) != hipSuccess ||
+        basalt::core::device_copy(t.dir, g_dir_host.data(), g_dir_host.size() * sizeof(float), hipMemcpyHostToDevice) != hipSuccess ||
+        basalt::core::device_copy(t.s, g_s_host.data(), g_s_host.size() * sizeof(float), hipMemcpyHostToDevice) != hipSuccess ||
+        basalt::core::device_copy(t.on, &flag, sizeof(int), hipMemcpyHostToDevice) != hipSuccess) {
+        if (t.dir != nullptr) hipFree(t.dir);
+        if (t.s != nullptr) hipFree(t.s);
+        if (t.on != nullptr) hipFree(t.on);
         err = "control vector: device allocation failed";
         t = DevTables{};
         return false;
@@ -76,13 +78,13 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
     if (steer && mode == 0) {
         __shared__ float part[THREADS / 32];
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        for (int o = 16; o > 0; o >>= 1) dot += w32_shfl_xor(0xffffffffu, dot, o);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
         __syncthreads();
         if (threadIdx.x < 32) {
             float p = threadIdx.x < THREADS / 32 ? part[threadIdx.x] : 0.0f;
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+            for (int o = 16; o > 0; o >>= 1) p += w32_shfl_xor(0xffffffffu, p, o);
             if (threadIdx.x == 0) part[0] = p;
         }
         __syncthreads();
@@ -108,17 +110,17 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     if (n_embd < 1 || n_embd > (int64_t) THREADS * MAXK) { err = "control vector: unsupported n_embd"; return false; }
     if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
     int prev = 0;   // a new vector replaces the old one on every device
-    cudaGetDevice(&prev);
+    hipGetDevice(&prev);
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].dir == nullptr) continue;
-        cudaSetDevice(d);
-        cudaDeviceSynchronize();
-        cudaFree(g_dev[d].dir);
-        cudaFree(g_dev[d].s);
-        cudaFree(g_dev[d].on);
+        hipSetDevice(d);
+        hipDeviceSynchronize();
+        hipFree(g_dev[d].dir);
+        hipFree(g_dev[d].s);
+        hipFree(g_dev[d].on);
         g_dev[d] = DevTables{};
     }
-    cudaSetDevice(prev);
+    hipSetDevice(prev);
     g_cvec = Cvec{};
     g_dir_host = dir;
     g_s_host = s;
@@ -148,15 +150,15 @@ bool cvec_replicate(std::string& err) { return !g_cvec.loaded() || upload_here(e
 void cvec_set_enabled(bool on) {
     if (!g_cvec.loaded() || on == g_on_host) return;
     int prev = 0;
-    cudaGetDevice(&prev);
+    hipGetDevice(&prev);
     const int v = on ? 1 : 0;
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].on == nullptr) continue;
-        cudaSetDevice(d);
-        cudaDeviceSynchronize();   // nothing in flight may still read the flag
-        basalt::core::device_copy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
+        hipSetDevice(d);
+        hipDeviceSynchronize();   // nothing in flight may still read the flag
+        basalt::core::device_copy(g_dev[d].on, &v, sizeof(int), hipMemcpyHostToDevice);
     }
-    cudaSetDevice(prev);
+    hipSetDevice(prev);
     g_on_host = on;
 }
 
@@ -168,10 +170,10 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     const DevTables& t = g_dev[cur_device()];
     if (t.dir == nullptr) throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
     const dim3 grid((unsigned) T, (unsigned) g_cvec.hc);
-    cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
+    cvec_kernel<<<grid, THREADS, 0, (hipStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
                                                             (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
                                                             inj, inj_ld, write ? 1 : 0);
-    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
+    if (hipPeekAtLastError() != hipSuccess) throw std::runtime_error("cvec_apply: launch failed");
 }
 
 }  // namespace basalt::kernels

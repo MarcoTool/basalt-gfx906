@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/f16_bits.hpp - the fp16 conversions, written out, as bits.
 //
 // WHY THIS IS NOT `__float2half`.  `__float2half` has been seen producing wrong bits (not a rounding difference)
@@ -21,7 +22,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__CUDACC__)
+#if defined(__HIPCC__)
 #define F16_HD __host__ __device__
 #else
 #define F16_HD

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // DeepSeek-V4.1 query path: wq_a, q_norm, wq_b, RoPE on the last 64 dims of each head (build_attention41 in the
 // llama.cpp DeepSeek-V4.1 support).
 // MIT License
@@ -24,7 +26,7 @@
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/deepseek41/attn.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <stdexcept>
 
@@ -39,7 +41,7 @@ __global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const floa
     float ss = 0.f;
     for (int i = threadIdx.x; i < n; i += 256) ss = fmaf(row[i], row[i], ss);
 #pragma unroll
-    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    for (int o = 16; o; o >>= 1) ss += w32_shfl_xor(0xffffffffu, ss, o);
     __shared__ float part[8];
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
     __syncthreads();
@@ -61,7 +63,7 @@ size_t q_path_scratch_bytes(int n_tokens) { return kernels::native_q8_1_bytes(kA
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_latent: n_tokens");
     kernels::native_mmvq(w.wq_a_type, w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
-    rms_norm_rows_kernel<<<n_tokens, 256, 0, (cudaStream_t) stream>>>(qr, w.q_norm, kAttnQRank, w.rms_eps,
+    rms_norm_rows_kernel<<<n_tokens, 256, 0, (hipStream_t) stream>>>(qr, w.q_norm, kAttnQRank, w.rms_eps,
                                                                        static_cast<kernels::Q81Fm*>(qr_q8_1));
 }
 

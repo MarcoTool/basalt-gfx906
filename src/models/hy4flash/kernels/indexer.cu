@@ -1,10 +1,12 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/hy4flash/kernels/indexer.cu - the indexer of Hy4-flash's sparse layers for one token: the gated pooling of
 // the keys of 4 positions, the rotation of the indexer's heads, the relu score of every pooled key and the selection of
 // the best pools.
 #include "basalt/models/hy4flash/kernels.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <stdexcept>
 
@@ -13,7 +15,7 @@ namespace {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
@@ -254,10 +256,10 @@ __global__ void __launch_bounds__(BR * 32, BR == 8 ? 2 : 1) scores_mma_tiled_ker
                 float vb1 = wr0 * fmaxf(cb[1] + lb0.y, 0.f) + wr1 * fmaxf(cb[3] + lb1.y, 0.f);
 #pragma unroll
                 for (int o = 4; o < 32; o <<= 1) {
-                    va0 += __shfl_xor_sync(0xffffffffu, va0, o);
-                    va1 += __shfl_xor_sync(0xffffffffu, va1, o);
-                    vb0 += __shfl_xor_sync(0xffffffffu, vb0, o);
-                    vb1 += __shfl_xor_sync(0xffffffffu, vb1, o);
+                    va0 += w32_shfl_xor(0xffffffffu, va0, o);
+                    va1 += w32_shfl_xor(0xffffffffu, va1, o);
+                    vb0 += w32_shfl_xor(0xffffffffu, vb0, o);
+                    vb1 += w32_shfl_xor(0xffffffffu, vb1, o);
                 }
                 if (lane < 4) {
                     const int pa = p0 + lane * 2;
@@ -315,8 +317,8 @@ __global__ void __launch_bounds__(128) scores_mma_1row_kernel(const float* __res
         float v1 = wr0 * fmaxf(c[1], 0.f) + wr1 * fmaxf(c[3], 0.f);
 #pragma unroll
         for (int o = 4; o < 32; o <<= 1) {
-            v0 += __shfl_xor_sync(0xffffffffu, v0, o);
-            v1 += __shfl_xor_sync(0xffffffffu, v1, o);
+            v0 += w32_shfl_xor(0xffffffffu, v0, o);
+            v1 += w32_shfl_xor(0xffffffffu, v1, o);
         }
         if (lane < 4) {
             const int p = p0 + lane * 2;
@@ -359,7 +361,7 @@ __device__ __forceinline__ int block_excl_scan(int val, int* warp_sums, int t) {
     int x = val;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int v = __shfl_up_sync(0xffffffffu, x, o);
+        const int v = w32_shfl_up(0xffffffffu, x, o);
         if (lane >= o) x += v;
     }
     if (lane == 31) warp_sums[warp] = x;
@@ -368,7 +370,7 @@ __device__ __forceinline__ int block_excl_scan(int val, int* warp_sums, int t) {
         int ws = warp_sums[lane];
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int v = __shfl_up_sync(0xffffffffu, ws, o);
+            const int v = w32_shfl_up(0xffffffffu, ws, o);
             if (lane >= o) ws += v;
         }
         warp_sums[lane] = ws;
@@ -411,10 +413,10 @@ __global__ void __launch_bounds__(kSelThreads) select_kernel(const float* __rest
             int incl = s;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int v = __shfl_up_sync(0xffffffffu, incl, o);
+                const int v = w32_shfl_up(0xffffffffu, incl, o);
                 if (lane >= o) incl += v;
             }
-            const int first = __ffs(__ballot_sync(0xffffffffu, incl >= cur_rem)) - 1;
+            const int first = __ffs(w32_ballot(0xffffffffu, incl >= cur_rem)) - 1;
             if (lane == first) {
                 int c = incl - s, b = top;
                 for (; c + hist[b] < cur_rem; --b) c += hist[b];
@@ -454,7 +456,7 @@ __global__ void __launch_bounds__(kSelThreads) select_kernel(const float* __rest
         for (int base = 0; base < n; base += kSelThreads) {
             const int i = base + t;
             const int bin = i < n ? (int) (order_key(scores[i]) >> 21) : -1;
-            const unsigned same = __match_any_sync(0xffffffffu, bin);
+            const unsigned same = w32_match_any(0xffffffffu, bin);
             if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hist[bin], __popc(same));
         }
     } else {
@@ -579,7 +581,7 @@ __global__ void __launch_bounds__(kSelThreads) select_kernel(const float* __rest
                 const int i = base + t;
                 const uint32_t key = i < n ? order_key(scores[i]) : 0u;
                 const int bin = i < n && (key & mask) == prefix ? (int) ((key >> shift) & (uint32_t) (nb - 1)) : -1;
-                const unsigned same = __match_any_sync(0xffffffffu, bin);
+                const unsigned same = w32_match_any(0xffffffffu, bin);
                 if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hist[bin], __popc(same));
             }
             __syncthreads();
@@ -626,28 +628,28 @@ slow_emit:
 void idx_pool(const float* values, const float* gates, const float* ape, const float* norm_w, const IndexerArgs& a, int ring,
               int first_pos, int n_groups, uint16_t* pooled, void* stream) {
     if (a.dim != 128 || a.pool > 8 || ring % a.pool || first_pos % a.pool) throw std::invalid_argument("idx_pool: geometry");
-    if (n_groups > 0) pool_kernel<<<n_groups, a.dim, 0, (cudaStream_t) stream>>>(values, gates, ape, norm_w, a, ring, first_pos, reinterpret_cast<__half*>(pooled));
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (n_groups > 0) pool_kernel<<<n_groups, a.dim, 0, (hipStream_t) stream>>>(values, gates, ape, norm_w, a, ring, first_pos, reinterpret_cast<__half*>(pooled));
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void idx_rope_heads(float* q, const IndexerArgs& a, int pos0, int n_tok, void* stream) {
     if (a.heads <= 0 || n_tok <= 0) return;
-    rope_heads_kernel<<<dim3(a.heads, n_tok), 32, 0, (cudaStream_t) stream>>>(q, a, pos0);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    rope_heads_kernel<<<dim3(a.heads, n_tok), 32, 0, (hipStream_t) stream>>>(q, a, pos0);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void idx_scores(const float* q, const float* w, const uint16_t* pooled, int n_pool, const IndexerArgs& a, float* scores,
                 void* stream) {
     if (n_pool <= 0) return;
     const size_t smem = ((size_t) a.heads * a.dim + a.heads) * sizeof(float);
-    scores_kernel<<<(n_pool + 127) / 128, 128, smem, (cudaStream_t) stream>>>(q, w, reinterpret_cast<const __half*>(pooled), n_pool, a, scores, nullptr, 0);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    scores_kernel<<<(n_pool + 127) / 128, 128, smem, (hipStream_t) stream>>>(q, w, reinterpret_cast<const __half*>(pooled), n_pool, a, scores, nullptr, 0);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void idx_select(const float* scores, int n_pool, int k, int pool, int tail0, int tail_n, int32_t* cells, void* stream) {
     if (k < 1 || k > n_pool) throw std::invalid_argument("idx_select: k");
-    select_kernel<<<1, kSelThreads, 0, (cudaStream_t) stream>>>(scores, n_pool, k, pool, tail0, tail_n, cells, nullptr, 0, 0);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    select_kernel<<<1, kSelThreads, 0, (hipStream_t) stream>>>(scores, n_pool, k, pool, tail0, tail_n, cells, nullptr, 0, 0);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void idx_scores_rows(const float* q, const float* w, const uint16_t* pooled, const int32_t* meta, int max_pool, int rows, const IndexerArgs& a,
@@ -655,7 +657,7 @@ void idx_scores_rows(const float* q, const float* w, const uint16_t* pooled, con
     if (max_pool <= 0 || rows <= 0) return;
     if (a.heads == 16 && a.dim == 128) {
         const __half* ph = reinterpret_cast<const __half*>(pooled);
-        cudaStream_t st = (cudaStream_t) stream;
+        hipStream_t st = (hipStream_t) stream;
         if (rows == 1) {
             const int p_blk = max_pool >= 65536 ? 512 : max_pool >= 16384 ? 256 : 128;
             scores_mma_1row_kernel<<<dim3((max_pool + p_blk - 1) / p_blk, 1), 128, 0, st>>>(q, w, ph, meta, p_blk, stride, scores);
@@ -667,19 +669,19 @@ void idx_scores_rows(const float* q, const float* w, const uint16_t* pooled, con
             const int p_blk = max_pool >= 65536 ? 512 : max_pool >= 16384 ? 256 : 128;
             scores_mma_tiled_kernel<8, 64><<<dim3((max_pool + p_blk - 1) / p_blk, gy), 256, 0, st>>>(q, w, ph, meta, rows, p_blk, stride, scores);
         }
-        if (!stream) cudaStreamSynchronize(nullptr);
+        if (!stream) hipStreamSynchronize(nullptr);
         return;
     }
     const size_t smem = ((size_t) a.heads * a.dim + a.heads) * sizeof(float);
-    scores_kernel<<<dim3((max_pool + 127) / 128, rows), 128, smem, (cudaStream_t) stream>>>(q, w, reinterpret_cast<const __half*>(pooled), 0, a, scores,
+    scores_kernel<<<dim3((max_pool + 127) / 128, rows), 128, smem, (hipStream_t) stream>>>(q, w, reinterpret_cast<const __half*>(pooled), 0, a, scores,
                                                                                              meta, stride);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void idx_select_rows(const float* scores, int stride, const int32_t* meta, int rows, int k, int pool, int32_t* cells, int cells_stride, void* stream) {
     if (rows <= 0) return;
-    select_kernel<<<rows, kSelThreads, 0, (cudaStream_t) stream>>>(scores, 0, k, pool, 0, 0, cells, meta, stride, cells_stride);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    select_kernel<<<rows, kSelThreads, 0, (hipStream_t) stream>>>(scores, 0, k, pool, 0, 0, cells, meta, stride, cells_stride);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 }  // namespace basalt::models::hy4flash

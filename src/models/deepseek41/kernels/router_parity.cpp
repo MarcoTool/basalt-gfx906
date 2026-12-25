@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // Parity test of the DeepSeek-V4.1 router: random inputs at the real geometry against a double-precision host
 // reference, independence from the window width and position, tie order, a microbench, and (with --fixture DIR)
 // real layers against the per-layer fixtures.
@@ -255,8 +256,8 @@ int main(int argc, char** argv) {
         constexpr int kCopies = 16;
         std::vector<float*> gates(kCopies);
         for (auto& g : gates) {
-            check(cudaMalloc(&g, (size_t) NE * ND * 4), "cudaMalloc");
-            check(basalt::core::device_copy(g, gate.p, (size_t) NE * ND * 4, cudaMemcpyDeviceToDevice), "copy");
+            check(hipMalloc(&g, (size_t) NE * ND * 4), "hipMalloc");
+            check(basalt::core::device_copy(g, gate.p, (size_t) NE * ND * 4, hipMemcpyDeviceToDevice), "copy");
         }
         for (int T : {1, 4, 68, 256, 512, 1024, 4096}) {
             auto xt = T <= Tmax ? std::vector<float>(x_h.begin(), x_h.begin() + (size_t) T * ND) : randn((size_t) T * ND, 77);
@@ -312,7 +313,7 @@ int main(int argc, char** argv) {
             v.expect(pw_max < 1e-4, "prompt router weights rel error");
             v.expect(pid_diff == p_near, "prompt router ids differ beyond near-ties");
         }
-        for (auto g : gates) cudaFree(g);
+        for (auto g : gates) hipFree(g);
     }
 
     // ---- fixtures: ffn input = rms_norm(hc_ffn_pre) * ffn_norm.weight, router weights from the pack

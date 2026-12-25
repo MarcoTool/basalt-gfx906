@@ -36,6 +36,9 @@ void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t 
 /// follows the same side of each factor as the checkpoint's own gate (the gate above, the rest below).
 void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64_t rows, int64_t width, int64_t ld_gu,
                     void* stream);
+/// gfx906 port, round 8: swiglu_clamped of n packed values (one row) and native_quantize_q8_1 of the result in one launch,
+/// bit-identical to the two calls (y: n / 32 q8_1 blocks of 36 bytes; n a multiple of 32).
+void swiglu_clamped_quantize_q8_1(const float* g, const float* u, float limit, void* y, int n, void* stream);
 /// y[t][n] = x[t] . w[n]  for BF16 rows w [N][K]: the small BF16 projections of a prompt chunk. Few outputs over a long K
 /// run as 8-output tiles a warp (the same bits); `tiles` false keeps the one-warp form (the parity's reference).
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles = true);

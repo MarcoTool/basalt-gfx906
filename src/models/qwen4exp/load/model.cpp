@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"

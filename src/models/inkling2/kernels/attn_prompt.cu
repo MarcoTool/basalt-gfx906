@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/attn_prompt.cu - Inkling 2's prompt attention: a chunk's rows against every key before them,
 // flash style on the tensor cores, with each query's relative bias over the last kExtent positions and its sink.
 //
@@ -13,9 +15,9 @@
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "attn_mma.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <cmath>
 #include <stdexcept>
@@ -80,8 +82,8 @@ union Smem<KvKind::F16> {
 };
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + hipGetErrorString(e));
 }
 
 using attn_mma::ldsm_x2;
@@ -98,16 +100,16 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     return *reinterpret_cast<const unsigned*>(&h);
 }
 __device__ __forceinline__ float quad_max(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-    return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = fmaxf(v, w32_shfl_xor(0xffffffffu, v, 1));
+    return fmaxf(v, w32_shfl_xor(0xffffffffu, v, 2));
 }
 __device__ __forceinline__ float quad_sum(float v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    return v + __shfl_xor_sync(0xffffffffu, v, 2);
+    v += w32_shfl_xor(0xffffffffu, v, 1);
+    return v + w32_shfl_xor(0xffffffffu, v, 2);
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint16_t u) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) u, __NV_E4M3);
+    const __half2_raw h = __hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) u, __HIP_E4M3);
     return (uint32_t) h.x | ((uint32_t) h.y << 16);
 }
 
@@ -233,7 +235,7 @@ __device__ __forceinline__ void unpack_raw_tile(const RawKvTile<K>& rt, KvTile& 
         __half* dst = isv ? &sm.v[j][col] : &sm.k[j][col];
         if constexpr (K == KvKind::Nvfp4) {
             const uint2 u = *reinterpret_cast<const uint2*>(rptr + col / 2);
-            const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) rptr[kHeadDim / 2 + col / 16], __NV_E4M3);
+            const __half2_raw sh = __hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) rptr[kHeadDim / 2 + col / 16], __HIP_E4M3);
             const unsigned sc_u = __byte_perm(*reinterpret_cast<const unsigned*>(&sh), *reinterpret_cast<const unsigned*>(&sh), 0x1010u);
             const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
             const __half2 sc = *reinterpret_cast<const __half2*>(&sc_u);
@@ -541,7 +543,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
                     gx[g + 8][nt * 8 + 2 * tq] = ga[nt][2];
                     gx[g + 8][nt * 8 + 2 * tq + 1] = ga[nt][3];
                 }
-                __syncwarp();
+                w32_syncwarp();
 #pragma unroll
                 for (int n = 0; n < kKeys / 8; ++n)
 #pragma unroll
@@ -549,7 +551,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
                         const int j = g + (e >> 1) * 8, kk = n * 8 + 2 * tq + (e & 1);
                         s[n][e] = fmaf(s[n][e], scale2, gx[j][j - kk + kKeys - 1] * kLog2e);
                     }
-                __syncwarp();
+                w32_syncwarp();
             } else {
 #pragma unroll
                 for (int n = 0; n < kKeys / 8; ++n)
@@ -654,13 +656,13 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
 void attention_prompt(const AttnPromptArgs& a, int rows, float* out, void* stream) {
     if (rows <= 0) return;
     const dim3 grid((unsigned) ((rows + kPos - 1) / kPos), kKvHeads);
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     static bool sized[kOptInDevices] = {};
     if (bool& z = sized[opt_in_device()]; !z) {
-        cudaFuncSetAttribute(attn_prompt_kernel<KvKind::Fp8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem<KvKind::Fp8>));
-        cudaFuncSetAttribute(attn_prompt_kernel<KvKind::F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem<KvKind::F16>));
-        cudaFuncSetAttribute(attn_prompt_kernel<KvKind::Int8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem<KvKind::Int8>));
-        cudaFuncSetAttribute(attn_prompt_kernel<KvKind::Nvfp4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem<KvKind::Nvfp4>));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_prompt_kernel<KvKind::Fp8>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem<KvKind::Fp8>));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_prompt_kernel<KvKind::F16>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem<KvKind::F16>));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_prompt_kernel<KvKind::Int8>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem<KvKind::Int8>));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_prompt_kernel<KvKind::Nvfp4>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem<KvKind::Nvfp4>));
         z = true;
     }
     if (a.nvfp4) attn_prompt_kernel<KvKind::Nvfp4><<<grid, kThreads, sizeof(Smem<KvKind::Nvfp4>), s>>>(a, rows, out);

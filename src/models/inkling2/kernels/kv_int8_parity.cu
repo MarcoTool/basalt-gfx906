@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/kv_int8_parity.cu - INT8 KV writer and scalar/MMA reader parity against CPU references.
 // With --bench, also time decode window attention over every cache format at the model's depths. With --reduced, check only
 // a short list of MMA cases and one replayed decode graph (for a race checker).
@@ -5,7 +6,7 @@
 #include "prep.cuh"
 #include "basalt/kernels/pdl.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -58,9 +59,9 @@ __global__ void encode_rows(const float* input, uint8_t* output, int rows) {
                             (size_t) lane * 4 + u, v[u], scale, lane);
 }
 
-static bool check_cuda(cudaError_t e, const char* what) {
-    if (e == cudaSuccess) return true;
-    std::fprintf(stderr, "kv_int8_parity: %s: %s\n", what, cudaGetErrorString(e));
+static bool check_cuda(hipError_t e, const char* what) {
+    if (e == hipSuccess) return true;
+    std::fprintf(stderr, "kv_int8_parity: %s: %s\n", what, hipGetErrorString(e));
     return false;
 }
 
@@ -84,8 +85,8 @@ static bool bench_register_ring() {
     using Plan = ink::Int8MmaPlan;
     const Plan plans[] = {Plan::SharedRing, Plan::RegisterRing, Plan::RegisterPingPong};
     int dev = 0;
-    cudaDeviceProp prop{};
-    if (!check_cuda(cudaGetDevice(&dev), "ring device") || !check_cuda(cudaGetDeviceProperties(&prop, dev), "ring device"))
+    hipDeviceProp_t prop{};
+    if (!check_cuda(hipGetDevice(&dev), "ring device") || !check_cuda(hipGetDeviceProperties(&prop, dev), "ring device"))
         return false;
     constexpr int rows_max = ink::kDecodeRows, reps = 50;
     float *y = nullptr, *table = nullptr, *q = nullptr, *r = nullptr, *sink = nullptr, *out = nullptr;
@@ -97,26 +98,26 @@ static bool bench_register_ring() {
     const auto upload = [&](float** p, size_t n) {
         std::vector<float> h(n);
         for (float& x : h) x = normal(rng);
-        return check_cuda(cudaMalloc((void**) p, n * 4), "ring alloc") &&
-               check_cuda(basalt::core::device_copy(*p, h.data(), n * 4, cudaMemcpyHostToDevice), "ring upload");
+        return check_cuda(hipMalloc((void**) p, n * 4), "ring alloc") &&
+               check_cuda(basalt::core::device_copy(*p, h.data(), n * 4, hipMemcpyHostToDevice), "ring upload");
     };
     bool ok = upload(&y, (size_t) rows_max * ink::kProj) && upload(&table, (size_t) ink::kRel * ink::kExtent) &&
               upload(&q, (size_t) rows_max * ink::kHeads * ink::kHeadDim) &&
               upload(&r, (size_t) rows_max * ink::kHeads * ink::kRel) &&
               upload(&sink, (size_t) rows_max * ink::kHeads) &&
-              check_cuda(cudaMalloc(&out, (size_t) rows_max * (ink::kHeads * ink::kHeadDim) * 4), "ring out") &&
-              check_cuda(cudaMalloc(&pos, rows_max * 4), "ring pos") &&
-              check_cuda(cudaMalloc(&q8, (size_t) rows_max * (ink::kHeads * ink::kHeadDim / 32 * 36)), "ring q8") &&
-              check_cuda(cudaMalloc(&scr, ink::attention_decode_scratch(rows_max, 1 << 20)), "ring scratch");
-    cudaEvent_t t0{}, t1{};
-    ok = ok && check_cuda(cudaEventCreate(&t0), "event") && check_cuda(cudaEventCreate(&t1), "event");
+              check_cuda(hipMalloc(&out, (size_t) rows_max * (ink::kHeads * ink::kHeadDim) * 4), "ring out") &&
+              check_cuda(hipMalloc(&pos, rows_max * 4), "ring pos") &&
+              check_cuda(hipMalloc(&q8, (size_t) rows_max * (ink::kHeads * ink::kHeadDim / 32 * 36)), "ring q8") &&
+              check_cuda(hipMalloc(&scr, ink::attention_decode_scratch(rows_max, 1 << 20)), "ring scratch");
+    hipEvent_t t0{}, t1{};
+    ok = ok && check_cuda(hipEventCreate(&t0), "event") && check_cuda(hipEventCreate(&t1), "event");
     std::printf("kv ring: device=%s SMs=%d L2=%d shared_per_SM=%zu\n", prop.name, prop.multiProcessorCount, prop.l2CacheSize,
                 prop.sharedMemPerMultiprocessor);
     for (const int64_t depth : depths) {
         if (!ok) break;
         const size_t cache = (size_t) depth * ink::kKvHeads * ink::kKvInt8RowBytes;
         uint8_t *kc = nullptr, *vc = nullptr;
-        if (!check_cuda(cudaMalloc(&kc, cache), "ring k") || !check_cuda(cudaMalloc(&vc, cache), "ring v")) {
+        if (!check_cuda(hipMalloc(&kc, cache), "ring k") || !check_cuda(hipMalloc(&vc, cache), "ring v")) {
             ok = false;
             break;
         }
@@ -131,20 +132,20 @@ static bool bench_register_ring() {
                     std::memcpy(scale + 2 * k, &half, 2);
                 }
             }
-            ok = check_cuda(basalt::core::device_copy(kc, h.data(), cache, cudaMemcpyHostToDevice), "ring k up") &&
-                 check_cuda(basalt::core::device_copy(vc, h.data(), cache, cudaMemcpyHostToDevice), "ring v up");
+            ok = check_cuda(basalt::core::device_copy(kc, h.data(), cache, hipMemcpyHostToDevice), "ring k up") &&
+                 check_cuda(basalt::core::device_copy(vc, h.data(), cache, hipMemcpyHostToDevice), "ring v up");
         }
         double roof = 1e30;
         for (const int per_sm : {2, 4, 8, 16}) {
             const int grid = per_sm * prop.multiProcessorCount;
             stream_read_kernel<<<grid, 256>>>((const int4*) kc, (const int4*) vc, cache / 16, (int*) scr);
-            cudaEventRecord(t0);
+            hipEventRecord(t0);
             for (int i = 0; i < reps; ++i)
                 stream_read_kernel<<<grid, 256>>>((const int4*) kc, (const int4*) vc, cache / 16, (int*) scr);
-            cudaEventRecord(t1);
+            hipEventRecord(t1);
             float ms = 0.f;
-            ok = ok && check_cuda(cudaEventSynchronize(t1), "ring stream") &&
-                 check_cuda(cudaEventElapsedTime(&ms, t0, t1), "ring stream");
+            ok = ok && check_cuda(hipEventSynchronize(t1), "ring stream") &&
+                 check_cuda(hipEventElapsedTime(&ms, t0, t1), "ring stream");
             roof = std::min(roof, (double) ms * 1000. / reps);
         }
         const double kv = 2. * (double) cache;
@@ -153,7 +154,7 @@ static bool bench_register_ring() {
         for (int rows = 2; rows <= 8 && ok; ++rows) {
             std::vector<int32_t> hp(rows);
             for (int i = 0; i < rows; ++i) hp[i] = (int32_t) (depth - rows + i);
-            ok = check_cuda(basalt::core::device_copy(pos, hp.data(), rows * 4, cudaMemcpyHostToDevice), "ring pos up");
+            ok = check_cuda(basalt::core::device_copy(pos, hp.data(), rows * 4, hipMemcpyHostToDevice), "ring pos up");
             ink::AttnArgs aa;
             aa.int8 = true;
             aa.q = q; aa.r = r; aa.sink = sink; aa.rel_table = table; aa.pos = pos; aa.k_cache = kc; aa.v_cache = vc;
@@ -166,19 +167,19 @@ static bool bench_register_ring() {
                 available[p] = ink::attention_decode_int8_test(aa, rows, depth, scr, out, nullptr, true, plans[p], &info[p]);
                 same[p] = false;
                 if (!available[p]) continue;
-                ok = ok && check_cuda(cudaDeviceSynchronize(), "ring run") &&
+                ok = ok && check_cuda(hipDeviceSynchronize(), "ring run") &&
                      check_cuda(basalt::core::device_copy(p == 0 ? want.data() : got.data(), out, got.size() * 4,
-                                                          cudaMemcpyDeviceToHost), "ring out down");
+                                                          hipMemcpyDeviceToHost), "ring out down");
                 same[p] = p == 0 || std::memcmp(want.data(), got.data(), got.size() * 4) == 0;
             }
             const auto time = [&](int p) {
-                cudaEventRecord(t0);
+                hipEventRecord(t0);
                 for (int i = 0; i < reps; ++i)
                     ink::attention_decode_int8_test(aa, rows, depth, scr, nullptr, nullptr, true, plans[p]);
-                cudaEventRecord(t1);
+                hipEventRecord(t1);
                 float ms = 0.f;
-                ok = ok && check_cuda(cudaEventSynchronize(t1), "ring time") &&
-                     check_cuda(cudaEventElapsedTime(&ms, t0, t1), "ring time");
+                ok = ok && check_cuda(hipEventSynchronize(t1), "ring time") &&
+                     check_cuda(hipEventElapsedTime(&ms, t0, t1), "ring time");
                 return (double) ms * 1000. / reps;
             };
             double us[3] = {};
@@ -196,13 +197,13 @@ static bool bench_register_ring() {
                             info[p].units, same[p]);
             }
         }
-        cudaFree(kc);
-        cudaFree(vc);
+        hipFree(kc);
+        hipFree(vc);
     }
-    if (t0) cudaEventDestroy(t0);
-    if (t1) cudaEventDestroy(t1);
+    if (t0) hipEventDestroy(t0);
+    if (t1) hipEventDestroy(t1);
     for (void* p : {(void*) y, (void*) table, (void*) q, (void*) r, (void*) sink, (void*) out, (void*) pos, (void*) q8, scr})
-        if (p) cudaFree(p);
+        if (p) hipFree(p);
     return ok;
 }
 
@@ -215,9 +216,9 @@ static bool bench_attention() {
     const int64_t depths[] = {0, 8192, 32768, 65536, 98304, kKeys100Ki, 120000, kKeysPartTail, 131072, 196608, 250000, 262144};
     const int widths[] = {1, 2, 3, 5, 6, 7, 8};
     int dev = 0;
-    cudaDeviceProp prop{};
-    if (!check_cuda(cudaGetDevice(&dev), "bench device") ||
-        !check_cuda(cudaGetDeviceProperties(&prop, dev), "bench device properties")) return false;
+    hipDeviceProp_t prop{};
+    if (!check_cuda(hipGetDevice(&dev), "bench device") ||
+        !check_cuda(hipGetDeviceProperties(&prop, dev), "bench device properties")) return false;
     std::printf("kv bench: device=%s SMs=%d L2=%d shared_per_SM=%zu\n",
                 prop.name, prop.multiProcessorCount, prop.l2CacheSize, prop.sharedMemPerMultiprocessor);
     float *y = nullptr, *taps = nullptr, *qs = nullptr, *rs = nullptr, *kr = nullptr, *vr = nullptr, *table = nullptr;
@@ -226,7 +227,7 @@ static bool bench_attention() {
     uint8_t* q8 = nullptr;
     void* scr = nullptr;
     const auto alloc = [](auto** p, size_t n, const char* what) {
-        return check_cuda(cudaMalloc((void**) p, n), what) && check_cuda(cudaMemset(*p, 0, n), what);
+        return check_cuda(hipMalloc((void**) p, n), what) && check_cuda(hipMemset(*p, 0, n), what);
     };
     bool ok = alloc(&y, (size_t) ink::kDecodeRows * ink::kProj * 4, "y") && alloc(&taps, 1024 * ink::kConv * 4, "taps") &&
               alloc(&qs, ink::kHeads * ink::kHeadDim * 4, "q scales") && alloc(&rs, ink::kHeads * ink::kRel * 4, "r scales") &&
@@ -236,8 +237,8 @@ static bool bench_attention() {
               alloc(&r, (size_t) ink::kDecodeRows * ink::kHeads * ink::kRel * 4, "r") && alloc(&sink, (size_t) ink::kDecodeRows * ink::kHeads * 4, "sink") &&
               alloc(&pos, ink::kDecodeRows * 4, "pos") && alloc(&q8, (size_t) ink::kDecodeRows * ink::kHeads * ink::kHeadDim / 32 * 36, "q8") &&
               alloc(&scr, ink::attention_decode_scratch(ink::kDecodeRows, 1 << 20), "scratch");
-    cudaEvent_t t0{}, t1{};
-    ok = ok && check_cuda(cudaEventCreate(&t0), "event") && check_cuda(cudaEventCreate(&t1), "event");
+    hipEvent_t t0{}, t1{};
+    ok = ok && check_cuda(hipEventCreate(&t0), "event") && check_cuda(hipEventCreate(&t1), "event");
     for (const Fmt& f : fmts)
         for (const int64_t depth : depths) {
             if (!f.int8 && depth != 0 && depth != 8192 && depth != 65536 && depth != 131072 && depth != 262144) continue;
@@ -245,19 +246,19 @@ static bool bench_attention() {
             const int64_t cap = window ? ink::kExtent + ink::kDecodeRows : depth;
             const size_t row_bytes = (size_t) ink::kv_cache_row_bytes(f.fp8, f.int8), cache = (size_t) cap * ink::kKvHeads * row_bytes;
             uint8_t *kc = nullptr, *vc = nullptr;
-            if (!ok || !check_cuda(cudaMalloc(&kc, cache), "k cache") || !check_cuda(cudaMalloc(&vc, cache), "v cache")) {
+            if (!ok || !check_cuda(hipMalloc(&kc, cache), "k cache") || !check_cuda(hipMalloc(&vc, cache), "v cache")) {
                 ok = false;
                 break;
             }
-            cudaMemset(kc, 0x11, cache);
-            cudaMemset(vc, 0x11, cache);
+            hipMemset(kc, 0x11, cache);
+            hipMemset(vc, 0x11, cache);
             for (const int rows : widths) {
                 const bool compare = f.int8 && depth >= 32768;
                 if (!compare && rows != 1 && rows != 3 && rows != 8) continue;
                 const int64_t p0 = (window ? 8192 : depth) - rows;
                 std::vector<int32_t> hp(rows);
                 for (int i = 0; i < rows; ++i) hp[i] = (int32_t) (p0 + i);
-                basalt::core::device_copy(pos, hp.data(), rows * 4, cudaMemcpyHostToDevice);
+                basalt::core::device_copy(pos, hp.data(), rows * 4, hipMemcpyHostToDevice);
                 ink::AttnPrep pa;
                 pa.yq = y; pa.yk = y + ink::kProjQ; pa.yv = y + ink::kProjQ + ink::kProjKV; pa.ldq = pa.ldk = pa.ldv = ink::kProj;
                 pa.pos = pos; pa.full = !window; pa.k_conv = taps; pa.v_conv = taps; pa.q_scale = qs; pa.r_scale = rs;
@@ -271,11 +272,11 @@ static bool bench_attention() {
                 const int64_t keys = window ? ink::kExtent : depth;
                 constexpr int reps = 50;
                 ink::attention_window(pa, aa, rows, keys, scr, nullptr);
-                cudaEventRecord(t0);
+                hipEventRecord(t0);
                 for (int i = 0; i < reps; ++i) ink::attention_window(pa, aa, rows, keys, scr, nullptr);
-                cudaEventRecord(t1);
+                hipEventRecord(t1);
                 float ms = 0.f;
-                ok = check_cuda(cudaEventSynchronize(t1), "bench") && check_cuda(cudaEventElapsedTime(&ms, t0, t1), "bench");
+                ok = check_cuda(hipEventSynchronize(t1), "bench") && check_cuda(hipEventElapsedTime(&ms, t0, t1), "bench");
                 const double us = (double) ms * 1000. / reps, kv = 2. * (double) keys * ink::kKvHeads * (double) row_bytes;
                 std::printf("kv bench: %s %-7s %d rows: %8.1f us a window's attention, %6.0f GB/s of one row's K and V\n",
                             window ? "window ring" : "full cache ", f.name, rows, us, kv / us / 1000.);
@@ -293,12 +294,12 @@ static bool bench_attention() {
                         return true;
                     };
                     if (!launch(info)) return 0.;
-                    cudaEventRecord(t0);
+                    hipEventRecord(t0);
                     for (int i = 0; i < reps; ++i) launch();
-                    cudaEventRecord(t1);
+                    hipEventRecord(t1);
                     float elapsed = 0.f;
-                    ok = check_cuda(cudaEventSynchronize(t1), "bench read") &&
-                         check_cuda(cudaEventElapsedTime(&elapsed, t0, t1), "bench elapsed") && ok;
+                    ok = check_cuda(hipEventSynchronize(t1), "bench read") &&
+                         check_cuda(hipEventElapsedTime(&elapsed, t0, t1), "bench elapsed") && ok;
                     return (double) elapsed * 1000. / reps;
                 };
                 double us2 = read_us(false);
@@ -393,14 +394,14 @@ static bool bench_attention() {
                                 (long long) depth, rows, (scalar_a + scalar_d) / 2., (mma_b + mma_c) / 2.);
                 }
             }
-            cudaFree(kc);
-            cudaFree(vc);
+            hipFree(kc);
+            hipFree(vc);
         }
-    if (t0) cudaEventDestroy(t0);
-    if (t1) cudaEventDestroy(t1);
+    if (t0) hipEventDestroy(t0);
+    if (t1) hipEventDestroy(t1);
     for (void* p : {(void*) y, (void*) taps, (void*) qs, (void*) rs, (void*) kr, (void*) vr, (void*) table, (void*) q, (void*) r,
                     (void*) sink, (void*) pos, (void*) q8, scr})
-        if (p) cudaFree(p);
+        if (p) hipFree(p);
     return ok;
 }
 
@@ -543,18 +544,18 @@ static bool check_attention_mma(bool reduced) {
     uint8_t *dk = nullptr, *dv = nullptr, *dq8 = nullptr;
     void* scratch = nullptr;
     const auto alloc = [](auto** ptr, size_t bytes) {
-        return check_cuda(cudaMalloc((void**) ptr, bytes), "attention parity allocate");
+        return check_cuda(hipMalloc((void**) ptr, bytes), "attention parity allocate");
     };
     const auto upload = [&](float** ptr, const std::vector<float>& v) {
         const size_t bytes = v.size() * sizeof(float);
-        return alloc(ptr, bytes) && check_cuda(basalt::core::device_copy(*ptr, v.data(), bytes, cudaMemcpyHostToDevice), "attention inputs");
+        return alloc(ptr, bytes) && check_cuda(basalt::core::device_copy(*ptr, v.data(), bytes, hipMemcpyHostToDevice), "attention inputs");
     };
     const auto upload_cache = [&](uint8_t** ptr, const std::vector<uint8_t>& pattern) {
         std::vector<uint8_t> host((size_t) cap * kCacheCell);
         for (size_t i = 0; i < host.size(); i += pattern.size())
             std::memcpy(host.data() + i, pattern.data(), std::min(pattern.size(), host.size() - i));
         return alloc(ptr, host.size()) &&
-               check_cuda(basalt::core::device_copy(*ptr, host.data(), host.size(), cudaMemcpyHostToDevice), "attention cache");
+               check_cuda(basalt::core::device_copy(*ptr, host.data(), host.size(), hipMemcpyHostToDevice), "attention cache");
     };
     bool ok = upload(&dq, q) && upload(&dr, r) && upload(&ds, sink) && upload(&dg, gate) && upload(&dt, table) &&
               upload_cache(&dk, kp) && upload_cache(&dv, vp) && alloc(&dp, rows * sizeof(int32_t)) &&
@@ -580,7 +581,7 @@ static bool check_attention_mma(bool reduced) {
         if (!ok) break;
         int32_t pos[rows];
         for (int j = 0; j < rows; ++j) pos[j] = depth - 4 + j;
-        ok = check_cuda(basalt::core::device_copy(dp, pos, sizeof(pos), cudaMemcpyHostToDevice), "attention positions");
+        ok = check_cuda(basalt::core::device_copy(dp, pos, sizeof(pos), hipMemcpyHostToDevice), "attention positions");
         if (!ok) break;
         enum class Reader { Auto, Scalar, Mma };
         const auto run = [&](int first, int width, Reader reader, DecodeResult& dst,
@@ -615,9 +616,9 @@ static bool check_attention_mma(bool reduced) {
                                                         shards, shard_count)) {
                 return false;
             }
-            return check_cuda(basalt::core::device_copy(dst.fp32.data(), dout, width * kOutput * sizeof(float), cudaMemcpyDeviceToHost),
+            return check_cuda(basalt::core::device_copy(dst.fp32.data(), dout, width * kOutput * sizeof(float), hipMemcpyDeviceToHost),
                               "attention FP32 output") &&
-                   check_cuda(basalt::core::device_copy(dst.q8.data(), dq8, width * kOutputQ8, cudaMemcpyDeviceToHost), "attention q8_1 output");
+                   check_cuda(basalt::core::device_copy(dst.q8.data(), dq8, width * kOutputQ8, hipMemcpyDeviceToHost), "attention q8_1 output");
         };
         const auto matches_plan = [&](int first, int width, ink::Int8MmaPlan plan, int bound, const DecodeResult& expected,
                                       ink::Int8MmaShards shards = ink::Int8MmaShards::Auto, int shard_count = 0) {
@@ -802,7 +803,7 @@ static bool check_attention_mma(bool reduced) {
     if (reduced) std::printf("reduced case list: %zu cases\n", cases.size());
     for (void* p : {(void*) dp, (void*) dq, (void*) dr, (void*) ds, (void*) dg, (void*) dt, (void*) dout, (void*) dq8,
                     (void*) dk, (void*) dv, scratch})
-        if (p) cudaFree(p);
+        if (p) hipFree(p);
     return ok && schedules_ok;
 }
 
@@ -844,20 +845,20 @@ static bool check_decode_graph(bool reduced) {
     int32_t* dpos = nullptr;
     uint8_t *dk = nullptr, *dv = nullptr, *dq8 = nullptr;
     void* scratch = nullptr;
-    cudaStream_t stream = nullptr;
+    hipStream_t stream = nullptr;
     const auto alloc = [](auto** ptr, size_t bytes) {
-        return check_cuda(cudaMalloc((void**) ptr, bytes), "graph parity allocate");
+        return check_cuda(hipMalloc((void**) ptr, bytes), "graph parity allocate");
     };
     const auto upload = [&](float** ptr, const std::vector<float>& v) {
         return alloc(ptr, v.size() * 4) &&
-               check_cuda(basalt::core::device_copy(*ptr, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "graph inputs");
+               check_cuda(basalt::core::device_copy(*ptr, v.data(), v.size() * 4, hipMemcpyHostToDevice), "graph inputs");
     };
     const auto upload_cache = [&](uint8_t** ptr, const std::vector<uint8_t>& pattern) {
         std::vector<uint8_t> host((size_t) cap * kCacheCell);
         for (size_t i = 0; i < host.size(); i += pattern.size())
             std::memcpy(host.data() + i, pattern.data(), std::min(pattern.size(), host.size() - i));
         return alloc(ptr, host.size()) &&
-               check_cuda(basalt::core::device_copy(*ptr, host.data(), host.size(), cudaMemcpyHostToDevice), "graph cache");
+               check_cuda(basalt::core::device_copy(*ptr, host.data(), host.size(), hipMemcpyHostToDevice), "graph cache");
     };
     bool ok = alloc(&dy, ys[0].size() * 4) && upload(&dtaps, taps) && upload(&dqs, qs) && upload(&drs, rs) &&
               upload(&dkr, ring0) && upload(&dvr, ring0) && upload(&dtable, table) &&
@@ -866,7 +867,7 @@ static bool check_decode_graph(bool reduced) {
               alloc(&dq8, (size_t) rows * kOutputQ8) && alloc(&dpos, rows * 4) && upload_cache(&dk, kp) &&
               upload_cache(&dv, vp) &&
               alloc(&scratch, ink::attention_decode_scratch(rows, cap)) &&
-              check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "graph stream");
+              check_cuda(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "graph stream");
     bool pass = true;
     // Each shape under the serving plan and under the shared ring (the narrow ring, which copies its first tile before the
     // preparation's wait), each reporting the plan it took and the keys it primed.
@@ -878,7 +879,7 @@ static bool check_decode_graph(bool reduced) {
         while (bucket < shape.depth) bucket <<= 1;
         const int64_t fewest = shape.tight ? pos0 + 1 : bucket / 2 + 2 - rows;
         const int32_t pos[rows] = {pos0, pos0 + 1};
-        ok = check_cuda(basalt::core::device_copy(dpos, pos, sizeof(pos), cudaMemcpyHostToDevice), "graph positions");
+        ok = check_cuda(basalt::core::device_copy(dpos, pos, sizeof(pos), hipMemcpyHostToDevice), "graph positions");
         ink::AttnPrep pa;
         pa.yq = dy; pa.yk = dy + ink::kProjQ; pa.yv = dy + ink::kProjQ + ink::kProjKV; pa.ldq = pa.ldk = pa.ldv = ink::kProj;
         pa.pos = dpos; pa.full = true; pa.k_conv = dtaps; pa.v_conv = dtaps; pa.q_scale = dqs; pa.r_scale = drs;
@@ -902,34 +903,34 @@ static bool check_decode_graph(bool reduced) {
                 else ink::attention_decode_int8_test(aa, rows, bucket, scratch, dout, stream, true, plan);
             };
             // A shape's first window runs directly, as the session's does, before its graph is captured.
-            ok = ok && check_cuda(basalt::core::device_copy(dy, ys[replays].data(), ys[replays].size() * 4, cudaMemcpyHostToDevice), "graph y");
+            ok = ok && check_cuda(basalt::core::device_copy(dy, ys[replays].data(), ys[replays].size() * 4, hipMemcpyHostToDevice), "graph y");
             if (ok) chain();
-            ok = ok && check_cuda(cudaStreamSynchronize(stream), "graph direct run");
-            cudaGraph_t graph = nullptr;
-            cudaGraphExec_t exec = nullptr;
+            ok = ok && check_cuda(hipStreamSynchronize(stream), "graph direct run");
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t exec = nullptr;
             const long before = basalt::kernels::pdl_count();
-            ok = ok && check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "graph capture");
+            ok = ok && check_cuda(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "graph capture");
             if (ok) chain();
-            ok = ok && check_cuda(cudaStreamEndCapture(stream, &graph), "graph capture end") &&
-                 check_cuda(cudaGraphInstantiate(&exec, graph, 0), "graph instantiate");
+            ok = ok && check_cuda(hipStreamEndCapture(stream, &graph), "graph capture end") &&
+                 check_cuda(hipGraphInstantiate(&exec, graph, 0), "graph instantiate");
             if (pdl) pdl_launches = basalt::kernels::pdl_count() - before;
-            ok = ok && check_cuda(basalt::core::device_copy(dkr, ring0.data(), ring0.size() * 4, cudaMemcpyHostToDevice), "graph k ring") &&
-                 check_cuda(basalt::core::device_copy(dvr, ring0.data(), ring0.size() * 4, cudaMemcpyHostToDevice), "graph v ring");
+            ok = ok && check_cuda(basalt::core::device_copy(dkr, ring0.data(), ring0.size() * 4, hipMemcpyHostToDevice), "graph k ring") &&
+                 check_cuda(basalt::core::device_copy(dvr, ring0.data(), ring0.size() * 4, hipMemcpyHostToDevice), "graph v ring");
             fp32[pdl].resize((size_t) replays * rows * kOutput);
             q8[pdl].resize((size_t) replays * rows * kOutputQ8);
             for (int i = 0; i < replays && ok; ++i) {
-                ok = check_cuda(cudaMemsetAsync(dk + cells, 0xff, window, stream), "graph poison k") &&
-                     check_cuda(cudaMemsetAsync(dv + cells, 0xff, window, stream), "graph poison v") &&
-                     check_cuda(cudaMemcpyAsync(dy, ys[i].data(), ys[i].size() * 4, cudaMemcpyHostToDevice, stream), "graph y") &&
-                     check_cuda(cudaGraphLaunch(exec, stream), "graph launch") &&
-                     check_cuda(cudaMemcpyAsync(fp32[pdl].data() + (size_t) i * rows * kOutput, dout, (size_t) rows * kOutput * 4,
-                                                cudaMemcpyDeviceToHost, stream), "graph output") &&
-                     check_cuda(cudaMemcpyAsync(q8[pdl].data() + (size_t) i * rows * kOutputQ8, dq8, (size_t) rows * kOutputQ8,
-                                                cudaMemcpyDeviceToHost, stream), "graph q8") &&
-                     check_cuda(cudaStreamSynchronize(stream), "graph replay");
+                ok = check_cuda(hipMemsetAsync(dk + cells, 0xff, window, stream), "graph poison k") &&
+                     check_cuda(hipMemsetAsync(dv + cells, 0xff, window, stream), "graph poison v") &&
+                     check_cuda(hipMemcpyAsync(dy, ys[i].data(), ys[i].size() * 4, hipMemcpyHostToDevice, stream), "graph y") &&
+                     check_cuda(hipGraphLaunch(exec, stream), "graph launch") &&
+                     check_cuda(hipMemcpyAsync(fp32[pdl].data() + (size_t) i * rows * kOutput, dout, (size_t) rows * kOutput * 4,
+                                                hipMemcpyDeviceToHost, stream), "graph output") &&
+                     check_cuda(hipMemcpyAsync(q8[pdl].data() + (size_t) i * rows * kOutputQ8, dq8, (size_t) rows * kOutputQ8,
+                                                hipMemcpyDeviceToHost, stream), "graph q8") &&
+                     check_cuda(hipStreamSynchronize(stream), "graph replay");
             }
-            if (exec) cudaGraphExecDestroy(exec);
-            if (graph) cudaGraphDestroy(graph);
+            if (exec) hipGraphExecDestroy(exec);
+            if (graph) hipGraphDestroy(graph);
         }
         if (!ok) break;
         bool finite = true;
@@ -943,7 +944,7 @@ static bool check_decode_graph(bool reduced) {
             basalt::kernels::PdlScope scope(true, true);
             ink::decode_prepare(pa, rows, stream);
             ok = ok && ink::attention_decode_int8_test(aa, rows, bucket, scratch, dout, stream, true, plan, &info) &&
-                 check_cuda(cudaStreamSynchronize(stream), "graph plan");
+                 check_cuda(hipStreamSynchronize(stream), "graph plan");
         }
         // the shared ring takes its narrow form at two rows, which primes
         const bool primed = plan != ink::Int8MmaPlan::SharedRing || info.prime_span > 0;
@@ -953,10 +954,10 @@ static bool check_decode_graph(bool reduced) {
                     info.prime_span, identical, (long long) bucket, (long long) fewest, finite, pdl_launches);
         pass &= identical && finite && pdl_launches > 0 && primed;
     }
-    if (stream) cudaStreamDestroy(stream);
+    if (stream) hipStreamDestroy(stream);
     for (void* p : {(void*) dy, (void*) dtaps, (void*) dqs, (void*) drs, (void*) dkr, (void*) dvr, (void*) dtable, (void*) dq,
                     (void*) dr, (void*) dsink, (void*) dout, (void*) dpos, (void*) dk, (void*) dv, (void*) dq8, scratch})
-        if (p) cudaFree(p);
+        if (p) hipFree(p);
     return ok && pass;
 }
 
@@ -981,16 +982,16 @@ int main(int argc, char** argv) {
 
     float *di = nullptr;
     uint8_t* dout = nullptr;
-    if (!check_cuda(cudaMalloc(&di, input.size() * sizeof(float)), "allocate input") ||
-        !check_cuda(cudaMalloc(&dout, (size_t) rows * row_bytes), "allocate rows") ||
-        !check_cuda(basalt::core::device_copy(di, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice), "copy input") ||
-        !check_cuda(cudaMemset(dout, 0xa5, (size_t) rows * row_bytes), "poison rows")) return 1;
+    if (!check_cuda(hipMalloc(&di, input.size() * sizeof(float)), "allocate input") ||
+        !check_cuda(hipMalloc(&dout, (size_t) rows * row_bytes), "allocate rows") ||
+        !check_cuda(basalt::core::device_copy(di, input.data(), input.size() * sizeof(float), hipMemcpyHostToDevice), "copy input") ||
+        !check_cuda(hipMemset(dout, 0xa5, (size_t) rows * row_bytes), "poison rows")) return 1;
 
     encode_rows<<<rows, 32>>>(di, dout, rows);
-    if (!check_cuda(cudaGetLastError(), "launch") || !check_cuda(cudaDeviceSynchronize(), "synchronize")) return 1;
+    if (!check_cuda(hipGetLastError(), "launch") || !check_cuda(hipDeviceSynchronize(), "synchronize")) return 1;
 
     std::vector<uint8_t> got((size_t) rows * row_bytes);
-    if (!check_cuda(basalt::core::device_copy(got.data(), dout, got.size(), cudaMemcpyDeviceToHost), "copy rows")) return 1;
+    if (!check_cuda(basalt::core::device_copy(got.data(), dout, got.size(), hipMemcpyDeviceToHost), "copy rows")) return 1;
 
     double max_abs = 0., max_rel = 0., fp16_max_abs = 0., fp16_max_rel = 0.;
     int mismatches = 0;
@@ -1034,32 +1035,32 @@ int main(int argc, char** argv) {
         constexpr int reps = 200;
         float* bi = nullptr;
         uint8_t* bo = nullptr;
-        cudaEvent_t start{}, stop{};
-        ok = ok && check_cuda(cudaMalloc(&bi, (size_t) bench_rows * ink::kHeadDim * sizeof(float)), "allocate bench input");
-        ok = ok && check_cuda(cudaMalloc(&bo, (size_t) bench_rows * row_bytes), "allocate bench rows");
-        ok = ok && check_cuda(cudaMemset(bi, 0, (size_t) bench_rows * ink::kHeadDim * sizeof(float)), "clear bench input");
-        ok = ok && check_cuda(cudaEventCreate(&start), "create start event") && check_cuda(cudaEventCreate(&stop), "create stop event");
+        hipEvent_t start{}, stop{};
+        ok = ok && check_cuda(hipMalloc(&bi, (size_t) bench_rows * ink::kHeadDim * sizeof(float)), "allocate bench input");
+        ok = ok && check_cuda(hipMalloc(&bo, (size_t) bench_rows * row_bytes), "allocate bench rows");
+        ok = ok && check_cuda(hipMemset(bi, 0, (size_t) bench_rows * ink::kHeadDim * sizeof(float)), "clear bench input");
+        ok = ok && check_cuda(hipEventCreate(&start), "create start event") && check_cuda(hipEventCreate(&stop), "create stop event");
         if (ok) {
             encode_rows<<<bench_rows, 32>>>(bi, bo, bench_rows);
-            ok = check_cuda(cudaGetLastError(), "bench warm-up") && check_cuda(cudaDeviceSynchronize(), "bench warm-up sync");
+            ok = check_cuda(hipGetLastError(), "bench warm-up") && check_cuda(hipDeviceSynchronize(), "bench warm-up sync");
         }
-        if (ok) ok = check_cuda(cudaEventRecord(start), "record start");
+        if (ok) ok = check_cuda(hipEventRecord(start), "record start");
         for (int i = 0; ok && i < reps; ++i) encode_rows<<<bench_rows, 32>>>(bi, bo, bench_rows);
-        if (ok) ok = check_cuda(cudaEventRecord(stop), "record stop") && check_cuda(cudaEventSynchronize(stop), "wait stop");
+        if (ok) ok = check_cuda(hipEventRecord(stop), "record stop") && check_cuda(hipEventSynchronize(stop), "wait stop");
         float ms = 0.f;
-        if (ok) ok = check_cuda(cudaEventElapsedTime(&ms, start, stop), "elapsed time");
+        if (ok) ok = check_cuda(hipEventElapsedTime(&ms, start, stop), "elapsed time");
         if (ok) {
             const double us = (double) ms * 1000. / reps;
             const double bytes = (double) bench_rows * (ink::kHeadDim * sizeof(float) + row_bytes);
             std::printf("kv_int8_parity bench: rows=%d us/call=%.3f GB/s=%.1f\n", bench_rows, us, bytes / us / 1000.);
         }
-        if (start) cudaEventDestroy(start);
-        if (stop) cudaEventDestroy(stop);
-        if (bi) cudaFree(bi);
-        if (bo) cudaFree(bo);
+        if (start) hipEventDestroy(start);
+        if (stop) hipEventDestroy(stop);
+        if (bi) hipFree(bi);
+        if (bo) hipFree(bo);
         ok = ok && bench_attention();
     }
-    cudaFree(di);
-    cudaFree(dout);
+    hipFree(di);
+    hipFree(dout);
     return ok ? 0 : 1;
 }

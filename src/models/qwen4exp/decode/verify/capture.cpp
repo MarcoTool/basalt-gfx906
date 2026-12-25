@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "common.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -44,7 +45,7 @@ void Verifier::pick_ple_dev() {
 
 bool Verifier::capture(int T, std::string& err) {
     pick_ple_dev();
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
+    hipGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
     bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];
     if (exec_t != nullptr && !stale_t) return true;
     const bool pdl_try = basalt::kernels::pdl_requested() && !pdl_off_;
@@ -52,14 +53,14 @@ bool Verifier::capture(int T, std::string& err) {
     auto retry_plain = [&](const std::string& why) {
         basalt::log::warn("basalt verify", "the %d-token window failed with programmatic dependent launch (%s): capturing it without", T,
                      why.c_str());
-        (void) cudaGetLastError();
+        (void) hipGetLastError();
         pdl_off_ = true;
-        if (exec_t != nullptr) cudaGraphExecDestroy(exec_t);
+        if (exec_t != nullptr) hipGraphExecDestroy(exec_t);
         exec_t = nullptr;
         stale_t = false;
         return capture(T, err);
     };
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+    if (hipStreamBeginCapture(cs_, hipStreamCaptureModeThreadLocal) != hipSuccess) {
         err = "verify: begin capture failed";
         return false;
     }
@@ -69,51 +70,51 @@ bool Verifier::capture(int T, std::string& err) {
     const bool ok = record_window(T, cs_, rerr);
     pdl_rec_ = false;
     const long pdl_n = basalt::kernels::pdl_count();
-    cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    hipGraph_t graph = nullptr;
+    const hipError_t ce = hipStreamEndCapture(cs_, &graph);
     if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) hipGraphDestroy(graph);
         if (pdl_try) return retry_plain(rerr);
         err = rerr;
         return false;
     }
-    if (ce != cudaSuccess) {
-        if (pdl_try) return retry_plain(cudaGetErrorString(ce));
-        err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
+    if (ce != hipSuccess) {
+        if (pdl_try) return retry_plain(hipGetErrorString(ce));
+        err = std::string("verify: end capture: ") + hipGetErrorString(ce);
         return false;
     }
     const bool updated = exec_t != nullptr && stale_t;
-    const cudaError_t ie = place_graph(exec_t, stale_t, graph, cudaGraphInstantiateFlagUseNodePriority) ? cudaSuccess : cudaGetLastError();
-    cudaGraphDestroy(graph);
-    if (ie != cudaSuccess) {
-        if (pdl_try) return retry_plain(cudaGetErrorString(ie));
-        err = std::string("verify: instantiate: ") + cudaGetErrorString(ie);
+    const hipError_t ie = place_graph(exec_t, stale_t, graph, hipGraphInstantiateFlagUseNodePriority) ? hipSuccess : hipGetLastError();
+    hipGraphDestroy(graph);
+    if (ie != hipSuccess) {
+        if (pdl_try) return retry_plain(hipGetErrorString(ie));
+        err = std::string("verify: instantiate: ") + hipGetErrorString(ie);
         return false;
     }
-    const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
-    const cudaError_t us = cudaStreamSynchronize(cs_);
+    const hipError_t ue = hipGraphUpload(exec_t, cs_);
+    const hipError_t us = hipStreamSynchronize(cs_);
     if (updated) return true;   // (a graph pointed at another session: no new capture to report)
     if (pdl_try)
         basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s), %ld programmatic "
-                             "dependent launches", T, cudaGetErrorString(ue), cudaGetErrorString(us), pdl_n);
+                             "dependent launches", T, hipGetErrorString(ue), hipGetErrorString(us), pdl_n);
     else
         basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s)", T,
-                     cudaGetErrorString(ue), cudaGetErrorString(us));
+                     hipGetErrorString(ue), hipGetErrorString(us));
     return true;
 }
 
-bool Verifier::place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags) {
+bool Verifier::place_graph(hipGraphExec_t& ex, bool& stale, hipGraph_t graph, unsigned long long flags) {
     if (ex != nullptr && stale) {
         stale = false;
         cudaGraphExecUpdateResultInfo info{};
-        if (cudaGraphExecUpdate(ex, graph, &info) == cudaSuccess) return true;
-        (void) cudaGetLastError();   // not the same work (the driver says why in info): a new instance
-        cudaGraphExecDestroy(ex);
+        if (hipGraphExecUpdate(ex, graph, &info) == hipSuccess) return true;
+        (void) hipGetLastError();   // not the same work (the driver says why in info): a new instance
+        hipGraphExecDestroy(ex);
         ex = nullptr;
     }
     stale = false;
     if (ex != nullptr) return true;
-    return cudaGraphInstantiateWithFlags(&ex, graph, flags) == cudaSuccess;
+    return hipGraphInstantiateWithFlags(&ex, graph, flags) == hipSuccess;
 }
 
 }  // namespace basalt::core

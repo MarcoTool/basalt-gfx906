@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "experts.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -26,31 +27,31 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
         if (m.cpu_x_n < want) {
             // a page-locked buffer of this size under host memory pressure: the watchdog names it here, not the layer
             core::progress_at("reading the prompt (batched): the CPU share's activations, page-locked at layer", l, p0);
-            if (m.cpu_s != nullptr) cudaStreamSynchronize(m.cpu_s);
-            if (m.cpu_x) cudaFreeHost(m.cpu_x);
+            if (m.cpu_s != nullptr) hipStreamSynchronize(m.cpu_s);
+            if (m.cpu_x) hipHostFree(m.cpu_x);
             m.cpu_x = nullptr;
             m.cpu_x_n = 0;
-            if (cudaHostAlloc((void**) &m.cpu_x, want * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            if (hipHostAlloc((void**) &m.cpu_x, want * sizeof(float), hipHostMallocDefault) != hipSuccess) {
                 err = "prefill: cannot allocate the CPU experts' activations";
                 return false;
             }
             m.cpu_x_n = want;
         }
         if (m.cpu_s == nullptr) {
-            if (cudaStreamCreateWithFlags(&m.cpu_s, cudaStreamNonBlocking) != cudaSuccess ||
-                cudaEventCreateWithFlags(&m.cpu_ev_in, cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventCreateWithFlags(&m.cpu_ev_x, cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventCreate(&m.cpu_gev[0]) != cudaSuccess ||
-                cudaEventCreate(&m.cpu_gev[1]) != cudaSuccess) {
+            if (hipStreamCreateWithFlags(&m.cpu_s, hipStreamNonBlocking) != hipSuccess ||
+                hipEventCreateWithFlags(&m.cpu_ev_in, hipEventDisableTiming) != hipSuccess ||
+                hipEventCreateWithFlags(&m.cpu_ev_x, hipEventDisableTiming) != hipSuccess ||
+                hipEventCreate(&m.cpu_gev[0]) != hipSuccess ||
+                hipEventCreate(&m.cpu_gev[1]) != hipSuccess) {
                 err = "prefill: cannot create the CPU experts' stream or events";
                 return false;
             }
         }
         m.mixed32(T, m.cs);
-        cudaEventRecord(m.cpu_ev_in, m.cs);
-        cudaStreamWaitEvent(m.cpu_s, m.cpu_ev_in, 0);
-        cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_s);
-        cudaEventRecord(m.cpu_ev_x, m.cpu_s);
+        hipEventRecord(m.cpu_ev_in, m.cs);
+        hipStreamWaitEvent(m.cpu_s, m.cpu_ev_in, 0);
+        hipMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), hipMemcpyDeviceToHost, m.cpu_s);
+        hipEventRecord(m.cpu_ev_x, m.cpu_s);
         core::progress_at("reading the prompt (batched): layer", l, p0);
     }
     return true;
@@ -95,12 +96,12 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         if (m.cpu_rows_n < want) {
             // same as the activations above: the name goes on the page-locked allocation, not on the layer
             core::progress_at("reading the prompt (batched): the CPU share's rows, page-locked at layer", l, p0);
-            if (m.cs != nullptr) cudaStreamSynchronize(m.cs);
-            if (m.cpu_rows) cudaFreeHost(m.cpu_rows);
+            if (m.cs != nullptr) hipStreamSynchronize(m.cs);
+            if (m.cpu_rows) hipHostFree(m.cpu_rows);
             m.cpu_rows = nullptr;
             m.cpu_rows_n = 0;
             const size_t cap = want * 2;   // headroom: few reallocations
-            if (cudaHostAlloc((void**) &m.cpu_rows, cap * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            if (hipHostAlloc((void**) &m.cpu_rows, cap * sizeof(float), hipHostMallocDefault) != hipSuccess) {
                 err = "prefill: cannot allocate the CPU experts' rows";
                 return false;
             }
@@ -136,7 +137,7 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner, act_stride]() -> bool {
             const core::OnDevice od(m.device);
             const auto t0 = Clock::now();
-            cudaEventSynchronize(m.cpu_ev_x);   // the activations are on the host
+            hipEventSynchronize(m.cpu_ev_x);   // the activations are on the host
             for (int64_t t = 0; t < T; ++t) {
                 if (!m.cpu_need[(size_t) t]) continue;
                 if (q2) kc::act_quant_any(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
 #include "basalt/core/gpu_mem_info.hpp"
@@ -24,23 +25,23 @@ struct Engine::LoanEvents {
         : job(job), copy_failed(job.done.load(std::memory_order_acquire) && !job.copy_error.empty()) {}
 
     bool failed() const { return copy_failed || !error.empty(); }
-    void remember(cudaError_t status) {
-        if (status == cudaSuccess) return;
-        if (error.empty()) error = cudaGetErrorString(status);
-        (void) cudaGetLastError();
+    void remember(hipError_t status) {
+        if (status == hipSuccess) return;
+        if (error.empty()) error = hipGetErrorString(status);
+        (void) hipGetLastError();
     }
 
     serve_loans::LoanEvent query(size_t batch) {
         using serve_loans::LoanEvent;
         if (batch >= job.recorded.load(std::memory_order_acquire)) return LoanEvent::Pending;
-        const cudaError_t status = cudaEventQuery(job.events[batch]);
-        if (status == cudaSuccess) {
+        const hipError_t status = hipEventQuery(job.events[batch]);
+        if (status == hipSuccess) {
             // Retire the worker before the final batch can clear its entries.
             const size_t count = job.state.entries.size();
             if (loan_return_batch_end(batch * kLoanReturnBatch, count) == count) join();
             return LoanEvent::Landed;
         }
-        if (status == cudaErrorNotReady) return LoanEvent::Pending;
+        if (status == hipErrorNotReady) return LoanEvent::Pending;
         remember(status);
         return LoanEvent::Failed;
     }
@@ -51,15 +52,15 @@ struct Engine::LoanEvents {
         copy_failed = !job.copy_error.empty();
         if (!copy_failed || job.tail != nullptr) {
             const size_t recorded = job.recorded.load(std::memory_order_relaxed);
-            cudaEvent_t last = job.tail;
+            hipEvent_t last = job.tail;
             if (last == nullptr && recorded != 0) last = job.events[recorded - 1];
             if (last == nullptr) return;
-            const cudaError_t status = cudaEventSynchronize(last);
-            if (status == cudaSuccess) return;
+            const hipError_t status = hipEventSynchronize(last);
+            if (status == hipSuccess) return;
             remember(status);
         }
         // A failed fence must not leave copies running against slots the next read can reuse.
-        remember(cudaStreamSynchronize(job.stream));
+        remember(hipStreamSynchronize(job.stream));
     }
 };
 
@@ -108,8 +109,8 @@ bool PromptRead::refill_one(PfPart& p, std::string& e) {
 void PromptRead::free_own(PfPart& p) {
     if (p.own == nullptr) return;
     const basalt::core::OnDevice on(p.dev);
-    (void) cudaDeviceSynchronize();
-    (void) cudaFree(p.own);
+    (void) hipDeviceSynchronize();
+    (void) hipFree(p.own);
     rt_.repro_prompt_note(p.cache, 0);
     p.own = nullptr;
     p.own_bytes = 0;
@@ -162,17 +163,17 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
 
     const basalt::core::OnDevice on(0);
     if (job.stream == nullptr) {
-        if (cudaStreamCreateWithFlags(&job.stream, cudaStreamNonBlocking) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (hipStreamCreateWithFlags(&job.stream, hipStreamNonBlocking) != hipSuccess) {
+            (void) hipGetLastError();
             return false;
         }
     }
     const size_t batches = (entries.size() + kLoanReturnBatch - 1) / kLoanReturnBatch;
     job.events.reserve(batches);
     while (job.events.size() < batches) {
-        cudaEvent_t event = nullptr;
-        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) {
-            (void) cudaGetLastError();
+        hipEvent_t event = nullptr;
+        if (hipEventCreateWithFlags(&event, hipEventDisableTiming | hipEventBlockingSync) != hipSuccess) {
+            (void) hipGetLastError();
             return false;
         }
         job.events.push_back(event);
@@ -198,8 +199,8 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
 
 void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
     LoanReturn& job = loan_return_;
-    if (const cudaError_t device = cudaSetDevice(0); device != cudaSuccess) {
-        job.copy_error = cudaGetErrorString(device);
+    if (const hipError_t device = hipSetDevice(0); device != hipSuccess) {
+        job.copy_error = hipGetErrorString(device);
         return;
     }
     const auto& layout = basalt::kernels::cpu::expert_layout();
@@ -213,25 +214,25 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
                 break;
         }
         if (!job.copy_error.empty()) break;
-        const cudaEvent_t event = job.events[batch];
-        if (const cudaError_t record = cudaEventRecord(event, job.stream); record != cudaSuccess) {
-            job.copy_error = cudaGetErrorString(record);
+        const hipEvent_t event = job.events[batch];
+        if (const hipError_t record = hipEventRecord(event, job.stream); record != hipSuccess) {
+            job.copy_error = hipGetErrorString(record);
             break;
         }
         ++batch;
         job.recorded.store(batch, std::memory_order_release);
-        if (const cudaError_t landed = cudaEventSynchronize(event); landed != cudaSuccess) {
-            job.copy_error = cudaGetErrorString(landed);
+        if (const hipError_t landed = hipEventSynchronize(event); landed != hipSuccess) {
+            job.copy_error = hipGetErrorString(landed);
             return;
         }
         first = last;
     }
     if (!job.copy_error.empty()) {
         // Fence the partial batch for draining, not for publication.
-        (void) cudaGetLastError();
-        const cudaEvent_t event = job.events[batch];
-        if (cudaEventRecord(event, job.stream) == cudaSuccess) job.tail = event;
-        else (void) cudaGetLastError();
+        (void) hipGetLastError();
+        const hipEvent_t event = job.events[batch];
+        if (hipEventRecord(event, job.stream) == hipSuccess) job.tail = event;
+        else (void) hipGetLastError();
     }
 }
 
@@ -239,13 +240,13 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
     LoanReturn& job = loan_return_;
     if (!job.state.active() && !job.residency_pending) return true;
     const basalt::core::OnDevice on(0);
-    cudaError_t upload_error = cudaSuccess;
+    hipError_t upload_error = hipSuccess;
     auto upload = [&] {
-        const cudaError_t status = res_put(d_res);
-        job.residency_pending = status != cudaSuccess;
+        const hipError_t status = res_put(d_res);
+        job.residency_pending = status != hipSuccess;
         if (job.residency_pending) {
-            if (upload_error == cudaSuccess) upload_error = status;
-            (void) cudaGetLastError();
+            if (upload_error == hipSuccess) upload_error = status;
+            (void) hipGetLastError();
         }
         return !job.residency_pending;
     };
@@ -256,10 +257,10 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
         const size_t total = job.state.entries.size();
         if (const auto restored = job.state.finish(wait, events, host_res, upload)) {
             const std::string& copy_error = job.copy_error.empty() ? events.error : job.copy_error;
-            if (!copy_error.empty() || upload_error != cudaSuccess) {
+            if (!copy_error.empty() || upload_error != hipSuccess) {
                 basalt::log::warn("basalt batch", "async loan return: %zu/%zu slots landed; copies: %s; residency: %s",
                                   *restored, total, copy_error.empty() ? "ok" : copy_error.c_str(),
-                                  upload_error == cudaSuccess ? "ok" : cudaGetErrorString(upload_error));
+                                  upload_error == hipSuccess ? "ok" : hipGetErrorString(upload_error));
             } else {
                 basalt::log::info("basalt batch", "async loan return: restored %zu slots, %zu windows before full publication",
                                   *restored, job.windows);
@@ -271,7 +272,7 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
         }
     }
     if (!job.residency_pending) return true;
-    e = std::string("expert loan residency: ") + cudaGetErrorString(upload_error);
+    e = std::string("expert loan residency: ") + hipGetErrorString(upload_error);
     return false;
 }
 
@@ -287,8 +288,8 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
     const uint64_t need = want > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, want) : 0;
     if (need == 0 || p.own_bytes >= need) return 0;
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != hipSuccess) {
+        (void) hipGetLastError();
         return 0;
     }
     // the held region goes back before a bigger one is taken (lend), so its bytes count as free
@@ -392,13 +393,13 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (p.own != nullptr && p.own_bytes < need) free_own(p);
             if (p.own_bytes < need) {
                 void* ptr = nullptr;
-                mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
-                if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
+                mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == hipSuccess;
+                if (!mem_read) (void) hipGetLastError();   // a refused read of the free memory: this code's own error
                 const bool room = mem_read && own_buffers_fit((uint64_t) free_b, own_floor, need);
                 bool kept = false;
                 if (room) {
-                    kept = cudaMalloc(&ptr, (size_t) need) == cudaSuccess;
-                    if (!kept) (void) cudaGetLastError();   // a refused malloc: this code's own error
+                    kept = hipMalloc(&ptr, (size_t) need) == hipSuccess;
+                    if (!kept) (void) hipGetLastError();   // a refused malloc: this code's own error
                 }
                 if (kept) {
                     p.own = ptr;
@@ -437,7 +438,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             }
             // the card has no room for the buffers, or their layout did not bind: the read lends cache slots below
             // the line below carries the sizes: a refused read of the free memory shows 0.00 and must leave no error
-            if (!mem_read && basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+            if (!mem_read && basalt::core::gpu_mem_info(&free_b, &total_b) != hipSuccess) (void) hipGetLastError();
             basalt::log::info("basalt batch", "a read lends cache slots for a part of "
                                  "%lld tokens (chunk %lld): its buffers need %.2f GiB, %.2f GiB is free and %.2f GiB "
                                  "of it stays free",
@@ -531,11 +532,11 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
                     const int64_t blk = kBounceRows / G * G;
                     const size_t cap = (size_t) (kBounceRows * HCN) * sizeof(float);
                     if (cap > rt_.rows_host_bytes_) {
-                        if (rt_.rows_host_ != nullptr) cudaFreeHost(rt_.rows_host_);
+                        if (rt_.rows_host_ != nullptr) hipHostFree(rt_.rows_host_);
                         rt_.rows_host_ = nullptr;
                         rt_.rows_host_bytes_ = 0;
-                        if (cudaHostAlloc(&rt_.rows_host_, cap, cudaHostAllocPortable) != cudaSuccess) {
-                            (void) cudaGetLastError();
+                        if (hipHostAlloc(&rt_.rows_host_, cap, hipHostMallocPortable) != hipSuccess) {
+                            (void) hipGetLastError();
                             ce = "mtp prefill: pinned memory for the relayed rows refused";
                             return false;
                         }
@@ -548,8 +549,8 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
                         const size_t nbytes = (size_t) (n * HCN) * sizeof(float);
                         {
                             const basalt::core::OnDevice on(rt_.stages.back()->dev);
-                            if (cudaMemcpy(rt_.rows_host_, R_rows_in + (size_t) (off * HCN), nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                                (void) cudaGetLastError();
+                            if (hipMemcpy(rt_.rows_host_, R_rows_in + (size_t) (off * HCN), nbytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                                (void) hipGetLastError();
                                 ce = "mtp prefill: copying the rows off the last stage failed";
                                 return false;
                             }
@@ -633,8 +634,8 @@ void Engine::release_kept_own() {
         })) return;
     for (const Freed& f : freed) {
         const basalt::core::OnDevice on(f.dev);
-        (void) cudaDeviceSynchronize();
-        (void) cudaFree(f.ptr);
+        (void) hipDeviceSynchronize();
+        (void) hipFree(f.ptr);
         repro_prompt_note(f.cache, 0);
     }
 }

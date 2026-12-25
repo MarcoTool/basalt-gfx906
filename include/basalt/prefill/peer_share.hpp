@@ -21,6 +21,7 @@ namespace basalt::prefill {
 class PeerShare {
 public:
     static constexpr int kMaxBufs = 3;       ///< the most buffer sets
+    static constexpr int kMaxStage = 40;     ///< gfx906 port, round 5: the most staged groups
 
     struct Dims {
         int64_t n_embd = 0, n_ff = 0;   ///< a routed expert's [2 n_ff, n_embd] gate/up and [n_embd, n_ff] down
@@ -31,12 +32,14 @@ public:
         int n_expert = 0;              ///< experts per layer
         int launch_experts = 6;        ///< experts staged together, the most one launch covers
         int64_t launch_rows = 1024;    ///< rows of one launch; a group with more takes several
-        int stage_bufs = kMaxBufs;     ///< groups staged at once (1 to 3)
+        int stage_bufs = kMaxBufs;     ///< groups staged at once (1 to kMaxStage)
         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
     };
     /// Device bytes on the second card, and pinned host bytes, `open` takes.
     static uint64_t peer_bytes(const Dims& d);
     static uint64_t host_bytes(const Dims& d);
+    /// Milliseconds this process spent page-locking shares' host buffers (a closed share's buffers serve the next one).
+    static double host_alloc_ms();
 
     PeerShare();
     ~PeerShare();
@@ -44,6 +47,7 @@ public:
     PeerShare& operator=(const PeerShare&) = delete;
 
     bool open(int main_device, int peer_device, const Dims& d, std::string& err);
+    int stage_groups() const;
 
     /// One launch as the caller's steps see it (second card).
     struct Launch {
@@ -96,8 +100,13 @@ private:
 };
 
 /// Multiply-adds an SM retires per cycle in the MMQ expert products (measured on the architecture Basalt targets): with
-/// a card's SM count and clock it prices that card's rows.
+/// a card's SM count and clock it prices that card's rows. gfx906 (mmq_g906, v_dot4 over 16-row tiles): a CU retires
+/// ~90 at 56 rows an expert (IQ1_S gate/up, IQ2_XXS down) and less with the few rows a short chunk gives each expert.
+#if defined(BASALT_GFX906)
+constexpr double kMmqMacsPerSmCycle = 64;
+#else
 constexpr double kMmqMacsPerSmCycle = 128;
+#endif
 
 /// The split of one layer's experts between the cards that the bus and the products price lowest, counted from the
 /// layer's routing: each card's time is the longer of its link's bytes and its products' rows, at the given rates. The

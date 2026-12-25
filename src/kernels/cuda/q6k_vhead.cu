@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/q6k_vhead.cu - see include/basalt/kernels/q6k_vhead.hpp.
 //
 // Built with --use_fast_math like native_mmvq.cu, whose Q6_K x q8_1 dot this repeats on rescored rows.
@@ -7,8 +9,8 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cstdint>
@@ -53,7 +55,7 @@ __host__ __device__ inline size_t vlevels_bytes(int bpr, int64_t n) { return vti
 
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
-    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
+    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += w32_shfl_xor(0xffffffff, x, offset, WARP);
     return x;
 }
 
@@ -113,9 +115,7 @@ __device__ __forceinline__ float q6k_row_one(const Q6KBlock* __restrict__ w, con
 }
 
 __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // Copy layout, per tile of 16 rows and quad q of 32-weight groups (groups 4q..4q+3): one uint4 of levels per lane of
@@ -265,7 +265,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
     }
     // the block's column maxima (16 lanes per column) into the histogram
 #pragma unroll
-    for (int o = 8; o; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+    for (int o = 8; o; o >>= 1) vmax = fmaxf(vmax, w32_shfl_xor(0xffffffffu, vmax, o));
     if ((lane & 15) == 0 && ocol < NC && vmax > __int_as_float(0xff800000)) {
         const int bin = min(VHIST - 1, max(0, (int) floorf(vmax * VBIN) + VHIST / 2));
         atomicAdd(&vs->hist[ocol][bin], 1u);
@@ -286,7 +286,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = w32_reduce_add(0xffffffffu, v[i]);
         unsigned run = 0, row_v = 0;
         int row = -1;
 #pragma unroll
@@ -300,10 +300,10 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
             unsigned suf = row_v;   // this bin's count and those of the bins above it in the row
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+                const unsigned u = w32_shfl_down(0xffffffffu, suf, o);
                 if (lane + o < 32) suf += u;
             }
-            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) VKEEP);
+            const unsigned m = w32_ballot(0xffffffffu, run + suf >= (unsigned) VKEEP);
             bin = row * 32 + 31 - __clz((int) m);
         }
         if (lane == 0)   // fewer than VKEEP maxima, or the lowest bin: every row
@@ -360,15 +360,15 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
         int pre = cnt;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int u = __shfl_up_sync(0xffffffffu, pre, o);
+            const int u = w32_shfl_up(0xffffffffu, pre, o);
             if (lane >= o) pre += u;
         }
-        const int wtot = __shfl_sync(0xffffffffu, pre, 31);
+        const int wtot = w32_shfl(0xffffffffu, pre, 31);
         bool full = false;   // the list cannot take another step
         if (wtot > 0) {
             unsigned base = 0;
             if (lane == 31) base = atomicAdd(&count, (unsigned) wtot);
-            base = __shfl_sync(0xffffffffu, base, 31);
+            base = w32_shfl(0xffffffffu, base, 31);
             full = base + (unsigned) wtot > (unsigned) (VLIST - 4 * step);
             base += (unsigned) (pre - cnt);
             for (int b = 0; b < 4; ++b)
@@ -399,7 +399,7 @@ static_assert(vrescore_smem<20>(8) <= 99u * 1024u, "max rescore dynamic smem mus
 
 int cur_device() {
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (dev < 0 || dev >= 64) {
         basalt::log::error("basalt", "q6k_vhead: device %d out of range", dev);
         std::abort();
@@ -421,8 +421,8 @@ int vscore_grid(int n_out) {
     int gm = grid_max[dev].load(std::memory_order_acquire);
     if (gm == 0) {
         int sms = 0, per_sm = 0;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_vscore_kernel<BPR, 8>, v_warps(BPR) * WARP, 0);
+        hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_vscore_kernel<BPR, 8>, v_warps(BPR) * WARP, 0);
         gm = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
         grid_max[dev].store(gm, std::memory_order_release);
     }
@@ -432,7 +432,8 @@ int vscore_grid(int n_out) {
 
 template <int BPR, int NC>
 void vscore_launch(const void* proxy, const void* x, float* y, int n_out, VScratch* vs, const int* col_from,
-                   cudaStream_t s) {
+                   hipStream_t s) {
+    BASALT_GFX906_STUB("q6k_vscore_kernel (int8 mma.sync)");   // HIP port M0
     const unsigned grid = (unsigned) vscore_grid<BPR>(n_out);
     const uint4* wq = (const uint4*) proxy;
     const uint4* sc = (const uint4*) ((const char*) proxy + vlevels_bytes(BPR, n_out));
@@ -442,7 +443,7 @@ void vscore_launch(const void* proxy, const void* x, float* y, int n_out, VScrat
 
 template <int BPR>
 void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_out, int ncols,
-                    VScratch* vs, const int* col_from, cudaStream_t s) {
+                    VScratch* vs, const int* col_from, hipStream_t s) {
     switch (ncols) {
         case 1: vscore_launch<BPR, 1>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
         case 2: vscore_launch<BPR, 2>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
@@ -459,11 +460,10 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
     if (!ready[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(vhead_mutex());
         if (!ready[dev].load(std::memory_order_relaxed)) {
-            cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
-            const cudaError_t ae = cudaFuncSetAttribute(
-                q6k_vrescore_kernel<BPR>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) vrescore_smem<BPR>(8));
-            if (ae != cudaSuccess) {
-                basalt::log::error("basalt", "q6k_vhead: shared-memory opt-in failed: %s", cudaGetErrorString(ae));
+            hipDeviceGetAttribute(&sms[dev], hipDeviceAttributeMultiprocessorCount, dev);
+            const hipError_t ae = hipFuncSetAttribute(reinterpret_cast<const void*>(q6k_vrescore_kernel<BPR>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) vrescore_smem<BPR>(8));
+            if (ae != hipSuccess) {
+                basalt::log::error("basalt", "q6k_vhead: shared-memory opt-in failed: %s", hipGetErrorString(ae));
                 std::abort();
             }
             if (sms[dev] <= 0) sms[dev] = 1;
@@ -475,8 +475,8 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
 }
 
 template <int BPR>
-void vproxy_pack_dispatch(const void* q6k_rows, int64_t n, void* proxy, cudaStream_t s) {
-    cudaMemsetAsync(proxy, 0, vlevels_bytes(BPR, n), s);
+void vproxy_pack_dispatch(const void* q6k_rows, int64_t n, void* proxy, hipStream_t s) {
+    hipMemsetAsync(proxy, 0, vlevels_bytes(BPR, n), s);
     const int64_t total = n * v_xblk(BPR);
     q6k_vproxy_pack_kernel<BPR><<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(
         (const Q6KBlock*) q6k_rows, n, (uint32_t*) proxy, (__half*) ((char*) proxy + vlevels_bytes(BPR, n)));
@@ -502,12 +502,12 @@ void q6k_vproxy_pack(const void* q6k_rows, int n_in, int64_t n, void* proxy, voi
         basalt::log::error("basalt", "q6k_vproxy_pack: unsupported shape (n_in %d, rows %lld)", n_in, (long long) n);
         std::exit(1);
     }
-    const auto s = (cudaStream_t) stream;
+    const auto s = (hipStream_t) stream;
     if (bpr == 10) vproxy_pack_dispatch<10>(q6k_rows, n, proxy, s);
     else vproxy_pack_dispatch<20>(q6k_rows, n, proxy, s);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "q6k_vproxy_pack: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "q6k_vproxy_pack: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -515,6 +515,7 @@ void q6k_vproxy_pack(const void* q6k_rows, int n_in, int64_t n, void* proxy, voi
 size_t q6k_vhead_scratch_bytes() { return sizeof(VScratch); }
 
 bool q6k_vhead_supported(int n_in, int n_out, int ncols) {
+    if (BASALT_HIP) return false;   // HIP port: q6k_vscore is an int8-MMA stub; callers take the exact Q6_K head (native_mmvq)
     return vhead_bpr(n_in) != 0 && n_out > 0 && n_out % 16 == 0 && n_out <= (1 << 18) && ncols >= 1 &&
            ncols <= 8;
 }
@@ -526,13 +527,13 @@ void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float
         basalt::log::error("basalt", "q6k_vhead: unsupported shape (n_in %d, n_out %d, ncols %d)", n_in, n_out, ncols);
         std::exit(1);
     }
-    const auto s = (cudaStream_t) stream;
+    const auto s = (hipStream_t) stream;
     VScratch* vs = (VScratch*) scratch;
     if (bpr == 10) vhead_dispatch<10>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
     else vhead_dispatch<20>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "q6k_vhead: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "q6k_vhead: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }

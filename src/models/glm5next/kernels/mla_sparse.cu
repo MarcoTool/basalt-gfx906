@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/glm5next/kernels/mla_sparse.cu - see mla_sparse.hpp: nope sparse-MQA attention.
 //
 // The chunked scoring, softmax and weighted sum come from the shared basalt/kernels/mqa_chunk.cuh stage (the same one
@@ -10,7 +11,7 @@
 
 #include "basalt/kernels/mqa_chunk.cuh"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 
@@ -117,7 +118,7 @@ size_t mla_sparse_workspace_floats(int n_tokens, int n_head, int n_sel) {
 }
 
 void mla_sparse(const float* q_abs, const float* latent, const int32_t* ids, const int32_t* cache_len, float* out,
-                float scale, int n_tokens, int n_head, int n_sel, float* workspace, cudaStream_t stream) {
+                float scale, int n_tokens, int n_head, int n_sel, float* workspace, hipStream_t stream) {
     if (n_tokens <= 0 || n_head <= 0 || n_sel <= 0 || n_head % 8 != 0) return;
     const int n_chunks = (n_sel + mqa::kChunk - 1) / mqa::kChunk;
     float* o_part = workspace;

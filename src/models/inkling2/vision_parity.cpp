@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/vision_parity.cpp - Inkling 2's image encoder on the real projector: per picture its plan, the CUDA
 // encoder against the CPU encoder stage by stage (--cpu), the encode time, and the rows written for an outside reference.
 //
@@ -13,7 +14,7 @@
 #include "basalt/vision/mmproj.hpp"
 #include "models/inkling2/vision.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>

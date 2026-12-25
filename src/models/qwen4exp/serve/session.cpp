@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/core/diag.hpp"
@@ -83,7 +84,7 @@ int Session::prompt_fold_window() const {
 }
 int64_t Session::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& Session::batch_shared() { return e_.slot_shared; }
-cudaStream_t Session::batch_stream() const { return e_.ver.stream(); }
+hipStream_t Session::batch_stream() const { return e_.ver.stream(); }
 
 // the last window's commit lands before this window's rows are staged
 bool Session::batch_reserve(const basalt::model::DecodeRequest& r, std::string& err) {
@@ -123,8 +124,8 @@ bool Session::batch_stage0_capable() const {
 bool Session::split_pipeline_overlap_check() const {
     return e_.stage_alt_ && batch_stage0_capable();
 }
-cudaStream_t Session::batch_stream_stage0() const { return e_.chain(chain_).v0->stream(); }
-cudaStream_t Session::batch_stream_stage1() const { return e_.n_stages == 2 ? e_.chain(chain_).v1->stream() : e_.ver.stream(); }
+hipStream_t Session::batch_stream_stage0() const { return e_.chain(chain_).v0->stream(); }
+hipStream_t Session::batch_stream_stage1() const { return e_.n_stages == 2 ? e_.chain(chain_).v1->stream() : e_.ver.stream(); }
 bool Session::batch_reserve_stage0(const basalt::model::DecodeRequest& r, std::string& err) {
     chain_ = e_.stage_chain();   // the chain this call's stage 0 takes: the driver syncs this session's stream on it
     e_.chain(chain_).unkept = true;
@@ -280,7 +281,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     });
     const int nfull = std::min(count, MR - count);
     if (rt.dm_on) {   // the MTP proposes T1 per slot, the DMTP block drafts T2..T7 behind it: proposals [T1, d1..d6]
-        const cudaStream_t st = ch.v0->stream();
+        const hipStream_t st = ch.v0->stream();
         const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
         if (Rw == nullptr) return {Status::Error, err};
         const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
@@ -299,7 +300,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
                     return {Status::Error, err};
                 rt.mtp.set_async(false);
                 s.since_draft_ = 0;
-                if (cudaEvent_t ev = rt.mtp.done_event()) cudaStreamWaitEvent(st, ev, 0);   // the block reads the MTP's outputs
+                if (hipEvent_t ev = rt.mtp.done_event()) hipStreamWaitEvent(st, ev, 0);   // the block reads the MTP's outputs
                 if (!rt.dmtp.draft(s.b_, picks[s.kept_ - 1], pos[ord[ci]], st, err)) return {Status::Error, err};
                 s.n_dr_ = rt.dmtp.take(st, s.dr_, s.dp_, MR);   // T1 first, then the block's drafts
             } else {
@@ -317,7 +318,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         // Order the selected drafting slots canonically by slot id so the batch draft CUDA graph key depends
         // only on the active slot set, not their fluctuating acceptance-rate sort order.
         sort_small(ord, nfull, [&](int x1, int x2) { return ss[x1]->b_ < ss[x2]->b_; });
-        const cudaStream_t st = ch.v0->stream();
+        const hipStream_t st = ch.v0->stream();
         // every drafting slot's block in one call of the drafter (its passes)
         int sb[MR];
         int32_t an[MR];

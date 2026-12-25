@@ -1,9 +1,10 @@
+#include "hip/hip_runtime.h"
 // Parity test of the batched prompt index side (gemm_bf16, kv_window_stage, compress_batch, indexer_select_batch)
 // against the decode-width kernels at the real geometry, plus microbench lines.
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "test_util.hpp"
 
-#include <cuda_fp16.h>
+#include <hip/hip_fp16.h>
 
 #include <algorithm>
 #include <set>
@@ -81,7 +82,7 @@ void test_gemm(Verdict& v) {
         Dev<uint16_t> dw(w);
         Dev<float> dx(x), dy((size_t) s.T * s.out);
         gemm_bf16(dw.p, dx.p, s.T, s.in, s.out, dy.p, nullptr);
-        check(cudaDeviceSynchronize(), "gemm");
+        check(hipDeviceSynchronize(), "gemm");
         const auto got = dy.down();
         std::vector<double> ref((size_t) s.T * s.out);
         for (int t = 0; t < s.T; ++t)
@@ -112,13 +113,13 @@ void test_window(Verdict& v) {
     const int R = 1152;
     Dev<uint8_t> stage((size_t) R * win_row_bytes(g_fmt));
     kv_window_stage(draw.p, dnw.p, dpos.p, N, 1e-20f, dfreq.p, stage.p, R, ring_b.p, std::max(0, N - kWindowSlots), g_fmt, nullptr);
-    check(cudaDeviceSynchronize(), "window");
+    check(hipDeviceSynchronize(), "window");
     v.expect(ring_a.down() == ring_b.down(), "kv_window_stage leaves the decode ring as the token-by-token run does");
     // staged copy of the rows before a later sub-chunk
     Dev<uint8_t> stage2((size_t) R * win_row_bytes(g_fmt));
     const int64_t p_lo = P0 + N - 127;
     window_stage_copy(ring_b.p, stage2.p, R, p_lo, 127, g_fmt, nullptr);
-    check(cudaDeviceSynchronize(), "copy");
+    check(hipDeviceSynchronize(), "copy");
     const auto sa = stage.down(), sb = stage2.down();
     bool same = true;
     for (int64_t p = p_lo; p < P0 + N; ++p)
@@ -160,7 +161,7 @@ void test_compress(Verdict& v) {
         const int split = 17;   // two calls: the second starts mid-group for odd splits
         compress_batch(cb, dx.p, dpos.p, split, wsb.p, nullptr);
         compress_batch(cb, dx.p + (size_t) split * D, dpos.p + split, N - split, wsb.p, nullptr);
-        check(cudaDeviceSynchronize(), "compress");
+        check(hipDeviceSynchronize(), "compress");
         const int crb = comp_row_bytes(g_fmt), irb = idx_row_bytes(g_fmt);
         const Err e1 = compare(unpacked(b.ckv.down(), kLatent, crb, Round::Fp4E4m3), unpacked(a.ckv.down(), kLatent, crb, Round::Fp4E4m3), 1e-2);
         const Err e2 = compare(unpacked(b.cik.down(), kIdxDim, irb, Round::Fp4Pow2), unpacked(a.cik.down(), kIdxDim, irb, Round::Fp4Pow2), 1e-2);
@@ -212,7 +213,7 @@ void test_indexer(Verdict& v) {
             indexer_select(g, qr.p + (size_t) off * 1280, x.p + (size_t) off * D, dpos.p + off, 4, wa.p, nullptr);
         }
         indexer_select_batch(b, qr.p, x.p, dpos.p, N, wb.p, nullptr);
-        check(cudaDeviceSynchronize(), "indexer");
+        check(hipDeviceSynchronize(), "indexer");
         const auto ga = ia.down(), gb = ib.down();
         const auto ra = na.down(), rb = nb.down();
         std::printf("  n[0..3]: decode %d %d %d %d, batch %d %d %d %d\n", ra[0], ra[1], ra[2], ra[3], rb[0], rb[1], rb[2], rb[3]);
@@ -248,7 +249,7 @@ void test_indexer(Verdict& v) {
             g.out_ids = ia.p + (size_t) t * kTopK;
             g.out_n = na.p + t;
             indexer_select(g, qr.p + (size_t) t * 1280, x.p + (size_t) t * D, dpos.p + t, 1, w1.p, nullptr);
-            check(cudaDeviceSynchronize(), "indexer scores");
+            check(hipDeviceSynchronize(), "indexer scores");
             const std::vector<float> df = [] (const std::vector<char>& b) {
                 std::vector<float> f(b.size() / sizeof(float));
                 std::memcpy(f.data(), b.data(), f.size() * sizeof(float));

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/dense_w8a8.cu - the W8A8 head of a verify window (see dense_tc.hpp).
 //
 // The window's head input is quantized once, from the float rows, to one int8 scale per token: the dot of a head row
@@ -10,8 +12,8 @@
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cstdint>
@@ -38,7 +40,7 @@ __global__ void __launch_bounds__(256) w8a8_quantize_kernel(const float* x, int8
         amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
     }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, o));
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = amax;
     __syncthreads();
     amax = red[0];
@@ -64,16 +66,16 @@ Plane& scratch_of(const void* key) {
     static std::mutex mu;
     static std::map<std::pair<int, const void*>, Plane> all;
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     std::lock_guard<std::mutex> lk(mu);
     Plane& pl = all[{dev, key}];
     uint8_t*& p = pl.p;
-    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;   // the first call may come inside a graph capture
-    cudaThreadExchangeStreamCaptureMode(&mode);
-    const bool fail = (!p && cudaMalloc(&p, basalt::prefill::i8::plane_bytes(kMaxTok, kMaxIn)) != cudaSuccess);
-    cudaThreadExchangeStreamCaptureMode(&mode);
+    hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;   // the first call may come inside a graph capture
+    hipThreadExchangeStreamCaptureMode(&mode);
+    const bool fail = (!p && hipMalloc(&p, basalt::prefill::i8::plane_bytes(kMaxTok, kMaxIn)) != hipSuccess);
+    hipThreadExchangeStreamCaptureMode(&mode);
     if (fail) {
-        basalt::log::error("basalt", "w8a8: scratch allocation failed (%s)", cudaGetErrorString(cudaGetLastError()));
+        basalt::log::error("basalt", "w8a8: scratch allocation failed (%s)", hipGetErrorString(hipGetLastError()));
         std::exit(1);
     }
     return pl;
@@ -83,7 +85,7 @@ Plane& scratch_of(const void* key) {
 
 void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream) {
     namespace i8 = basalt::prefill::i8;
-    const auto s = (cudaStream_t) stream;
+    const auto s = (hipStream_t) stream;
     Plane& pl = scratch_of(key);
     pl.n_in = n_in;
     pl.ncols = ncols;
@@ -117,9 +119,9 @@ void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int n
     uint8_t* act = pl.p;
     const i8::Segment seg{plane, n_out, y, n_out, nullptr};
     i8::gemm_segmented(&seg, 1, n_in, act, ncols, i8::Epilogue::Store, stream);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "w8a8_head: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "w8a8_head: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }

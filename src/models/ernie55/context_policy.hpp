@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/ernie55/context_policy.hpp - KV cache precision & context sizing for ERNIE-5.5-Flash (CPU-only).
 #pragma once
 

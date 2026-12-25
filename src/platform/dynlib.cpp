@@ -112,7 +112,13 @@ void DynLib::reset() {
 #else
 DynLib DynLib::open_nvml() {
     DynLib lib;
+#if defined(BASALT_HIP)
+    // HIP port: no NVML on an AMD machine (a stray libnvidia-ml would describe other cards): always "unavailable", so every
+    // NVML user takes its no-NVML path (hipMemGetInfo for VRAM, unknown PCIe link / clocks).
+    lib.h_ = nullptr;
+#else
     lib.h_ = dlopen("libnvidia-ml.so.1", RTLD_NOW);
+#endif
     return lib;
 }
 

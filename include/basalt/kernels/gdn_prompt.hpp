@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/gdn_prompt.hpp - the gated delta-net (GDN) layer of a prompt chunk, between its projections.
 //
 // T tokens at a time, row-major with the token as the slow index.  The geometry is the GDN of the Qwen hybrid models:

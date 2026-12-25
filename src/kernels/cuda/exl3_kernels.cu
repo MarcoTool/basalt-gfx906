@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/exl3_kernels.cu - see include/basalt/kernels/exl3_kernels.hpp.
 //
 // The trellis layout, the mul1 codebook and the tile order are ExLlamaV3's (exllamav3_ext/quant, commit
@@ -8,8 +10,8 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cstdlib>
@@ -18,8 +20,8 @@ namespace basalt::kernels {
 namespace {
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) { basalt::log::error("basalt", "%s: %s", what, hipGetErrorString(e)); std::exit(1); }
 }
 
 constexpr int kHad = cpu::kExl3Had;
@@ -238,7 +240,7 @@ struct LaneWin {
 __device__ __forceinline__ float fwht128(float v, float* sm, int i) {
 #pragma unroll
     for (int len = 1; len < 32; len <<= 1) {
-        const float o = __shfl_xor_sync(0xffffffffu, v, len);
+        const float o = w32_shfl_xor(0xffffffffu, v, len);
         v = (i & len) ? o - v : v + o;
     }
 #pragma unroll
@@ -293,7 +295,7 @@ __device__ __forceinline__ void split128(float v, float* smax, const ActRef& a, 
     const int warp = tx >> 5, lane = tx & 31;
     float m = fabsf(v);
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, o));
     if (lane == 0) smax[warp] = m;
     __syncthreads();
     const float amax = fmaxf(fmaxf(smax[0], smax[1]), fmaxf(smax[2], smax[3]));
@@ -424,9 +426,7 @@ struct RowsArgs {
 
 // d += A B on the tensor cores: A 16 x 16 fp16 (four registers of the A fragment), B 16 x 8 fp16, d 16 x 8 fp32.
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
@@ -539,7 +539,7 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
     float run[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j)   // NARROW: columns 4..7 (lanes with tig 2, 3) are the lo parts of columns 0..3
-        run[j] = rh[j] + (NARROW ? __shfl_xor_sync(0xffffffffu, rh[j], 2) : rl[j]);
+        run[j] = rh[j] + (NARROW ? w32_shfl_xor(0xffffffffu, rh[j], 2) : rl[j]);
     if (NARROW && tig >= 2) return;
     if (ec0 < nc) { part[ec0][gid] = run[0]; part[ec0][gid + 8] = run[2]; }
     if (ec1 < nc) { part[ec1][gid] = run[1]; part[ec1][gid + 8] = run[3]; }
@@ -591,7 +591,7 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
         const char* t0 = (const char*) (a.grp_ptr[g0] + moff + m * a.mat_stride) +
                          band_words<K2, N>(band, kt_n) * sizeof(uint32_t);
         for (int o = 128 * threadIdx.x; o < kt_n * tile_stride<K2, N>() * 4; o += 128 * blockDim.x)
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+            (void) t0; /* HIP port: prefetch.global.L2 dropped (no-op on gfx906) */
     }
     pdl_wait();
     for (int bi = by; bi < ng; bi += gridDim.y) {
@@ -747,7 +747,7 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
     float run[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-        run[j] = rh[j] + (NARROW ? __shfl_xor_sync(0xffffffffu, rh[j], 2) : rl[j]);
+        run[j] = rh[j] + (NARROW ? w32_shfl_xor(0xffffffffu, rh[j], 2) : rl[j]);
     if (NARROW && tig >= 2) return;
     if (ec0 < nc) { part[ec0][gid] = run[0]; part[ec0][gid + 8] = run[2]; }
     if (ec1 < nc) { part[ec1][gid] = run[1]; part[ec1][gid + 8] = run[3]; }
@@ -793,7 +793,7 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
         const char* t0 = (const char*) (a.grp_ptr[g0] + moff + (size_t) m * bk0.up_off) +
                          ((size_t) (band >> 1) * (size_t) kt_n * (size_t) bk0.n) * sizeof(uint32_t);
         for (int o = 128 * threadIdx.x; o < kt_n * bk0.n * 4; o += 128 * blockDim.x)
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+            (void) t0; /* HIP port: prefetch.global.L2 dropped (no-op on gfx906) */
     }
     pdl_wait();
     for (int gi = (int) blockIdx.y; gi < a.total_groups; gi += (int) gridDim.y) {
@@ -970,10 +970,10 @@ __global__ void __launch_bounds__(kDqT) exl3_dequant_kernel(DqArgs a) {
 template<int K2, int N>
 void set_smem() {
     int dev = 0;
-    (void) cudaGetDevice(&dev);
+    (void) hipGetDevice(&dev);
     static std::atomic<uint64_t> done_mask{0};
     if (dev >= 0 && dev < 64 && (done_mask.load(std::memory_order_acquire) & (1ull << dev))) return;
-    (void) cudaFuncSetAttribute((const void*) exl3_dequant_kernel<K2, N>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    (void) hipFuncSetAttribute(reinterpret_cast<const void*>((const void*) exl3_dequant_kernel<K2, N>), hipFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) kDqSmem);
     check("exl3 dequantizer shared memory");
     if (dev >= 0 && dev < 64) done_mask.fetch_or(1ull << dev, std::memory_order_release);
@@ -985,7 +985,8 @@ void set_smem() {
 
 // a band's warps: five where the input's 128-value blocks split evenly over them, else eight
 template<int NWARP>
-void launch_rows_w(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
+void launch_rows_w(int k2, dim3 grid, hipStream_t s, const RowsArgs& a) {
+    BASALT_GFX906_STUB("exl3_rows_kernel (f16 mma.sync)");   // HIP port M0
     switch (k2) {
 #define X(K2) case K2: launch_pdl(exl3_rows_kernel<K2, 0, NWARP>, grid, dim3(32 * NWARP), 0, s, a); break;
         EXL3_RATES(X)
@@ -995,7 +996,8 @@ void launch_rows_w(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 }
 
 template<int NWARP>
-void launch_pair_rows_w(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
+void launch_pair_rows_w(int n, dim3 grid, hipStream_t s, const RowsArgs& a) {
+    BASALT_GFX906_STUB("exl3_rows_kernel (f16 mma.sync)");   // HIP port M0
     switch (n) {
 #define X(N) case N: launch_pdl(exl3_rows_kernel<0, N, NWARP>, grid, dim3(32 * NWARP), 0, s, a); break;
         STQ_PAIR_RATES(X)
@@ -1004,13 +1006,13 @@ void launch_pair_rows_w(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     }
 }
 
-void launch_rows(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
+void launch_rows(int k2, dim3 grid, hipStream_t s, const RowsArgs& a) {
     const int nb = a.n_in / kHad;
     if (nb % 5 == 0) launch_rows_w<5>(k2, grid, s, a);
     else launch_rows_w<8>(k2, grid, s, a);
 }
 
-void launch_pair_rows(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
+void launch_pair_rows(int n, dim3 grid, hipStream_t s, const RowsArgs& a) {
     const int nb = a.n_in / kHad;
     if (nb % 4 == 0) launch_pair_rows_w<4>(n, grid, s, a);
     else if (nb % 5 == 0) launch_pair_rows_w<5>(n, grid, s, a);
@@ -1019,7 +1021,8 @@ void launch_pair_rows(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 
 bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,
                         const uint32_t* grp_mat_off, const Exl3RateBucket* buckets, int n_buckets, const ActRef& x,
-                        float* out, long long cap, int n_mat, int n_in, int n_out, cudaStream_t s) {
+                        float* out, long long cap, int n_mat, int n_in, int n_out, hipStream_t s) {
+    BASALT_GFX906_STUB("exl3_pair_rows_v8_kernel (f16 mma.sync)");   // HIP port M0
     int n_active = 0, total = 0;
     for (int bi = 0; bi < n_buckets; ++bi) {
         if (buckets[bi].count <= 0) continue;
@@ -1062,7 +1065,7 @@ size_t al256(size_t n) { return (n + 255) & ~(size_t) 255; }
 
 // Matrices of one type in the original basis: matrix m's row r is dst row (r * row_mul + row_add), n_in values, laid
 // out as one flat list of (input block, output block) tiles.
-void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
+void dequant_matrices(int type, DqArgs& a, int nm, hipStream_t s) {
     int base = 0;
     for (int i = 0; i < nm; ++i) {
         DqMat& M = a.m[i];
@@ -1138,10 +1141,10 @@ void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
     if ((((uintptr_t) x | (uintptr_t) y) & 15u) == 0 && (n & 3) == 0) {
         const long long n4 = (long long) (n >> 2);
-        exl3_copy_f4_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        exl3_copy_f4_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (hipStream_t) stream>>>(
             (const float4*) x, (float4*) y, n4);
     } else {
-        exl3_copy_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, y, (long long) n);
+        exl3_copy_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (hipStream_t) stream>>>(x, y, (long long) n);
     }
     check("exl3_copy_rows");
 }
@@ -1161,7 +1164,7 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
                            (long long) cap_groups);
         std::exit(1);
     }
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     const int ne = (int) L.n_embd, nf = (int) L.n_ff;
     const size_t c = (size_t) cap_entries, f = sizeof(float);
     uint8_t* p = (uint8_t*) scratch;
@@ -1213,7 +1216,7 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                            (long long) n_embd, (long long) n_ff, (long long) cap_entries);
         std::exit(1);
     }
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     const int ne = (int) n_embd, nf = (int) n_ff;
     const size_t c = (size_t) cap_entries, f = sizeof(float);
     uint8_t* p = (uint8_t*) scratch;
@@ -1290,7 +1293,7 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
             M.n_in = ne; M.n_out = nf; M.row_mul = 2; M.row_add = mat;
         }
     }
-    dequant_matrices(L.gu_type, a, 2 * n, (cudaStream_t) stream);
+    dequant_matrices(L.gu_type, a, 2 * n, (hipStream_t) stream);
 }
 
 void exl3_dequant_down_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream) {
@@ -1312,7 +1315,7 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
         M.dst = dst[i];
         M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
     }
-    dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
+    dequant_matrices(L.d_type, a, n, (hipStream_t) stream);
 }
 
 }  // namespace basalt::kernels

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // basalt/program/measure/gpu_modes.cpp - see gpu_modes.hpp.
 //
 // The three replay modes and the per-stage event names; the aliases at the top of each function stand for the values
@@ -219,7 +220,7 @@ int run_gpu_modes(const GpuModeContext& c) {
         std::printf("  three sum slightly above it because each launch carries the driver's gap.\n");
         basalt::core::session_graphs_free(gr);
         basalt::core::doorbell_free(db);
-        cudaFree(d_next);
+        hipFree(d_next);
         return 0;
     }
 
@@ -230,7 +231,7 @@ int run_gpu_modes(const GpuModeContext& c) {
             basalt::log::error("basalt generate", "session_replay warm: %s", err.c_str());
             return 1;
         }
-        if (cudaDeviceSynchronize() != cudaSuccess) {
+        if (hipDeviceSynchronize() != hipSuccess) {
             basalt::log::error("basalt generate", "session_replay warm faulted");
             return 1;
         }
@@ -242,8 +243,8 @@ int run_gpu_modes(const GpuModeContext& c) {
                 return 1;
             }
         }
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            basalt::log::error("basalt generate", "session_replay faulted: %s", cudaGetErrorString(cudaGetLastError()));
+        if (hipDeviceSynchronize() != hipSuccess) {
+            basalt::log::error("basalt generate", "session_replay faulted: %s", hipGetErrorString(hipGetLastError()));
             return 1;
         }
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / (double) reps;
@@ -269,9 +270,9 @@ int run_gpu_modes(const GpuModeContext& c) {
                 return 1;
             }
             // The sync is INSIDE the interval on purpose: it is the wait for the GPU, so t1 - t0 is GPU time.
-            if (cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
+            if (hipStreamSynchronize((hipStream_t) main_cs) != hipSuccess) {
                 basalt::log::error("basalt generate", "gpu-only-full layers faulted: %s",
-                             cudaGetErrorString(cudaGetLastError()));
+                             hipGetErrorString(hipGetLastError()));
                 return 1;
             }
             const Clock::time_point t1 = Clock::now();
@@ -279,9 +280,9 @@ int run_gpu_modes(const GpuModeContext& c) {
                 basalt::log::error("basalt generate", "gpu-only-full lm_head: %s", err.c_str());
                 return 1;
             }
-            if (cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
+            if (hipStreamSynchronize((hipStream_t) main_cs) != hipSuccess) {
                 basalt::log::error("basalt generate", "gpu-only-full head faulted: %s",
-                             cudaGetErrorString(cudaGetLastError()));
+                             hipGetErrorString(hipGetLastError()));
                 return 1;
             }
             const Clock::time_point t2 = Clock::now();

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // s2_expert_grouped_body.inc - the code of s2_expert_grouped.cu, included once per expert width: S2_NS names the namespace of
 // the copy and S2_SHAPE the shape whose hidden and expert widths its constants are.
 namespace S2_NS {
@@ -75,7 +77,7 @@ __device__ __forceinline__ float row_dot_s2_q8(const uint8_t* __restrict__ codes
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    for (int off = 16; off > 0; off >>= 1) v += w32_shfl_down(0xFFFFFFFFu, v, off);
     return v;
 }
 
@@ -337,9 +339,9 @@ __global__ void down_pair_kernel(const uint8_t* __restrict__ blob_base, const in
 constexpr int THREADS = 256;
 
 void check(const char* who, void* stream) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s launch: %s", who, cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "%s launch: %s", who, hipGetErrorString(e));
         std::exit(1);
     }
     // Deliberately NOT synchronising for a non-null stream: this is called once per layer from a captured
@@ -385,7 +387,7 @@ bool new_hit(const void* blob_base, long long blob_bytes, const void* x_q8_0, co
 // The per-hit path's two projections, previous or new kernels (one warp per row, or per pair of rows).
 void launch_hit_gu(bool fast, const uint8_t* blob_base, const int32_t* slot_index, long long blob_bytes,
                    const uint8_t* x_q8_0, const float* x_scales, float* gate_up, long long cap,
-                   const int32_t* d_count, const int32_t* dst_index, int tok_div, cudaStream_t cs) {
+                   const int32_t* d_count, const int32_t* dst_index, int tok_div, hipStream_t cs) {
     const int warps = THREADS / 32;
     if (fast) {
         const long long pairs = cap * (long long) FF;
@@ -400,7 +402,7 @@ void launch_hit_gu(bool fast, const uint8_t* blob_base, const int32_t* slot_inde
 
 void launch_hit_down(bool fast, const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index,
                      long long blob_bytes, const uint8_t* h_q8_0, const float* h_scales, float* out, long long cap,
-                     const int32_t* d_count, cudaStream_t cs) {
+                     const int32_t* d_count, hipStream_t cs) {
     const int warps = THREADS / 32;
     if (fast) {
         const long long pairs = cap * (long long) (H / 2);
@@ -434,7 +436,7 @@ void moe_hit_grouped_s2(const uint8_t* blob_base, const int32_t* slot_index, con
                         int64_t n_hits, int64_t blob_bytes, const uint8_t* x_q8_0, void* scratch, float* out,
                         void* stream, const float* x_scales) {
     if (n_hits <= 0) return;
-    cudaStream_t cs = (cudaStream_t) stream;
+    hipStream_t cs = (hipStream_t) stream;
     const bool fast = new_hit(blob_base, blob_bytes, x_q8_0, scratch, n_hits);
 
     const uint64_t gu_bytes = ((uint64_t) n_hits * (uint64_t) (2 * FF) * 4 + 15) & ~15ull;
@@ -483,7 +485,7 @@ __global__ void hit_select_kernel(const int32_t* __restrict__ ids, const int32_t
         const int e = ids[lane];
         if (e >= 0 && e < n_expert) s = res_row[e];
     }
-    const unsigned hit = __ballot_sync(0xffffffffu, s >= 0);
+    const unsigned hit = w32_ballot(0xffffffffu, s >= 0);
     if (s >= 0) {
         const int at = __popc(hit & ((1u << lane) - 1u));
         slot[at] = s;
@@ -505,7 +507,7 @@ __global__ void add_hits_kernel(float* __restrict__ parts, const float* __restri
 void moe_hit_select(const int32_t* ids, const int32_t* res_row, int k, int n_expert, int32_t* slot, int32_t* dst,
                     int32_t* count, void* stream) {
     if (k < 1 || k > 32) { basalt::log::error("basalt", "moe_hit_select: k must be 1..32"); std::exit(1); }
-    hit_select_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(ids, res_row, k, n_expert, slot, dst, count);
+    hit_select_kernel<<<1, 32, 0, (hipStream_t) stream>>>(ids, res_row, k, n_expert, slot, dst, count);
     check("moe_hit_select", stream);
 }
 
@@ -513,7 +515,7 @@ void moe_hit_grouped_s2_dev(const uint8_t* blob_base, const int32_t* slot_index,
                             const int32_t* d_count, int64_t cap, int64_t blob_bytes, const uint8_t* x_q8_0,
                             void* scratch, float* out, void* stream, const float* x_scales) {
     if (cap <= 0) return;
-    cudaStream_t cs = (cudaStream_t) stream;
+    hipStream_t cs = (hipStream_t) stream;
     const bool fast = new_hit(blob_base, blob_bytes, x_q8_0, scratch, cap);
     const uint64_t gu_bytes = ((uint64_t) cap * (uint64_t) (2 * FF) * 4 + 15) & ~15ull;
     const uint64_t q8_bytes = ((uint64_t) cap * (uint64_t) (FF / 32) * 34 + 15) & ~15ull;
@@ -881,7 +883,7 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream) {
     if (n < 1 || n > 128) { basalt::log::error("basalt", "moe_group_resident: n must be 1..128"); std::exit(1); }
-    group_resident_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob, grp_ptr,
+    group_resident_kernel<<<1, 128, 0, (hipStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob, grp_ptr,
                                                                grp_start, counts, ent_dst, ent_tok);
     check("moe_group_resident", stream);
 }
@@ -890,7 +892,7 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
                     const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
                     const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
-    cudaStream_t cs = (cudaStream_t) stream;
+    hipStream_t cs = (hipStream_t) stream;
     const uint64_t gu_bytes = ((uint64_t) cap_entries * (uint64_t) (2 * FF) * 4 + 15) & ~15ull;
     const uint64_t q8_bytes = ((uint64_t) cap_entries * (uint64_t) (FF / 32) * 34 + 15) & ~15ull;
     float* gate_up = (float*) scratch;
@@ -929,7 +931,7 @@ void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const i
                  int64_t n_embd, void* stream) {
     if (cap <= 0) return;
     const dim3 grid((unsigned) ((n_embd + 255) / 256 < 8 ? (n_embd + 255) / 256 : 8), (unsigned) cap);
-    add_hits_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(parts, hit_out, dst, count, (int) n_embd);
+    add_hits_kernel<<<grid, 256, 0, (hipStream_t) stream>>>(parts, hit_out, dst, count, (int) n_embd);
     check("moe_hit_add", stream);
 }
 

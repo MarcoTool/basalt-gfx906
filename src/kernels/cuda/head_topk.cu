@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/head_topk.cu - see include/basalt/kernels/head_topk.hpp.
 //
 // Adapted from NInfer (Neroued and contributors), Apache-2.0: src/ops/linear/topk/fp8/kernel/mma.cuh
@@ -7,10 +8,10 @@
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/pdl.hpp"
 
-#include <cub/block/block_merge_sort.cuh>
-#include <cub/warp/warp_merge_sort.cuh>
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
+#include <hipcub/hipcub.hpp>
+#include <hipcub/hipcub.hpp>
+#include <hip/hip_bf16.h>
+#include <hip/hip_runtime.h>
 
 #include <climits>
 #include <cstdint>
@@ -26,27 +27,22 @@ constexpr int kMergeThreads = 256, kMergeItems = 2;
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void cp_async_ca(void* dst, const void* src, int bytes) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void cp_async_cg(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_commit() { __builtin_trap(); /* HIP port: NVIDIA inline asm removed */ }
+__device__ __forceinline__ void cp_wait_all() { __builtin_trap(); /* HIP port: NVIDIA inline asm removed */ }
 __device__ __forceinline__ void ldmatrix_x4(unsigned& a, unsigned& b, unsigned& c, unsigned& d, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
-                 : "r"(addr));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void ldmatrix_x2(unsigned& a, unsigned& b, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(a), "=r"(b) : "r"(addr));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void mma_bf16(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // larger scores win, ties prefer lower ids; key 0 is below every score/id pair
@@ -69,7 +65,7 @@ __device__ __forceinline__ int32_t id_of(uint64_t key) { return key == 0 ? -1 : 
 
 // two int8 codes as a BF16 pair (exact)
 __device__ __forceinline__ unsigned i8x2_to_bf16x2(unsigned w) {
-    const __nv_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
+    const __hip_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
     return *reinterpret_cast<const unsigned*>(&p);
 }
 
@@ -84,7 +80,7 @@ struct Map {   // a chunk's column c -> its source row
 // a list's entry is the head row of its position (a negative one: no row); without a list the position is the row
 __device__ __forceinline__ int head_row(const int32_t* __restrict__ ids, int position) { return ids != nullptr ? ids[position] : position; }
 
-using WarpSort = cub::WarpMergeSort<uint64_t, 2, 32>;
+using WarpSort = hipcub::WarpMergeSort<uint64_t, 2, 32>;
 
 template <int TileColumns, int kBlockK>
 struct Schedule {
@@ -95,8 +91,8 @@ struct Schedule {
 
 template <int TileColumns, int kBlockK>
 struct alignas(16) Mainloop {
-    __nv_bfloat16 weights[kRowsPerProducer][kBlockK];
-    __nv_bfloat16 activations[TileColumns][kBlockK];
+    __hip_bfloat16 weights[kRowsPerProducer][kBlockK];
+    __hip_bfloat16 activations[TileColumns][kBlockK];
     uint8_t codes[kRowsPerProducer][kBlockK];
 };
 template <int TileColumns, int kBlockK>
@@ -112,7 +108,7 @@ union alignas(16) Storage {
 
 template <int TileColumns, int kBlockK>
 __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void topk_mma_kernel(
-    const __nv_bfloat16* __restrict__ hidden, Map map, const uint8_t* __restrict__ weight_codes,
+    const __hip_bfloat16* __restrict__ hidden, Map map, const uint8_t* __restrict__ weight_codes,
     const float* __restrict__ row_scales, const int32_t* __restrict__ row_ids, int valid_rows,
     uint64_t* __restrict__ partial_keys, int producer_groups, int columns) {
     constexpr int kKTiles = kHidden / kBlockK;
@@ -278,7 +274,7 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
     }
 }
 
-using MergeSort = cub::BlockMergeSort<uint64_t, kMergeThreads, kMergeItems>;
+using MergeSort = hipcub::BlockMergeSort<uint64_t, kMergeThreads, kMergeItems>;
 
 __global__ __launch_bounds__(kMergeThreads, 2) void reduce_kernel(const uint64_t* __restrict__ input_keys,
                                                                    uint64_t* __restrict__ output_keys, int input_groups,
@@ -336,10 +332,10 @@ __global__ __launch_bounds__(kMergeThreads, 2) void final_merge_kernel(const uin
 // keeps its best 16 across the producer's rows.
 constexpr int kSlicedRows = 128, kSlicedTileRows = 16, kSlicedWarps = 8, kSlicedTileK = 64;
 constexpr int kSlicedBlockK = kSlicedWarps * kSlicedTileK;
-using PairSort = cub::WarpMergeSort<uint64_t, 1, 32>;
+using PairSort = hipcub::WarpMergeSort<uint64_t, 1, 32>;
 
 template <int Capacity>
-__global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const __nv_bfloat16* __restrict__ hidden, Map map,
+__global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const __hip_bfloat16* __restrict__ hidden, Map map,
                                                                          const uint8_t* __restrict__ weight_codes,
                                                                          const float* __restrict__ row_scales,
                                                                          const int32_t* __restrict__ row_ids, int valid_rows,
@@ -352,7 +348,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
     union SharedStorage {
         struct {
             uint8_t codes[kRows][kBlockK];
-            __nv_bfloat16 activations[kWarps][kTileCols * kTileK];
+            __hip_bfloat16 activations[kWarps][kTileCols * kTileK];
         } staging;
         float partial[kWarps * kTokenMmas * 32 * 4];
     };
@@ -508,9 +504,9 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
 
 template <int Capacity>
 void launch_sliced(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
-                   int rows, uint64_t* partial, int producers, cudaStream_t s) {
+                   int rows, uint64_t* partial, int producers, hipStream_t s) {
     launch_pdl(topk_sliced_kernel<Capacity>, dim3((unsigned) producers), dim3(kSlicedWarps * 32), 0, s,
-               reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows,
+               reinterpret_cast<const __hip_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows,
                partial, producers, columns);
 }
 
@@ -531,16 +527,16 @@ Groups groups_for(int64_t rows, int columns) {
 
 template <int TileColumns, int kBlockK>
 void launch_mma(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
-                int rows, uint64_t* partial, int producers, cudaStream_t s) {
+                int rows, uint64_t* partial, int producers, hipStream_t s) {
     constexpr int smem = (int) sizeof(Storage<TileColumns, kBlockK>);
     static bool attr = false;
     if (!attr) {
-        cudaFuncSetAttribute(topk_mma_kernel<TileColumns, kBlockK>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(topk_mma_kernel<TileColumns, kBlockK>), hipFuncAttributeMaxDynamicSharedMemorySize, smem);
         attr = true;
     }
     const dim3 grid((unsigned) producers, (unsigned) ((columns + TileColumns - 1) / TileColumns));
     topk_mma_kernel<TileColumns, kBlockK><<<grid, Schedule<TileColumns, kBlockK>::kThreads, smem, s>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows, partial,
+        reinterpret_cast<const __hip_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows, partial,
         producers, columns);
 }
 
@@ -554,7 +550,7 @@ size_t scratch_bytes(int64_t rows, int max_columns) {
 
 void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
          const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream) {
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     for (int first = 0; first < columns; first += kMaxChunk) {
         const int n = columns - first < kMaxChunk ? columns - first : kMaxChunk;
         const Groups g = groups_for(rows, n);

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/plan/device_main.cpp - `basalt-device`: report the GPU, the plan, and exercise the arena.
 //
 // This prints the memory plan against the actual cudaMemGetInfo, on its own so it can run

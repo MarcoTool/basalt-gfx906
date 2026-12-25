@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/head_proxy.cuh - the 2-bit copy of a draft head's rows (n_in values each, a multiple of 256) that
 // screens its argmax: the copy's layout, the fit and packing of one 32-weight group, the approximate scoring of a tile of
 // rows (a block's stage), and the pick among the rows the head's own arithmetic rescored exactly.  Device code only: each
@@ -8,8 +10,8 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 
@@ -162,18 +164,18 @@ __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, cons
     if (row >= n_rows || id < 0) v = __int_as_float(0xff800000);
     float m = v;
 #pragma unroll
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, o));
     float e = v > __int_as_float(0xff800000) ? __expf(v - m) : 0.0f;
 #pragma unroll
-    for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+    for (int o = 16; o; o >>= 1) e += w32_shfl_xor(0xffffffffu, e, o);
     if (lane == 0) part[tile] = make_float2(m, e);
     for (int k = 0; k < kPer; ++k) {
         float bv = v;
         int bi = lane;
 #pragma unroll
         for (int o = 16; o; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            const float ov = w32_shfl_xor(0xffffffffu, bv, o);
+            const int oi = w32_shfl_xor(0xffffffffu, bi, o);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
         if (lane == 0) cand[tile * kPer + k] = make_float2(bv, __int_as_float(tile * 32 + bi));
@@ -224,7 +226,7 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
             int incl = s;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int v = __shfl_up_sync(0xffffffffu, incl, o);
+                const int v = w32_shfl_up(0xffffffffu, incl, o);
                 if (lane >= o) incl += v;
             }
             const int need = f.need, excl = incl - s;
@@ -254,7 +256,7 @@ __device__ __forceinline__ int collect(Final& f, int n_tiles, const int32_t* __r
     float m = __int_as_float(0xff800000);
     for (int i = tid; i < nc; i += 512) m = fmaxf(m, __ldcg(&cand[i].x));
 #pragma unroll
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, o));
     if (lane == 0) f.wmax[warp] = m;
     __syncthreads();
     m = f.wmax[0];
@@ -319,8 +321,8 @@ __device__ __forceinline__ void pick(const Final& f, int n, int n_tiles, const i
         if (f.ex[c] > bv || (f.ex[c] == bv && f.list[c] < bi)) { bv = f.ex[c]; bi = f.list[c]; }
 #pragma unroll
     for (int o = 16; o; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        const float ov = w32_shfl_xor(0xffffffffu, bv, o);
+        const int oi = w32_shfl_xor(0xffffffffu, bi, o);
         if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
     if constexpr (!PROB) {
@@ -341,7 +343,7 @@ __device__ __forceinline__ void pick(const Final& f, int n, int n_tiles, const i
     }
     for (int c = lane; c < n; c += 32) sum += __expf(f.ex[c] - bv) - __expf(f.lp[c] - bv);
 #pragma unroll
-    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    for (int o = 16; o; o >>= 1) sum += w32_shfl_xor(0xffffffffu, sum, o);
     if (lane == 0) {
         float one = 0.0f;   // the pick's own term is exactly 1
         for (int c = 0; c < n; ++c) if (f.list[c] == bi) one = 1.0f;
@@ -370,8 +372,8 @@ __device__ __forceinline__ void pick_block(Final& f, int n, int n_tiles, const i
             if (f.ex[c] > bv || (f.ex[c] == bv && f.list[c] < bi)) { bv = f.ex[c]; bi = f.list[c]; }
 #pragma unroll
         for (int o = 16; o; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            const float ov = w32_shfl_xor(0xffffffffu, bv, o);
+            const int oi = w32_shfl_xor(0xffffffffu, bi, o);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
         if (lane == 0) { f.wmax[0] = bv; f.cnt = bi; }
@@ -386,7 +388,7 @@ __device__ __forceinline__ void pick_block(Final& f, int n, int n_tiles, const i
     }
     for (int c = tid; c < n; c += 512) sum += __expf(f.ex[c] - bv) - __expf(f.lp[c] - bv);
 #pragma unroll
-    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    for (int o = 16; o; o >>= 1) sum += w32_shfl_xor(0xffffffffu, sum, o);
     __syncthreads();   // f.wmax is free again
     if (lane == 0) f.wmax[warp] = sum;
     __syncthreads();

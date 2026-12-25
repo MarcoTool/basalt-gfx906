@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/sampler.cu - the sampler chain, in llama.cpp's order.
 //
 //     penalties -> top_k -> top_a -> tfs -> typical -> top_p -> min_p -> xtc -> temperature -> pick
@@ -33,8 +35,8 @@
 #include "basalt/core/diag.hpp"
 #include "philox.cuh"
 
-#include <cub/device/device_radix_sort.cuh>
-#include <cuda_runtime.h>
+#include <hipcub/hipcub.hpp>
+#include <hip/hip_runtime.h>
 
 #include <climits>
 #include <cmath>
@@ -137,8 +139,8 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
         if (s > bv) { bv = s; best = v; }
     }
     for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-        const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+        const float ov = w32_shfl_down(0xFFFFFFFFu, bv, off);
+        const int oi = w32_shfl_down(0xFFFFFFFFu, best, off);
         if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
     }
     __shared__ float sv[32];
@@ -151,8 +153,8 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
         float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
         int wi = lane < nw ? si[lane] : n_vocab;
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
-            const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+            const float ov = w32_shfl_down(0xFFFFFFFFu, wv, off);
+            const int oi = w32_shfl_down(0xFFFFFFFFu, wi, off);
             if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
         }
         // A tie between two `-inf` candidates leaves `wi == n_vocab`, and the serial version answered 0.
@@ -197,8 +199,8 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
     __shared__ float cv[kAmCtas];    // on CTA 0: each CTA's result
     __shared__ int ci[kAmCtas];
     unsigned rank;
-    asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
-    asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     const float* l = logits + (size_t) blockIdx.y * n_vocab;
     float bv = __int_as_float(0xff800000);   // -inf; `n_vocab` is "no candidate", as in sampler_greedy_kernel
     int best = n_vocab;
@@ -213,7 +215,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
     }
     for (; v < n_vocab; v += S) am_take(l[v], v, bv, best);
     for (int off = 16; off > 0; off >>= 1)
-        am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+        am_merge(w32_shfl_down(0xFFFFFFFFu, bv, off), w32_shfl_down(0xFFFFFFFFu, best, off), bv, best);
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     if (lane == 0) { sv[warp] = bv; si[warp] = best; }
     __syncthreads();
@@ -221,24 +223,24 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
         bv = sv[lane];
         best = si[lane];
         for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+            am_merge(w32_shfl_down(0xFFFFFFFFu, bv, off), w32_shfl_down(0xFFFFFFFFu, best, off), bv, best);
     }
-    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");   // CTA 0 runs
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */   // CTA 0 runs
     if (threadIdx.x == 0) {
         uint64_t a;
-        asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &cv[rank]), "r"(0u));
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
         *reinterpret_cast<float*>(a) = bv;
-        asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &ci[rank]), "r"(0u));
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
         *reinterpret_cast<int*>(a) = best;
     }
-    asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     if (rank != 0) return;
-    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     if (warp == 0) {
         bv = lane < kAmCtas ? cv[lane] : __int_as_float(0xff800000);
         best = lane < kAmCtas ? ci[lane] : n_vocab;
         for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+            am_merge(w32_shfl_down(0xFFFFFFFFu, bv, off), w32_shfl_down(0xFFFFFFFFu, best, off), bv, best);
         if (lane == 0) out[blockIdx.y] = (best < n_vocab) ? best : 0;
     }
 #else
@@ -263,8 +265,8 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
     __shared__ float part[32];
     __shared__ int pick;
     unsigned rank;
-    asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
-    asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     const float* l = logits + (size_t) blockIdx.y * n_vocab;
     float bv = __int_as_float(0xff800000);
     int best = n_vocab;
@@ -279,7 +281,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
     }
     for (; v < n_vocab; v += S) am_take(l[v], v, bv, best);
     for (int off = 16; off > 0; off >>= 1)
-        am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+        am_merge(w32_shfl_down(0xFFFFFFFFu, bv, off), w32_shfl_down(0xFFFFFFFFu, best, off), bv, best);
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     if (lane == 0) { sv[warp] = bv; si[warp] = best; }
     __syncthreads();
@@ -287,24 +289,24 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
         bv = sv[lane];
         best = si[lane];
         for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+            am_merge(w32_shfl_down(0xFFFFFFFFu, bv, off), w32_shfl_down(0xFFFFFFFFu, best, off), bv, best);
     }
-    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     if (threadIdx.x == 0) {
         uint64_t a;
-        asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &cv[rank]), "r"(0u));
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
         *reinterpret_cast<float*>(a) = bv;
-        asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &ci[rank]), "r"(0u));
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
         *reinterpret_cast<int*>(a) = best;
     }
-    asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     if (rank != 0) return;
-    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     if (warp == 0) {
         bv = lane < kAmCtas ? cv[lane] : __int_as_float(0xff800000);
         best = lane < kAmCtas ? ci[lane] : n_vocab;
         for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+            am_merge(w32_shfl_down(0xFFFFFFFFu, bv, off), w32_shfl_down(0xFFFFFFFFu, best, off), bv, best);
         if (lane == 0) pick = (best < n_vocab) ? best : 0;
     }
     __syncthreads();
@@ -313,7 +315,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
     const float m = l[id];
     float s = 0.0f;
     for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    for (int o = 16; o > 0; o >>= 1) s += w32_shfl_xor(0xffffffffu, s, o);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -355,8 +357,8 @@ __device__ __forceinline__ void take_first(float& bv, int& bi, float ov, int oi)
 __device__ __forceinline__ void warp_first(float& bv, int& bi) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(kFullMask, bv, off);
-        const int oi = __shfl_xor_sync(kFullMask, bi, off);
+        const float ov = w32_shfl_xor(kFullMask, bv, off);
+        const int oi = w32_shfl_xor(kFullMask, bi, off);
         take_first(bv, bi, ov, oi);
     }
 }
@@ -414,13 +416,13 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
         float mx = x[0];
         for (int i = 1; i < n; ++i) mx = fmaxf(mx, x[i]);
         for (int i = lane; i < n; i += 32) scr[i] = exp((double) (x[i] - mx));
-        __syncwarp();
+        w32_syncwarp();
         double sum = 0.0;
         if (lane == 0) for (int i = 0; i < n; ++i) sum += scr[i];
-        sum = __shfl_sync(kFullMask, sum, 0);
-        __syncwarp();
+        sum = w32_shfl(kFullMask, sum, 0);
+        w32_syncwarp();
         for (int i = lane; i < n; i += 32) scr[i] = scr[i] / sum;
-        __syncwarp();
+        w32_syncwarp();
     };
     if (p.top_a > 0.0f && n_keep > 1) {
         softmax_into(n_keep);
@@ -429,7 +431,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
             for (int i = p.min_keep; i < n_keep; ++i)
                 if ((float) scr[i] < thresh) { n_keep = i; break; }
         }
-        n_keep = __shfl_sync(kFullMask, n_keep, 0);
+        n_keep = w32_shfl(kFullMask, n_keep, 0);
     }
     if (p.tfs_z > 0.0f && p.tfs_z < 1.0f && n_keep > 2) {
         softmax_into(n_keep);
@@ -445,7 +447,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
                 }
             }
         }
-        n_keep = __shfl_sync(kFullMask, n_keep, 0);
+        n_keep = w32_shfl(kFullMask, n_keep, 0);
     }
     if (p.typical_p > 0.0f && p.typical_p < 1.0f && n_keep > 1) {
         softmax_into(n_keep);
@@ -479,7 +481,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
                 if (kept[i]) { x[j] = x[i]; ids[j] = ids[i]; ++j; }
             n_keep = j;
         }
-        n_keep = __shfl_sync(kFullMask, n_keep, 0);
+        n_keep = w32_shfl(kFullMask, n_keep, 0);
     }
     return n_keep;
 }
@@ -496,13 +498,13 @@ __device__ __forceinline__ int tail_xtc(float* x, int* ids, int n_keep, const Sa
     float mx = x[0];
     for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, x[i]);
     for (int i = lane; i < n_keep; i += 32) scr[i] = exp((double) (x[i] - mx));
-    __syncwarp();
+    w32_syncwarp();
     double sum = 0.0;
     if (lane == 0) for (int i = 0; i < n_keep; ++i) sum += scr[i];
-    sum = __shfl_sync(kFullMask, sum, 0);
-    __syncwarp();
+    sum = w32_shfl(kFullMask, sum, 0);
+    w32_syncwarp();
     for (int i = lane; i < n_keep; i += 32) scr[i] = scr[i] / sum;
-    __syncwarp();
+    w32_syncwarp();
     if (lane == 0) {
         int pos_last = 0;
         for (int i = 0; i < n_keep; ++i)
@@ -512,8 +514,8 @@ __device__ __forceinline__ int tail_xtc(float* x, int* ids, int n_keep, const Sa
             n_keep -= pos_last;
         }
     }
-    n_keep = __shfl_sync(kFullMask, n_keep, 0);
-    __syncwarp();
+    n_keep = w32_shfl(kFullMask, n_keep, 0);
+    w32_syncwarp();
     return n_keep;
 }
 
@@ -531,18 +533,18 @@ __device__ __forceinline__ void tail_temp_stage(float* x, int n_keep, const Samp
         float mx = x[0];
         for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, x[i]);
         for (int i = lane; i < n_keep; i += 32) scr[i] = exp((double) (x[i] - mx));
-        __syncwarp();
+        w32_syncwarp();
         double sum = 0.0;
         if (lane == 0) for (int i = 0; i < n_keep; ++i) sum += scr[i];
-        sum = __shfl_sync(kFullMask, sum, 0);
-        __syncwarp();
+        sum = w32_shfl(kFullMask, sum, 0);
+        w32_syncwarp();
         double entropy = 0.0;
         if (lane == 0)
             for (int i = 0; i < n_keep; ++i) {
                 const double q = scr[i] / sum;
                 entropy -= q * ::log(q);
             }
-        entropy = __shfl_sync(kFullMask, entropy, 0);
+        entropy = w32_shfl(kFullMask, entropy, 0);
         const float normalized = (float) entropy / logf((float) n_keep);   // max_entropy = -log(1/n_keep)
         const float dyn = p.dyna_low + (p.dyna_high - p.dyna_low) * powf(normalized, p.dyna_exp);
         scale = 1.0f / fmaxf(dyn, 1e-6f);
@@ -578,14 +580,14 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
         float mx = sel_logit[0];
         for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, sel_logit[i]);
         for (int i = lane; i < n_keep; ++i) ex[i] = exp((double) sel_logit[i] - (double) mx);
-        __syncwarp();
+        w32_syncwarp();
         double sum = 0.0;
         if (lane == 0)
             for (int i = 0; i < n_keep; ++i) sum += ex[i];
-        sum = __shfl_sync(kFullMask, sum, 0);
-        __syncwarp();
+        sum = w32_shfl(kFullMask, sum, 0);
+        w32_syncwarp();
         for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
-        __syncwarp();
+        w32_syncwarp();
         int cut = k;
         if (lane == 0) {
             double cum = 0.0;
@@ -594,10 +596,10 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
                 if (cum >= (double) p.top_p) { cut = i + 1; break; }
             }
         }
-        cut = __shfl_sync(kFullMask, cut, 0);
+        cut = w32_shfl(kFullMask, cut, 0);
         if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut < n_keep ? cut : n_keep;
-        __syncwarp();                            // `ex` is written again below
+        w32_syncwarp();                            // `ex` is written again below
     }
    // min_p on top_p's survivors (every lane, the same float arithmetic)
     if (p.min_p > 0.0f) {
@@ -613,14 +615,14 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     float smx = sel_logit[0];
     for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i]);
     for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) sel_logit[i] - (double) smx);
-    __syncwarp();
+    w32_syncwarp();
     double sum = 0.0;
     if (lane == 0)
         for (int i = 0; i < n_keep; ++i) sum += ex[i];
-    sum = __shfl_sync(kFullMask, sum, 0);
-    __syncwarp();
+    sum = w32_shfl(kFullMask, sum, 0);
+    w32_syncwarp();
     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
-    __syncwarp();
+    w32_syncwarp();
     if (lane == 0) {
         const float u = philox_uniform(p.seed, row_counter(p, t));
         double cum = 0.0;
@@ -698,8 +700,8 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
         }
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-            const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+            const float ov = w32_shfl_down(0xFFFFFFFFu, bv, off);
+            const int oi = w32_shfl_down(0xFFFFFFFFu, best, off);
             if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
         }
         if (lane == 0) { sv[warp] = bv; si[warp] = best; }
@@ -709,8 +711,8 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
             float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
             int wi = lane < nw ? si[lane] : n_vocab;
             for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
-                const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+                const float ov = w32_shfl_down(0xFFFFFFFFu, wv, off);
+                const int oi = w32_shfl_down(0xFFFFFFFFu, wi, off);
                 if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
             }
             if (lane == 0) { sel_ids[i] = (wi < n_vocab) ? wi : 0; sel_logit[i] = wv; }
@@ -879,11 +881,11 @@ sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vo
     __shared__ double ex[kSelMax];
     const int2* src = cand + (size_t) t * n_blocks * k;
     for (int e = lane; e < n_blocks * k; e += 32) lists[e] = src[e];
-    __syncwarp();
+    w32_syncwarp();
     warp_merge_lists(lists, n_blocks, k, k, n_vocab, [&](int i, float v, int id) {
         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
     });
-    __syncwarp();
+    w32_syncwarp();
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, nullptr, query, nq, qprob);
 }
 
@@ -993,7 +995,7 @@ sampler_fused_kernel(const float* __restrict__ logits, int n_vocab, const int* _
     warp_merge_lists(lists, n_blocks, k, k, n_vocab, [&](int r, float v, int id) {
         if (lane == 0) { sel_ids[r] = id < n_vocab ? id : 0; sel_logit[r] = v; }
     });
-    __syncwarp();
+    w32_syncwarp();
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, nullptr, query, nq, qprob);
 }
 
@@ -1017,7 +1019,7 @@ __device__ __forceinline__ bool cand_first(const Cand& a, const Cand& b) {
 }
 
 __device__ __forceinline__ Cand cand_shfl_xor(const Cand& c, int m) {
-    return {__shfl_xor_sync(kFullMask, c.v, m), __shfl_xor_sync(kFullMask, c.id, m)};
+    return {w32_shfl_xor(kFullMask, c.v, m), w32_shfl_xor(kFullMask, c.id, m)};
 }
 
 // one compare-exchange step against the lane `stride` away: the lane keeps the first of the pair when `keep_first`
@@ -1045,7 +1047,7 @@ __device__ __forceinline__ Cand warp_sort32(Cand c) {
 // sequence, which the half-cleaners then sort
 __device__ __forceinline__ Cand warp_merge32(const Cand& a, const Cand& b) {
     const int lane = (int) (threadIdx.x & 31);
-    const Cand rb = {__shfl_sync(kFullMask, b.v, 31 - lane), __shfl_sync(kFullMask, b.id, 31 - lane)};
+    const Cand rb = {w32_shfl(kFullMask, b.v, 31 - lane), w32_shfl(kFullMask, b.id, 31 - lane)};
     Cand c = cand_first(rb, a) ? rb : a;
 #pragma unroll
     for (int stride = 16; stride > 0; stride >>= 1) c = cand_exchange(c, stride, (lane & stride) == 0);
@@ -1071,7 +1073,7 @@ __device__ __forceinline__ Cand warp_merge_tree(Cand (&c)[n]) {
 // reports lanes of warp 0 arriving apart.  The non-aligned form is defined for divergent lanes and orders memory
 // the same way.
 constexpr int kTailBarrier = 1;
-__device__ __forceinline__ void tail_pair_sync() { asm volatile("barrier.sync %0, 64;" ::"n"(kTailBarrier) : "memory"); }
+__device__ __forceinline__ void tail_pair_sync() { __builtin_trap(); /* HIP port: NVIDIA inline asm removed */ }
 
 struct TailShared {
     double e1[kSortSpan];                    // top_p's terms, then its quotients
@@ -1089,7 +1091,7 @@ __device__ __forceinline__ float warp_sort32_values(float v) {
     for (int size = 2; size <= 32; size <<= 1) {
 #pragma unroll
         for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            const float o = __shfl_xor_sync(kFullMask, v, stride);
+            const float o = w32_shfl_xor(kFullMask, v, stride);
             const bool keep_max = ((lane & stride) == 0) == (size == 32 || (lane & size) == 0);
             v = keep_max ? fmaxf(v, o) : fminf(v, o);
         }
@@ -1115,21 +1117,21 @@ __device__ __forceinline__ Cand warp_first_k(Cand (&c)[kSortPer], int k, int n_v
     auto live_count = [&](float tau) {
         int n = 0;
 #pragma unroll
-        for (int j = 0; j < kSortPer; ++j) n += __popc(__ballot_sync(kFullMask, cand_live(c[j], tau)));
+        for (int j = 0; j < kSortPer; ++j) n += __popc(w32_ballot(kFullMask, cand_live(c[j], tau)));
         return n;
     };
     int lo = 0, hi = k - 1;
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
-        if (live_count(__shfl_sync(kFullMask, sm, mid)) >= k) hi = mid;
+        if (live_count(w32_shfl(kFullMask, sm, mid)) >= k) hi = mid;
         else lo = mid + 1;
     }
-    const float tau = __shfl_sync(kFullMask, sm, lo);
+    const float tau = w32_shfl(kFullMask, sm, lo);
     unsigned bal[kSortPer];
     int total = 0;
 #pragma unroll
     for (int j = 0; j < kSortPer; ++j) {
-        bal[j] = __ballot_sync(kFullMask, cand_live(c[j], tau));
+        bal[j] = w32_ballot(kFullMask, cand_live(c[j], tau));
         total += __popc(bal[j]);
     }
     if (total <= kSortSpan) {
@@ -1141,9 +1143,9 @@ __device__ __forceinline__ Cand warp_first_k(Cand (&c)[kSortPer], int k, int n_v
             if ((bal[j] >> lane) & 1u) buf[base + __popc(bal[j] & below)] = c[j];
             base += __popc(bal[j]);
         }
-        __syncwarp();
+        w32_syncwarp();
         const Cand r = buf[lane];
-        __syncwarp();
+        w32_syncwarp();
         return warp_sort32(r);
     }
 #pragma unroll
@@ -1192,7 +1194,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
             float mx = ts.x[0];
             for (int i = 1; i < nk; ++i) mx = fmaxf(mx, ts.x[i]);
             if (lane < nk) ts.e2[lane] = exp((double) ts.x[lane] - (double) mx);
-            __syncwarp();
+            w32_syncwarp();
             if (lane == 0) ordered_scan(ts.e2, nk, [&](int i, double acc) { ts.pre2[i] = acc; return false; });
         }
         tail_pair_sync();
@@ -1203,25 +1205,25 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
         float mx = ts.x[0];
         for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, ts.x[i]);
         if (mine) ts.e1[lane] = exp((double) ts.x[lane] - (double) mx);
-        __syncwarp();
+        w32_syncwarp();
         double sum = 0.0;
         if (lane == 0) ordered_scan(ts.e1, n_keep, [&](int, double acc) { sum = acc; return false; });
-        sum = __shfl_sync(kFullMask, sum, 0);
+        sum = w32_shfl(kFullMask, sum, 0);
         if (mine) ts.e1[lane] = ts.e1[lane] / sum;
-        __syncwarp();
+        w32_syncwarp();
         int cut = k;
         if (lane == 0)
             ordered_scan(ts.e1, n_keep, [&](int i, double cum) {
                 if (cut == k && cum >= (double) p.top_p) cut = i + 1;
                 return cut != k;
             });
-        cut = __shfl_sync(kFullMask, cut, 0);
+        cut = w32_shfl(kFullMask, cut, 0);
         if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut < n_keep ? cut : n_keep;
     }
     if (p.min_p > 0.0f) {
         const float thresh = ts.x[0] + logf(p.min_p);
-        const unsigned below = __ballot_sync(kFullMask, mine && lane < n_keep && ts.x[lane] < thresh);
+        const unsigned below = w32_ballot(kFullMask, mine && lane < n_keep && ts.x[lane] < thresh);
         const int first = below ? __ffs(below) - 1 : k;
         if (first < n_keep) n_keep = first;
     }
@@ -1234,7 +1236,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
     tail_pair_sync();                        // and re-joins us when they are written (both warps arrive twice)
     const double sum2 = n_keep > 0 ? ts.pre2[n_keep - 1] : 0.0;
     if (lane < n_keep) ts.e2[lane] = ts.e2[lane] / sum2;
-    __syncwarp();
+    w32_syncwarp();
     if (lane == 0) {
         const float u = philox_uniform(p.seed, row_counter(p, t));
         int pi = n_keep > 0 ? n_keep - 1 : 0;
@@ -1366,12 +1368,12 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
 // gets the one-block kernel, which needs no memory of its own.  The legacy stream cannot be captured.
 bool stream_capturing(void* stream) {
     if (stream == nullptr) return false;
-    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing((cudaStream_t) stream, &st) != cudaSuccess) {
-        (void) cudaGetLastError();
+    hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing((hipStream_t) stream, &st) != hipSuccess) {
+        (void) hipGetLastError();
         return true;
     }
-    return st != cudaStreamCaptureStatusNone;
+    return st != hipStreamCaptureStatusNone;
 }
 
 // The split's block lists, one buffer per (device, stream): launches on one stream run in order, so a stream reuses
@@ -1395,8 +1397,8 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     static std::vector<Slot> slots;
     static std::vector<int2*> retired;
     int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (hipGetDevice(&device) != hipSuccess) {
+        (void) hipGetLastError();
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(mu);
@@ -1410,10 +1412,10 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     if (slot->done == nullptr) {
         unsigned* d = nullptr;
         // zeroed in the stream's own order: a non-blocking stream does not wait for the legacy stream
-        if (cudaMalloc(&d, kSplitMaxRows * sizeof(unsigned)) != cudaSuccess ||
-            cudaMemsetAsync(d, 0, kSplitMaxRows * sizeof(unsigned), (cudaStream_t) stream) != cudaSuccess) {
-            (void) cudaGetLastError();
-            if (d != nullptr) cudaFree(d);
+        if (hipMalloc(&d, kSplitMaxRows * sizeof(unsigned)) != hipSuccess ||
+            hipMemsetAsync(d, 0, kSplitMaxRows * sizeof(unsigned), (hipStream_t) stream) != hipSuccess) {
+            (void) hipGetLastError();
+            if (d != nullptr) hipFree(d);
             return nullptr;
         }
         slot->done = d;
@@ -1425,11 +1427,11 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     size_t want = 2 * slot->entries < kCap ? 2 * slot->entries : kCap;
     if (want < entries) want = entries;
     int2* ptr = nullptr;
-    if (cudaMalloc(&ptr, want * sizeof(int2)) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (hipMalloc(&ptr, want * sizeof(int2)) != hipSuccess) {
+        (void) hipGetLastError();
         want = entries;
-        if (cudaMalloc(&ptr, want * sizeof(int2)) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (hipMalloc(&ptr, want * sizeof(int2)) != hipSuccess) {
+            (void) hipGetLastError();
             slot->failed = entries;
             return nullptr;
         }
@@ -1577,17 +1579,17 @@ sampler_wide_scan_kernel(const double* __restrict__ part, double* __restrict__ p
     double incl = v;
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
-        const double o = __shfl_up_sync(kFullMask, incl, off);
+        const double o = w32_shfl_up(kFullMask, incl, off);
         if (lane >= off) incl = incl + o;
     }
-    const double lane_excl = __shfl_up_sync(kFullMask, incl, 1);
+    const double lane_excl = w32_shfl_up(kFullMask, incl, 1);
     if (lane == 31) warp_incl[w] = incl;
     __syncthreads();
     if (w == 0) {
         double x = warp_incl[lane];
 #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {
-            const double o = __shfl_up_sync(kFullMask, x, off);
+            const double o = w32_shfl_up(kFullMask, x, off);
             if (lane >= off) x = x + o;
         }
         warp_incl[lane] = x;
@@ -1751,18 +1753,18 @@ struct WideBuffers {
     WideRow* rows;
     char* temp;             // kWideRows sorts' storage, `temp_stride` bytes apart
     size_t temp_bytes, temp_stride;
-    cudaStream_t side[kWideRows - 1];   // rows 1.. sort there, row 0 on the caller's stream
-    cudaEvent_t fork;
-    cudaEvent_t join[kWideRows - 1];
-    cudaEvent_t done;       // recorded on the caller's stream after the pass
+    hipStream_t side[kWideRows - 1];   // rows 1.. sort there, row 0 on the caller's stream
+    hipEvent_t fork;
+    hipEvent_t join[kWideRows - 1];
+    hipEvent_t done;       // recorded on the caller's stream after the pass
 };
 
 // A set's bytes for `n_vocab` entries; `temp`: one sort's storage (256-byte rounded). 0 when the sort cannot size itself.
 size_t wide_set_bytes(int n_vocab, size_t& temp) {
     temp = 0;
-    if (cub::DeviceRadixSort::SortPairs(nullptr, temp, (const unsigned*) nullptr, (unsigned*) nullptr, (const int*) nullptr,
-                                        (int*) nullptr, n_vocab, 0, 32) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (hipcub::DeviceRadixSort::SortPairs(nullptr, temp, (const unsigned*) nullptr, (unsigned*) nullptr, (const int*) nullptr,
+                                        (int*) nullptr, n_vocab, 0, 32) != hipSuccess) {
+        (void) hipGetLastError();
         return 0;
     }
     temp = (temp + 255) / 256 * 256;
@@ -1778,18 +1780,18 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
         int n_vocab;
         void* base;
         size_t temp_bytes;
-        cudaStream_t side[kWideRows - 1];
-        cudaEvent_t fork;
-        cudaEvent_t join[kWideRows - 1];
-        cudaEvent_t done;
+        hipStream_t side[kWideRows - 1];
+        hipEvent_t fork;
+        hipEvent_t join[kWideRows - 1];
+        hipEvent_t done;
         void* last;          // the stream of the last pass (nullptr: none yet)
     };
     static std::mutex mu;
     static std::vector<Slot> slots;
     static std::vector<void*> retired;
     int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (hipGetDevice(&device) != hipSuccess) {
+        (void) hipGetLastError();
         return false;
     }
     std::lock_guard<std::mutex> lock(mu);
@@ -1799,13 +1801,13 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
     if (slot == nullptr) {
         if (stream_capturing(stream)) return false;
         Slot ns{device, 0, nullptr, 0, {}, nullptr, {}, nullptr, nullptr};
-        bool ok = cudaEventCreateWithFlags(&ns.fork, cudaEventDisableTiming) == cudaSuccess &&
-                  cudaEventCreateWithFlags(&ns.done, cudaEventDisableTiming) == cudaSuccess;
+        bool ok = hipEventCreateWithFlags(&ns.fork, hipEventDisableTiming) == hipSuccess &&
+                  hipEventCreateWithFlags(&ns.done, hipEventDisableTiming) == hipSuccess;
         for (int i = 0; ok && i < kWideRows - 1; ++i)
-            ok = cudaStreamCreateWithFlags(&ns.side[i], cudaStreamNonBlocking) == cudaSuccess &&
-                 cudaEventCreateWithFlags(&ns.join[i], cudaEventDisableTiming) == cudaSuccess;
+            ok = hipStreamCreateWithFlags(&ns.side[i], hipStreamNonBlocking) == hipSuccess &&
+                 hipEventCreateWithFlags(&ns.join[i], hipEventDisableTiming) == hipSuccess;
         if (!ok) {
-            (void) cudaGetLastError();
+            (void) hipGetLastError();
             return false;
         }
         slots.push_back(ns);
@@ -1817,8 +1819,8 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
         size_t temp = 0;
         const size_t bytes = wide_set_bytes(n_vocab, temp);
         void* base = nullptr;
-        if (bytes == 0 || stream_capturing(stream) || cudaMalloc(&base, bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (bytes == 0 || stream_capturing(stream) || hipMalloc(&base, bytes) != hipSuccess) {
+            (void) hipGetLastError();
             return false;
         }
         if (slot->base != nullptr) retired.push_back(slot->base);
@@ -1848,8 +1850,8 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
     // after the last pass, which ran on another stream (in a capture: as an external event's wait node)
     const bool capturing = stream_capturing(stream);
     if (slot->last != nullptr && slot->last != stream &&
-        cudaStreamWaitEvent((cudaStream_t) stream, slot->done, capturing ? cudaEventWaitExternal : 0) != cudaSuccess) {
-        (void) cudaGetLastError();
+        hipStreamWaitEvent((hipStream_t) stream, slot->done, capturing ? hipEventWaitExternal : 0) != hipSuccess) {
+        (void) hipGetLastError();
         return false;
     }
     slot->last = stream;
@@ -1863,7 +1865,7 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
         basalt::log::error("basalt", "sample_tokens: no memory for a %d-entry list (top_k %d)", k, p.top_k);
         std::exit(1);
     }
-    const cudaStream_t cs = (cudaStream_t) stream;
+    const hipStream_t cs = (hipStream_t) stream;
     const int nb = (n_vocab + kWideBlockSpan - 1) / kWideBlockSpan;
     const bool hist = history != nullptr && history_len > 0 && p.penalty_last_n > 0;
     for (int t0 = 0; t0 < n_tokens; t0 += kWideRows) {
@@ -1881,26 +1883,26 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
             logits + (size_t) t0 * n_vocab, n_vocab, hist ? history + (size_t) t0 * history_len : nullptr, history_len,
             pr, k, w.keys_in, w.ids_in, w.rows);
         // each row's sort on a stream of its own, joined before the terms
-        if (R > 1 && cudaEventRecord(w.fork, cs) != cudaSuccess) {
+        if (R > 1 && hipEventRecord(w.fork, cs) != hipSuccess) {
             basalt::log::error("basalt", "sample_tokens sort: cannot fork the rows' sorts");
             std::exit(1);
         }
         for (int t = 0; t < R; ++t) {
             size_t temp = w.temp_bytes;
             const size_t o = (size_t) t * n_vocab;
-            const cudaStream_t ss = t == 0 ? cs : w.side[t - 1];
-            cudaError_t se = t == 0 ? cudaSuccess : cudaStreamWaitEvent(ss, w.fork, 0);
-            if (se == cudaSuccess)
-                se = cub::DeviceRadixSort::SortPairs(w.temp + (size_t) t * w.temp_stride, temp, w.keys_in + o, w.keys + o,
+            const hipStream_t ss = t == 0 ? cs : w.side[t - 1];
+            hipError_t se = t == 0 ? hipSuccess : hipStreamWaitEvent(ss, w.fork, 0);
+            if (se == hipSuccess)
+                se = hipcub::DeviceRadixSort::SortPairs(w.temp + (size_t) t * w.temp_stride, temp, w.keys_in + o, w.keys + o,
                                                      w.ids_in + o, w.ids + o, n_vocab, 0, 32, ss);
-            if (se == cudaSuccess && t > 0) se = cudaEventRecord(w.join[t - 1], ss);
-            if (se != cudaSuccess) {
-                basalt::log::error("basalt", "sample_tokens sort: %s", cudaGetErrorString(se));
+            if (se == hipSuccess && t > 0) se = hipEventRecord(w.join[t - 1], ss);
+            if (se != hipSuccess) {
+                basalt::log::error("basalt", "sample_tokens sort: %s", hipGetErrorString(se));
                 std::exit(1);
             }
         }
         for (int t = 1; t < R; ++t)
-            if (cudaStreamWaitEvent(cs, w.join[t - 1], 0) != cudaSuccess) {
+            if (hipStreamWaitEvent(cs, w.join[t - 1], 0) != hipSuccess) {
                 basalt::log::error("basalt", "sample_tokens sort: cannot join the rows' sorts");
                 std::exit(1);
             }
@@ -1921,7 +1923,7 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
         sampler_wide_out_kernel<<<1, 32, 0, cs>>>(w.keys, w.ids, n_vocab, R, w.terms, w.pre, w.rows, pr, t0, out,
                                                   qprob != nullptr ? n_query : 0, qprob);
     }
-    if (cudaEventRecordWithFlags(w.done, cs, stream_capturing(stream) ? cudaEventRecordExternal : 0) != cudaSuccess) {
+    if (hipEventRecordWithFlags(w.done, cs, stream_capturing(stream) ? hipEventRecordExternal : 0) != hipSuccess) {
         basalt::log::error("basalt", "sample_tokens: cannot mark the wide pass done");
         std::exit(1);
     }
@@ -1940,90 +1942,16 @@ bool sampler_wide_reserve(int n_vocab, void* stream) {
 }
 
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
-    if (n_tokens <= 0 || n_vocab <= 0) return true;
-    if (n_tokens > 65535) return false;
-    // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - thread-block clusters, code built
-    // for it (an older build's PTX holds a trap: the PTX version says which), and room for one cluster of kAmCtas CTAs.
-    static int ok[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    cudaLaunchConfig_t cfg{};
-    cudaLaunchAttribute at[1];
-    at[0].id = cudaLaunchAttributeClusterDimension;
-    at[0].val.clusterDim.x = kAmCtas;
-    at[0].val.clusterDim.y = 1;
-    at[0].val.clusterDim.z = 1;
-    cfg.gridDim = dim3(kAmCtas, 1, 1);
-    cfg.blockDim = dim3(kAmThreads, 1, 1);
-    cfg.dynamicSmemBytes = 0;
-    cfg.stream = (cudaStream_t) stream;
-    cfg.attrs = at;
-    cfg.numAttrs = 1;
-    if (ok[dev] == 0) {
-        int major = 0, clusters = 0;
-        cudaFuncAttributes fa{};
-        const bool runs = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          major >= 9 &&
-                          cudaFuncGetAttributes(&fa, sampler_greedy_cluster_kernel) == cudaSuccess &&
-                          fa.ptxVersion >= 90 && fa.binaryVersion >= 90 &&
-                          cudaOccupancyMaxActiveClusters(&clusters, sampler_greedy_cluster_kernel, &cfg) ==
-                              cudaSuccess &&
-                          clusters >= 1;
-        cudaGetLastError();
-        ok[dev] = runs ? 1 : 2;
-    }
-    if (ok[dev] != 1) return false;
-    cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "sample_tokens cluster launch: %s", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    return true;
+    // HIP port: no thread-block clusters on gfx906; false sends the caller to the one-block kernels.
+    (void) logits; (void) n_tokens; (void) n_vocab; (void) out; (void) stream;
+    return false;
 }
 
 bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
                             void* stream) {
-    if (n_tokens <= 0 || n_vocab <= 0) return true;
-    if (n_tokens > 65535) return false;
-    // per device, as in sample_greedy_cluster: 1 runs here, 2 does not
-    static int ok[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    cudaLaunchConfig_t cfg{};
-    cudaLaunchAttribute at[1];
-    at[0].id = cudaLaunchAttributeClusterDimension;
-    at[0].val.clusterDim.x = kAmCtas;
-    at[0].val.clusterDim.y = 1;
-    at[0].val.clusterDim.z = 1;
-    cfg.gridDim = dim3(kAmCtas, 1, 1);
-    cfg.blockDim = dim3(kAmThreads, 1, 1);
-    cfg.dynamicSmemBytes = 0;
-    cfg.stream = (cudaStream_t) stream;
-    cfg.attrs = at;
-    cfg.numAttrs = 1;
-    if (ok[dev] == 0) {
-        int major = 0, clusters = 0;
-        cudaFuncAttributes fa{};
-        const bool runs = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          major >= 9 &&
-                          cudaFuncGetAttributes(&fa, sampler_greedy_top_prob_cluster_kernel) == cudaSuccess &&
-                          fa.ptxVersion >= 90 && fa.binaryVersion >= 90 &&
-                          cudaOccupancyMaxActiveClusters(&clusters, sampler_greedy_top_prob_cluster_kernel, &cfg) ==
-                              cudaSuccess &&
-                          clusters >= 1;
-        cudaGetLastError();
-        ok[dev] = runs ? 1 : 2;
-    }
-    if (ok[dev] != 1) return false;
-    cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_top_prob_cluster_kernel, logits, n_vocab, map, out,
-                                             probs);
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "sample_greedy_top_prob launch: %s", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    return true;
+    // HIP port: no thread-block clusters on gfx906; false sends the caller to the one-block kernels.
+    (void) logits; (void) n_tokens; (void) n_vocab; (void) out; (void) stream; (void) map; (void) probs;
+    return false;
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
@@ -2044,16 +1972,16 @@ void ensure_dynamic_smem(const void* func, int slot, unsigned shmem) {
     static std::mutex mu;
     static unsigned raised[2][64] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void) cudaGetLastError();
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void) hipGetLastError();
         return;
     }
     std::lock_guard<std::mutex> lock(mu);
     if (shmem <= raised[slot][dev]) return;
-    if (cudaFuncSetAttribute(func, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shmem) == cudaSuccess)
+    if (hipFuncSetAttribute(reinterpret_cast<const void*>(func), hipFuncAttributeMaxDynamicSharedMemorySize, (int) shmem) == hipSuccess)
         raised[slot][dev] = shmem;
     else
-        (void) cudaGetLastError();
+        (void) hipGetLastError();
 }
 
 void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
@@ -2068,7 +1996,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
     const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                                ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned)   // the penalty bitmap
                                : 0;
-    const cudaStream_t cs = (cudaStream_t) stream;
+    const hipStream_t cs = (hipStream_t) stream;
     if (p.greedy || p.temperature <= 0.0f) {
         // Without penalties (shmem == 0: no window) with cluster support, a cluster of CTAs per token - the same token; see
         // `sampler_greedy_cluster_kernel`.
@@ -2099,6 +2027,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
             sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, cs>>>(
                 logits, n_vocab, history, history_len, p, out, query, n_query, qprob);
         } else if (split == 2 && k <= kSortSpan) {
+            BASALT_GFX906_STUB("sampler_sort_kernel (named barrier bar.sync 1,64)");   // HIP port M0
             sampler_sort_kernel<<<grid, kSortWarps * 32, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
                                                                   scratch, done, out, query, n_query, qprob);
         } else if (split >= 1) {
@@ -2111,12 +2040,12 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
                                                                           query, n_query, qprob);
         }
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "sample_tokens launch: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "sample_tokens launch: %s", hipGetErrorString(e));
         std::exit(1);
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    if (stream == nullptr) hipDeviceSynchronize();
 }
 
 }  // namespace
@@ -2139,13 +2068,13 @@ SamplerParams* rows_params_device(void* stream) {
     static std::mutex mu;
     static std::vector<Slot> slots;
     int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess) return nullptr;
+    if (hipGetDevice(&device) != hipSuccess) return nullptr;
     std::lock_guard<std::mutex> lock(mu);
     for (const Slot& sl : slots)
         if (sl.device == device && sl.stream == stream) return sl.ptr;
     SamplerParams* d = nullptr;
-    if (cudaMalloc((void**) &d, kSplitMaxRows * sizeof(SamplerParams)) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (hipMalloc((void**) &d, kSplitMaxRows * sizeof(SamplerParams)) != hipSuccess) {
+        (void) hipGetLastError();
         return nullptr;
     }
     slots.push_back({device, stream, d});
@@ -2155,11 +2084,12 @@ SamplerParams* rows_params_device(void* stream) {
 
 void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int* history, int history_len,
                         const SamplerParams* host_params, int* out, void* stream) {
-    const cudaStream_t cs = (cudaStream_t) stream;
+    BASALT_GFX906_STUB("sampler_sort_kernel (named barrier bar.sync 1,64)");   // HIP port M0
+    const hipStream_t cs = (hipStream_t) stream;
     SamplerParams* d_params = rows_params_device(stream);
     if (d_params == nullptr ||
-        cudaMemcpyAsync(d_params, host_params, (size_t) n_rows * sizeof(SamplerParams), cudaMemcpyHostToDevice, cs) !=
-            cudaSuccess) {
+        hipMemcpyAsync(d_params, host_params, (size_t) n_rows * sizeof(SamplerParams), hipMemcpyHostToDevice, cs) !=
+            hipSuccess) {
         basalt::log::error("basalt", "sample_rows_sorted: the params upload failed");
         std::exit(1);
     }
@@ -2173,9 +2103,9 @@ void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int*
     SamplerParams unused;
     sampler_sort_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_rows), kSortWarps * 32, 0, cs>>>(
         logits, n_vocab, history, history_len, unused, 0, n_blocks, scratch, done, out, nullptr, 0, nullptr, d_params);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "sample_rows_sorted launch: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "sample_rows_sorted launch: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }

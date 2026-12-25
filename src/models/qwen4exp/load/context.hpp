@@ -63,7 +63,7 @@ struct Context {
     std::string* cvec_summary = nullptr;
     basalt::core::SessionState* ss = nullptr;
     void ** sbuf = nullptr;
-    cudaStream_t* main_stream = nullptr;
+    hipStream_t* main_stream = nullptr;
     void *const* main_cs = nullptr;
     basalt::core::Doorbell* db = nullptr;
     basalt::kernels::PleTable* ple_table = nullptr;
@@ -121,7 +121,7 @@ struct Context {
     int64_t* tok = nullptr;
     basalt::core::TokenGraph* tgraph = nullptr;
     std::vector<int32_t>* host_res = nullptr;
-    std::function<cudaError_t(int32_t *)> res_put;
+    std::function<hipError_t(int32_t *)> res_put;
     int32_t ** d_res = nullptr;
     basalt::core::TokenHits* thits = nullptr;
     const bool* graph_hits = nullptr;

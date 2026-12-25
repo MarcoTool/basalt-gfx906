@@ -31,7 +31,7 @@ typedef uint32_t ggml_half2;
 
 #define GGML_COMMON_DECL
 #elif defined(GGML_COMMON_DECL_CUDA)
-#include <cuda_fp16.h>
+#include <hip/hip_fp16.h>
 #include <cstdint>
 
 typedef half  ggml_half;

@@ -1,10 +1,11 @@
+#include "hip/hip_runtime.h"
 // The host side of the MMQ kernels: error reporting, the properties of each device and the cache of scratch buffers
 // that the stream-k fixup of a launch takes from, and the explicit load of a kernel.
 #include "mmq_common.cuh"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 
-#include <cuda.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -19,46 +20,33 @@
 
 int ggml_cuda_get_device() {
     int id = 0;
-    CUDA_CHECK(cudaGetDevice(&id));
+    CUDA_CHECK(hipGetDevice(&id));
     return id;
 }
 
+// HIP port: code objects load with the module, there is no lazy loading to defeat (cuFuncLoad has no HIP twin).
 void ggml_cuda_func_load(const void * symbol) {
-    using Load = CUresult (CUDAAPI *)(CUfunction);
-    static const Load load = [] {
-        void * p = nullptr;
-        cudaDriverEntryPointQueryResult q{};
-        if (cudaGetDriverEntryPointByVersion("cuFuncLoad", &p, 12040, cudaEnableDefault, &q) != cudaSuccess ||
-            q != cudaDriverEntryPointSuccess) {
-            (void) cudaGetLastError();
-            p = nullptr;
-        }
-        return (Load) p;
-    }();
-    cudaFunction_t f = nullptr;
-    CUDA_CHECK(cudaGetFuncBySymbol(&f, symbol));
-    if (load == nullptr || load((CUfunction) f) != CUDA_SUCCESS)
-        GGML_ABORT("cannot load a kernel (cuFuncLoad)");
+    (void) symbol;
 }
 
 const ggml_cuda_device_info & ggml_cuda_info() {
     static ggml_cuda_device_info info = [] {
         ggml_cuda_device_info in = {};
         int n = 0;
-        if (cudaGetDeviceCount(&n) != cudaSuccess) n = 0;
+        if (hipGetDeviceCount(&n) != hipSuccess) n = 0;
         n = n > GGML_CUDA_MAX_DEVICES ? GGML_CUDA_MAX_DEVICES : n;
         in.device_count = n;
         for (int id = 0; id < n; ++id) {
             // cudaDeviceGetAttribute is ABI-stable across runtime versions, a cudaDeviceProp is not.
-            auto attr = [id](cudaDeviceAttr a) {
+            auto attr = [id](hipDeviceAttribute_t a) {
                 int v = 0;
-                CUDA_CHECK(cudaDeviceGetAttribute(&v, a, id));
+                CUDA_CHECK(hipDeviceGetAttribute(&v, a, id));
                 return v;
             };
             auto & d = in.devices[id];
-            d.smpbo = (size_t) attr(cudaDevAttrMaxSharedMemoryPerBlockOptin);
+            d.smpbo = (size_t) attr(hipDeviceAttributeSharedMemPerBlockOptin);
             d.nsm = basalt::core::plan_sms(id);   // the stream-k split: the planning card's, so a stage computes its bits
-            d.warp_size = attr(cudaDevAttrWarpSize);
+            d.warp_size = attr(hipDeviceAttributeWarpSize);
         }
         return in;
     }();
@@ -79,7 +67,7 @@ struct CachingPool : ggml_cuda_pool {
             if (!b.used && b.size >= size) { b.used = true; *actual_size = b.size; return b.p; }
         const basalt::core::OnDevice od(device);
         void * p = nullptr;
-        CUDA_CHECK(cudaMalloc(&p, size));
+        CUDA_CHECK(hipMalloc(&p, size));
         bufs.push_back({p, size, true});
         *actual_size = size;
         return p;
@@ -91,7 +79,7 @@ struct CachingPool : ggml_cuda_pool {
     }
     ~CachingPool() override {
         const basalt::core::OnDevice od(device);
-        for (auto & b : bufs) cudaFree(b.p);
+        for (auto & b : bufs) hipFree(b.p);
     }
 };
 }  // namespace

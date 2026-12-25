@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/experts.cu - Inkling 2's routed experts on tensor cores (the tile kernels of
 // kernels/cuda/expert_tile.cuh) with the experts' finish in the down's blocks: each segment's experts' sum, its
 // convolution over the rows before it in the window (the ring before the window) and the residual, run by the down block
@@ -6,7 +7,7 @@
 #include "basalt/models/inkling2/kernels.hpp"
 #include "kernels/cuda/expert_tile.cuh"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <stdexcept>
 #include <string>
@@ -20,8 +21,8 @@ namespace xt = basalt::kernels::xt;
 constexpr int kFf = 1152;   // the experts' width the kernels are built for
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + hipGetErrorString(e));
 }
 
 struct Finish {
@@ -176,13 +177,13 @@ xt::Plan plan_of(const ExpertCall& e) {
 }
 
 template<int TY, class C>
-void gate_up_one(const ExpertCall& e, cudaStream_t s) {
+void gate_up_one(const ExpertCall& e, hipStream_t s) {
     auto* kern = xt::gate_up_kernel<TY, kWidth, C>;
     static thread_local int set_dev = -1;
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (set_dev != dev) {
-        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(kern), hipFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
         set_dev = dev;
     }
     const int tiles = xt::max_tiles(e.pairs, e.n_expert, C::TT);
@@ -192,13 +193,13 @@ void gate_up_one(const ExpertCall& e, cudaStream_t s) {
 }
 
 template<int TY, class C>
-void down_one(const ExpertCall& e, const Finish& f, bool fin, cudaStream_t s) {
+void down_one(const ExpertCall& e, const Finish& f, bool fin, hipStream_t s) {
     auto* kern = xt::down_kernel<TY, kFf, C, Finish>;
     static thread_local int set_dev = -1;
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (set_dev != dev) {
-        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(kern), hipFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
         set_dev = dev;
     }
     const int tiles = xt::max_tiles(e.pairs, e.n_expert, C::TT);
@@ -222,7 +223,7 @@ size_t expert_tickets() { return (size_t) bk::kWindowSegsMax * (kWidth / xt::kTi
 
 void experts_gate_up(const ExpertCall& e, void* stream) {
     check_call(e, "experts_gate_up");
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     const bool mx = e.L.gu_type == xt::kMxfp8;
     if (e.pairs < kNarrowPairs) {
         if (mx) gate_up_one<xt::kMxfp8, Narrow<xt::kMxfp8, kWidth>>(e, s);
@@ -256,13 +257,13 @@ void experts_finish(const ExpertCall& e, const MoeFinish& mf, int rows, void* st
     // two to a few rows: a block a row (the rows side by side); one row, or more: a block a segment's channels (each
     // row's sum formed once; a single row gains nothing from the row split)
     if (e.pairs < kSmallPairs && rows > 1) {
-        bk::launch_pdl(finish_row_kernel, dim3((unsigned) rows, kWidth / 256), dim3(256), 0, (cudaStream_t) stream,
+        bk::launch_pdl(finish_row_kernel, dim3((unsigned) rows, kWidth / 256), dim3(256), 0, (hipStream_t) stream,
                        finish_of(e, mf, rows));
         check("experts_finish");
         return;
     }
     const int n_segs = mf.seg.at.n > 0 ? mf.seg.at.n : mf.seg.n_segs > 0 ? mf.seg.n_segs : 1;
-    bk::launch_pdl(finish_rows_kernel, dim3((unsigned) n_segs, kWidth / 256), dim3(256), 0, (cudaStream_t) stream,
+    bk::launch_pdl(finish_rows_kernel, dim3((unsigned) n_segs, kWidth / 256), dim3(256), 0, (hipStream_t) stream,
                    finish_of(e, mf, rows), n_segs);
     check("experts_finish");
 }
@@ -271,7 +272,7 @@ namespace {
 void down_any(const ExpertCall& e, const MoeFinish& mf, int rows, bool fin, void* stream) {
     check_call(e, "experts_down");
     if (rows <= 0 || rows > kBatchRows || mf.k * rows != e.pairs) throw std::runtime_error("inkling2 experts_down: rows");
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     const Finish f = finish_of(e, mf, rows);
     const bool mx = e.L.gu_type == xt::kMxfp8;
     if (e.pairs < kSmallPairs) {   // the NVFP4 down's small shape is the narrow one

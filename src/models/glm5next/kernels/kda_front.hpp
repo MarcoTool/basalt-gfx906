@@ -13,7 +13,7 @@
 // gate z (ssm_g_a/g_b) and the gated RMS norm belong behind the recurrence, not here.
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 namespace basalt::models::glm5next {
 
@@ -39,7 +39,7 @@ constexpr float kL2Eps = 1e-6f;
 
 void kda_front(const float* x, size_t x_stride, const float* hist, const float* conv, const float* a, const float* dt,
                const float* a_neg, const float* b_raw, float* qn, float* kn, float* vout, float* g, float* beta,
-               int n_heads, int hc, cudaStream_t stream);
+               int n_heads, int hc, hipStream_t stream);
 
 /// The fronts of `rows` consecutive tokens in one launch, each token's the same bits as its own kda_front:
 ///   ext    [3 + rows][3 * n_heads * hc] f32  the conv's 3 past positions, then the tokens' q|k|v rows, oldest first
@@ -47,6 +47,6 @@ void kda_front(const float* x, size_t x_stride, const float* hist, const float* 
 ///   fronts [rows][4 * n_heads * hc + 2 * n_heads]        per token: qn, kn, vout, g, beta, then each head's
 ///                                                         dot(qn, kn) as kda_step folds it
 void kda_front_rows(const float* ext, const float* conv, const float* a, const float* dt, const float* a_neg,
-                    const float* b_raw, float* fronts, int rows, int n_heads, int hc, cudaStream_t stream);
+                    const float* b_raw, float* fronts, int rows, int n_heads, int hc, hipStream_t stream);
 
 }  // namespace basalt::models::glm5next

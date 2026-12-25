@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/tier_profile.cpp - tier profile operations.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
@@ -118,8 +119,8 @@ bool Engine::probe_adapt(const std::string& cmd, std::string& e) {
     apply_pending(true);
     if (!xq_drain()) { e = "PROBE adapt: an adaptive swap failed"; return false; }
     if (peer.valid()) peer.apply_pending(true);
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        e = std::string("PROBE adapt: ") + cudaGetErrorString(cudaGetLastError());
+    if (hipDeviceSynchronize() != hipSuccess) {
+        e = std::string("PROBE adapt: ") + hipGetErrorString(hipGetLastError());
         return false;
     }
     // the main card: an expert leaving a slot without a RAM place takes a free one first (as a round's swap)
@@ -201,10 +202,10 @@ bool Engine::probe_adapt(const std::string& cmd, std::string& e) {
                         if (mv.empty()) { e = "PROBE adapt: no free RAM place for an evicted expert"; return false; }
                         break;
                     }
-                    if (cudaMemcpyAsync(dst, xcache.device_slot(slot), (size_t) lay.blob_bytes(out / g.n_expert),
-                                        cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
-                        e = std::string("PROBE adapt: an eviction copy failed: ") + cudaGetErrorString(cudaGetLastError());
-                        (void) cudaStreamSynchronize(adapt_stream);
+                    if (hipMemcpyAsync(dst, xcache.device_slot(slot), (size_t) lay.blob_bytes(out / g.n_expert),
+                                        hipMemcpyDeviceToHost, adapt_stream) != hipSuccess) {
+                        e = std::string("PROBE adapt: an eviction copy failed: ") + hipGetErrorString(hipGetLastError());
+                        (void) hipStreamSynchronize(adapt_stream);
                         src.spare_return(out / g.n_expert, off);
                         return_spares(0);
                         return false;
@@ -213,8 +214,8 @@ bool Engine::probe_adapt(const std::string& cmd, std::string& e) {
                 mv.push_back({slot, in, out, off, xchg});
             }
             if (mv.empty()) break;
-            if (cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
-                e = std::string("PROBE adapt: ") + cudaGetErrorString(cudaGetLastError());
+            if (hipStreamSynchronize(adapt_stream) != hipSuccess) {
+                e = std::string("PROBE adapt: ") + hipGetErrorString(hipGetLastError());
                 return_spares(0);
                 return false;
             }
@@ -234,17 +235,17 @@ bool Engine::probe_adapt(const std::string& cmd, std::string& e) {
             for (const Mv& m : mv) {
                 const int64_t li = m.in / g.n_expert;
                 const uint8_t* b = srcp->blob(li, m.in % g.n_expert);
-                if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(m.slot), b, (size_t) lay.blob_bytes(li),
-                                                    cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
-                    (void) cudaStreamSynchronize(adapt_stream);
+                if (b == nullptr || hipMemcpyAsync(xcache.device_slot(m.slot), b, (size_t) lay.blob_bytes(li),
+                                                    hipMemcpyHostToDevice, adapt_stream) != hipSuccess) {
+                    (void) hipStreamSynchronize(adapt_stream);
                     res_upload();
                     e = "PROBE adapt: an expert's copy into its slot failed";
                     return false;
                 }
             }
-            if (cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
+            if (hipStreamSynchronize(adapt_stream) != hipSuccess) {
                 res_upload();
-                e = std::string("PROBE adapt: ") + cudaGetErrorString(cudaGetLastError());
+                e = std::string("PROBE adapt: ") + hipGetErrorString(hipGetLastError());
                 return false;
             }
             for (const Mv& m : mv) {

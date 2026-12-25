@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/program/gpu_select.cpp - see gpu_select.hpp.
 #include "basalt/program/gpu_select.hpp"
 

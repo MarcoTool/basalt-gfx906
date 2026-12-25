@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 #include "basalt/program/expert_spill.hpp"

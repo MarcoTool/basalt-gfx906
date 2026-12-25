@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/fp8_tma/common.cuh - device primitives of NInfer's kernels (Apache-2.0, see THIRD_PARTY_LICENSES),
 // ported verbatim for the kernels that follow NInfer's code: memory and cache hints, ldmatrix and the FP8/BF16 MMAs,
 // cp.async and mbarrier/TMA pipelines, warp and block reductions, BF16 and E4M3 conversions, PDL, launch helpers.
@@ -6,12 +8,12 @@
 #pragma once
 
 #include "basalt/log.hpp"
-#include <cuda.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
-#include <math_constants.h>
+#include <hip/hip_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
+#include <hip/hip_math_constants.h>
 
 #include <algorithm>
 #include <atomic>
@@ -27,9 +29,9 @@ namespace basalt::kernels::fp8_tma {
 enum class Cache { ca, cg };
 
 /// A failed CUDA call in host launch code: report and stop (the engine's launch paths have no recovery).
-inline void cuda_check(cudaError_t e, const char* what, const char* file, int line) {
-    if (e == cudaSuccess) return;
-    basalt::log::error("basalt", "%s failed at %s:%d: %s", what, file, line, cudaGetErrorString(e));
+inline void cuda_check(hipError_t e, const char* what, const char* file, int line) {
+    if (e == hipSuccess) return;
+    basalt::log::error("basalt", "%s failed at %s:%d: %s", what, file, line, hipGetErrorString(e));
     std::abort();
 }
 #define FP8_TMA_CUDA_CHECK(expr) ::basalt::kernels::fp8_tma::cuda_check((expr), #expr, __FILE__, __LINE__)
@@ -65,9 +67,7 @@ __device__ __forceinline__ void store_vec(T* ptr, V value) {
 
 __device__ __forceinline__ uint4 streaming_load(const uint4* input) {
     uint4 value;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
-                 : "l"(input));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     return value;
 }
 
@@ -77,7 +77,7 @@ __device__ __forceinline__ unsigned smem_addr(const void* ptr) {
 
 __device__ __forceinline__ std::uint64_t l2_retained_policy() {
     std::uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_last.L2::evict_unchanged.b64 %0, 1.0;" : "=l"(policy));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     return policy;
 }
 
@@ -97,21 +97,16 @@ __device__ __forceinline__ unsigned char* shared_storage() {
 // ---- mma ----------------------------------------------------------------------------------------------------------
 
 __device__ __forceinline__ void ldmatrix_x2(unsigned& r0, unsigned& r1, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(addr));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-                 : "r"(addr));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                          unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
@@ -122,13 +117,7 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
     constexpr unsigned kUnitScale8 = 0x7Fu;
     constexpr unsigned short kScaleBlockId = 0;
     constexpr unsigned short kScaleThreadId = 0;
-    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
-                 "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "
-                 "{%10}, {%11,%12}, {%13}, {%14,%15};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kUnitScale8), "h"(kScaleBlockId),
-                   "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // ---- pipeline -----------------------------------------------------------------------------------------------------
@@ -138,11 +127,9 @@ __device__ __forceinline__ void cp_async(void* smem_dst, const void* gmem_src) {
     static_assert(Bytes == 4 || Bytes == 8 || Bytes == 16, "cp_async supports 4, 8, or 16 bytes");
     if constexpr (Policy == Cache::cg) {
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(smem_addr(smem_dst)), "l"(gmem_src));
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     } else {
-        asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n"
-                     :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes));
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     }
 }
 
@@ -151,72 +138,51 @@ __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_
     static_assert(Bytes == 4 || Bytes == 8 || Bytes == 16, "cp_async_zfill supports 4, 8, or 16 bytes");
     if constexpr (Policy == Cache::cg) {
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                     :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "r"(src_bytes));
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     } else {
-        asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;\n"
-                     :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes), "r"(src_bytes));
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     }
 }
 
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
+__device__ __forceinline__ void cp_commit() { __builtin_trap(); /* HIP port: NVIDIA inline asm removed */ }
 
 template <int Groups>
 __device__ __forceinline__ void cp_wait() {
     static_assert(Groups >= 0 && Groups <= 7, "cp_wait group count must fit the PTX immediate");
-    asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 __device__ __forceinline__ void cta_mbarrier_init(std::uint64_t* barrier, std::uint32_t arrivals) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" : : "r"(smem_addr(barrier)), "r"(arrivals) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t* barrier, std::uint32_t phase) {
     constexpr std::uint32_t kSuspendTicks = 0x989680;
-    asm volatile("{\n"
-                 ".reg .pred done;\n"
-                 "wait_loop_%=: \n"
-                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
-                 "@done bra wait_done_%=;\n"
-                 "bra wait_loop_%=;\n"
-                 "wait_done_%=: \n"
-                 "}\n"
-                 :
-                 : "r"(smem_addr(barrier)), "r"(phase), "r"(kSuspendTicks)
-                 : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 __device__ __forceinline__ void cta_mbarrier_arrive(std::uint64_t* barrier) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" : : "r"(smem_addr(barrier)) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t* barrier, std::uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                 :
-                 : "r"(smem_addr(barrier)), "r"(bytes)
-                 : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // A consumer's generic-proxy reads of a stage, ordered before the producer's async-proxy refill of it: the empty arrive
 // alone orders them only against generic writes, so a late shared read could see the next tile.
 __device__ __forceinline__ void cta_fence_reads_before_refill() {
-    asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 __device__ __forceinline__ void cta_mbarrier_fence_init() {
-    asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // The caller owns tensor-map geometry, shared layout, and mbarrier transaction accounting.
 __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap* map, int c0, int c1,
                                             std::uint64_t* barrier) {
-    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
-                 "[%0], [%1, {%2, %3}], [%4];"
-                 :
-                 : "r"(smem_addr(destination)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(barrier))
-                 : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // ---- reductions ---------------------------------------------------------------------------------------------------
@@ -228,7 +194,7 @@ template <int Width = kWarpSize, class T>
 __device__ __forceinline__ T warp_sum(T x, unsigned mask = kFullWarpMask) {
     static_assert(Width > 0 && Width <= kWarpSize && (Width & (Width - 1)) == 0);
 #pragma unroll
-    for (int offset = Width / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(mask, x, offset, Width);
+    for (int offset = Width / 2; offset > 0; offset >>= 1) x += w32_shfl_xor(mask, x, offset, Width);
     return x;
 }
 
@@ -236,7 +202,7 @@ template <int Width = kWarpSize, class T>
 __device__ __forceinline__ T warp_reduce_sum(T x, unsigned mask = kFullWarpMask) {
     static_assert(Width > 0 && Width <= kWarpSize && (Width & (Width - 1)) == 0);
 #pragma unroll
-    for (int offset = Width / 2; offset > 0; offset >>= 1) x += __shfl_down_sync(mask, x, offset, Width);
+    for (int offset = Width / 2; offset > 0; offset >>= 1) x += w32_shfl_down(mask, x, offset, Width);
     return x;
 }
 
@@ -244,7 +210,7 @@ template <int Width = kWarpSize>
 __device__ __forceinline__ float warp_max(float x, unsigned mask = kFullWarpMask) {
     static_assert(Width > 0 && Width <= kWarpSize && (Width & (Width - 1)) == 0);
 #pragma unroll
-    for (int offset = Width / 2; offset > 0; offset >>= 1) x = fmaxf(x, __shfl_xor_sync(mask, x, offset, Width));
+    for (int offset = Width / 2; offset > 0; offset >>= 1) x = fmaxf(x, w32_shfl_xor(mask, x, offset, Width));
     return x;
 }
 
@@ -277,7 +243,7 @@ __device__ __forceinline__ float block_max_broadcast(float value) {
     if (lane == 0) warp_maxima[warp] = value;
     __syncthreads();
     if (warp == 0) {
-        value = lane < kWarps ? warp_maxima[lane] : -CUDART_INF_F;
+        value = lane < kWarps ? warp_maxima[lane] : -HIP_INF_F;
         value = warp_max(value);
         if (lane == 0) result = value;
     }
@@ -292,37 +258,37 @@ __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 template <int Pairs>
-struct alignas(Pairs * static_cast<int>(sizeof(__nv_bfloat162))) Bf16PairPack {
+struct alignas(Pairs * static_cast<int>(sizeof(__hip_bfloat162))) Bf16PairPack {
     static_assert(Pairs == 1 || Pairs == 2 || Pairs == 4);
-    __nv_bfloat162 pair[Pairs];
+    __hip_bfloat162 pair[Pairs];
 };
 using Bf16x8Pack = Bf16PairPack<4>;
 static_assert(sizeof(Bf16x8Pack) == 16);
 
 __device__ __forceinline__ float2 bf16x2_bits_to_float2(std::uint32_t bits) {
-    return __bfloat1622float2(load_vec<__nv_bfloat162>(&bits));
+    return __bfloat1622float2(load_vec<__hip_bfloat162>(&bits));
 }
 
 __device__ __forceinline__ unsigned fp8_e4m3x2_to_bf16x2_bits(unsigned packed) {
 #if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
     unsigned result;
-    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(static_cast<std::uint16_t>(packed)));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     return result;
 #else
-    __nv_fp8x2_e4m3 fp8;
+    __hip_fp8x2_e4m3_fnuz fp8;
     fp8.__x = static_cast<std::uint16_t>(packed);
     const __half2 half_pair = static_cast<__half2>(fp8);
     union {
-        __nv_bfloat162 pair;
+        __hip_bfloat162 pair;
         unsigned bits;
     } result;
-    result.pair = __halves2bfloat162(__nv_bfloat16(__low2half(half_pair)), __nv_bfloat16(__high2half(half_pair)));
+    result.pair = __halves2bfloat162(__hip_bfloat16(__low2half(half_pair)), __hip_bfloat16(__high2half(half_pair)));
     return result.bits;
 #endif
 }
 
 __device__ __forceinline__ float2 fp8_code2_to_float2(std::uint16_t storage) {
-    __nv_fp8x2_e4m3 value;
+    __hip_fp8x2_e4m3_fnuz value;
     value.__x = storage;
     return static_cast<float2>(value);
 }
@@ -333,18 +299,18 @@ struct LaunchConfig {
     dim3 grid;
     dim3 block;
     std::size_t dynamic_smem_bytes = 0;
-    cudaStream_t stream = nullptr;
+    hipStream_t stream = nullptr;
 };
 
 // Launches a consumer kernel as a programmatic dependent of the immediately preceding producer kernel in the same
 // stream. Every consumer control path that reads producer output must first call wait_for_dependencies().
 template <class... KernelArgs, class... CallArgs>
-[[nodiscard]] inline cudaError_t launch_dependent(const LaunchConfig& launch, void (*kernel)(KernelArgs...),
+[[nodiscard]] inline hipError_t launch_dependent(const LaunchConfig& launch, void (*kernel)(KernelArgs...),
                                                   CallArgs&&... args) {
-    cudaLaunchAttribute attribute{};
+    hipLaunchAttribute attribute{};
     attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attribute.val.programmaticStreamSerializationAllowed = 1;
-    cudaLaunchConfig_t config{};
+    hipLaunchConfig_t config{};
     config.gridDim = launch.grid;
     config.blockDim = launch.block;
     config.dynamicSmemBytes = launch.dynamic_smem_bytes;
@@ -373,11 +339,11 @@ int prepare_shared() {
         static std::atomic<bool> done[kMaxDevices];
         static std::mutex lock;
         int device = 0;
-        FP8_TMA_CUDA_CHECK(cudaGetDevice(&device));
+        FP8_TMA_CUDA_CHECK(hipGetDevice(&device));
         if (device < 0 || device >= kMaxDevices || !done[device].load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> guard(lock);
             if (device >= 0 && device < kMaxDevices && done[device].load(std::memory_order_relaxed)) return Bytes;
-            FP8_TMA_CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes));
+            FP8_TMA_CUDA_CHECK(hipFuncSetAttribute(reinterpret_cast<const void*>(Kernel), hipFuncAttributeMaxDynamicSharedMemorySize, Bytes));
             if (device >= 0 && device < kMaxDevices) done[device].store(true, std::memory_order_release);
         }
         return Bytes;

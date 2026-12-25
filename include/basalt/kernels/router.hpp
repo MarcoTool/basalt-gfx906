@@ -31,6 +31,11 @@ struct RouterArgs {
 /// are chosen (the lower index wins a tie); weights are the unbiased s of those experts, divided by their sum plus
 /// 1e-20, times weight_scale (Softmax: above). `bias` may be null (no bias). `logits` is a [T][n_expert] output (workspace); ids and weights are [T][k].
 void router_logits(const float* x, const float* gate, int n_tokens, const RouterArgs& a, float* logits, void* stream);
+/// gfx906 port, round 7: `router` for one token (fp32 gate, no --route-prior) in one launch, bit-identical, that also
+/// writes the k ids to `ids_host` (null: not) after the weights. `counter`: a device word, 0 before the first call
+/// (each call leaves it 0). False (nothing launched) for a geometry it does not take.
+bool router_decode_fused(const float* x, const float* gate, const float* bias, const RouterArgs& a, float* logits,
+                         int32_t* ids, float* weights, int32_t* ids_host, unsigned* counter, void* stream);
 void router(const float* x, const float* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
             int32_t* ids, float* weights, void* stream);
 

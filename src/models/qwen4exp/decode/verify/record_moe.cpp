@@ -117,12 +117,12 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 }
                 pf.ids = v_.ids_; pf.n_ids = n * (int) K; pf.n_expert = (int) g.n_expert; pf.ptab = v_.dm_->ptab0 + l * g.n_expert;
             }
-            cudaEventRecord(v_.lz_fork_, cs);
-            cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
+            hipEventRecord(v_.lz_fork_, cs);
+            hipStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
                             lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
                             v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, v_.fin_blocks_, &pf);
-            cudaEventRecord(v_.lz_join_, v_.lz_s_);
+            hipEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
         if (tty != 0) {   // MXFP8: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
@@ -205,8 +205,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
     }
     if (!v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr) {
-        cudaStreamWaitEvent(cs, v_.ev_join_, 0);
-        if (ring_fork) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
+        hipStreamWaitEvent(cs, v_.ev_join_, 0);
+        if (ring_fork) hipStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
     }
     if (dm) {
         // the combine polls the peers' rows themselves (with further peers always: the wait counts one done word);

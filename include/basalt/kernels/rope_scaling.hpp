@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/rope_scaling.hpp - rope scaling: extending the context past the trained one.
 //
 // WHAT IT IS.  A model's RoPE is trained over `orig_ctx` positions.  Scaling re-uses positions past
@@ -27,7 +28,7 @@
 
 #include <cmath>
 
-#if defined(__CUDACC__)
+#if defined(__HIPCC__)
 #define ROPE_SCALING_HD __host__ __device__
 #else
 #define ROPE_SCALING_HD

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/qsa_prompt_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp.
 #include <cstdlib>
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -9,8 +10,8 @@
 #include "fwht256.cuh"   // fwht256_regs, which the body's gated NVFP4 kernel rotates q and its output with (the body
                           // is included inside a namespace, so the header comes in here)
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 #include <atomic>
 #include <cmath>
 

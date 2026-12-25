@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/hc8_gr.cu - the hyper-connection read on the matrices' 8-bit copies (int8, one f16 scale per 32
 // values of a row; hc_fused.hpp) for every caller that does not run hc_fused_read: fused_gr_read, fused_gr_read_multi
 // and gr_read hand such matrices here.  Two kernels, with R' = R + bo_prev * 2 sigmoid(inj_prev / hc) when a write
@@ -10,9 +12,9 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 
-#include <cooperative_groups.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_cooperative_groups.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -75,12 +77,12 @@ __device__ __forceinline__ float warp_reduce_scatter(float (&v)[P], int lane) {
         for (int i = 0; i < m / 2; ++i) {
             const float send = upper ? v[i] : v[i + m / 2];
             const float keep = upper ? v[i + m / 2] : v[i];
-            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+            v[i] = keep + w32_shfl_xor(0xffffffffu, send, o);
         }
     }
     float x = v[0];
 #pragma unroll
-    for (; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+    for (; o > 0; o >>= 1) x += w32_shfl_xor(0xffffffffu, x, o);
     return x;
 }
 __host__ __device__ constexpr int pow2_at_least(int x) { return x <= 1 ? 1 : 2 * pow2_at_least((x + 1) / 2); }
@@ -283,7 +285,7 @@ __device__ void hc8_up(const Hc8Gr& p, int blk) {
     const float tot = warp_reduce_scatter<P>(part, lane);   // value lane >> SH
     float g[MAX_HC];
 #pragma unroll
-    for (int c = 0; c < MAX_HC; ++c) g[c] = __shfl_sync(0xffffffffu, tot, ((c * TT + min(lane, TT - 1)) << SH) & 31);
+    for (int c = 0; c < MAX_HC; ++c) g[c] = w32_shfl(0xffffffffu, tot, ((c * TT + min(lane, TT - 1)) << SH) & 31);
     if (lane < TT) {
         const int t = lane;
         float m = 0.0f;
@@ -348,7 +350,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     if (inj) { p.qi = vi.q; p.si = vi.s; p.si_row = vi.srow; }
     p.T = n_tok; p.n = (int) n_embd; p.hc = (int) hc; p.lr = vd.rows; p.ninj = inj ? (int) hc : 0;
     p.apply = a[0].apply; p.eps = a[0].eps;
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     const unsigned rows = (unsigned) ((p.lr + p.ninj + DOWN_ROWS - 1) / DOWN_ROWS);
     const unsigned cols = (unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32));
     // whole tiles of 8 tokens side by side in one launch pair, then the rest: every token's values are the same
@@ -372,9 +374,9 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         default: hc8_down_kernel<7><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<7><<<up_grid, UP_THREADS, 0, st>>>(p); break;
     }
     static_assert(TILE == 8, "one instantiation per token count below a tile");
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "hc8_gr_read: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "hc8_gr_read: %s", hipGetErrorString(e));
         std::exit(1);
     }
     return true;

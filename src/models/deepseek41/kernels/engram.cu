@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // Engram: adapted from build_engram and engram_hash in the llama.cpp DeepSeek-V4.1 support (src/models/deepseek41.cpp).
 // MIT License
 // Copyright (c) 2023-2026 The ggml authors
@@ -21,7 +23,7 @@
 // SOFTWARE.
 #include "basalt/models/deepseek41/kernels.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <stdexcept>
 
@@ -32,7 +34,7 @@ constexpr int kThreads = 256;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
@@ -91,9 +93,9 @@ __global__ void engram_kernel(const float* __restrict__ kv, const float* __restr
 void engram_apply(const float* kv, const float* gate_w, const float* keep, int n_tokens, const EngramArgs& a,
                   float* x, void* stream) {
     if (a.n_embd % 4) throw std::invalid_argument("deepseek41 engram_apply: n_embd");
-    engram_kernel<<<n_tokens * kHcMult, kThreads, 0, (cudaStream_t) stream>>>(kv, gate_w, keep, a.n_embd,
+    engram_kernel<<<n_tokens * kHcMult, kThreads, 0, (hipStream_t) stream>>>(kv, gate_w, keep, a.n_embd,
                                                                                a.rms_eps, x);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 }  // namespace basalt::models::deepseek41

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "help.hpp"
 
 #include "basalt/log.hpp"

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/decode/dmtp.cpp - see the header.
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
@@ -222,28 +223,28 @@ bool DmtpConfig::from_meta(const Json& meta, const ModelGeometry& g, uint64_t se
 }
 
 DmtpDrafter::~DmtpDrafter() {
-    for (cudaGraphExec_t e : gexec_)
-        if (e) cudaGraphExecDestroy(e);
-    for (void* p : allocs_) cudaFree(p);
-    if (h_meta_) cudaFreeHost(h_meta_);
-    if (h_ids_) cudaFreeHost(h_ids_);
-    if (h_conf_) cudaFreeHost(h_conf_);
+    for (hipGraphExec_t e : gexec_)
+        if (e) hipGraphExecDestroy(e);
+    for (void* p : allocs_) hipFree(p);
+    if (h_meta_) hipHostFree(h_meta_);
+    if (h_ids_) hipHostFree(h_ids_);
+    if (h_conf_) hipHostFree(h_conf_);
     for (Lane& ln : lane_)
-        if (ln.h_pos) cudaFreeHost(ln.h_pos);
-    if (case_hist_) cudaFreeHost(case_hist_);
-    if (case_emb_) cudaFreeHost(case_emb_);
-    if (case_h_) cudaFreeHost(case_h_);
-    if (case_tok_) cudaFreeHost(case_tok_);
-    if (own_) cudaStreamDestroy(own_);
-    if (early_) cudaStreamDestroy(early_);
-    if (early_done_) cudaEventDestroy(early_done_);
+        if (ln.h_pos) hipHostFree(ln.h_pos);
+    if (case_hist_) hipHostFree(case_hist_);
+    if (case_emb_) hipHostFree(case_emb_);
+    if (case_h_) hipHostFree(case_h_);
+    if (case_tok_) hipHostFree(case_tok_);
+    if (own_) hipStreamDestroy(own_);
+    if (early_) hipStreamDestroy(early_);
+    if (early_done_) hipEventDestroy(early_done_);
 }
 
 void* DmtpDrafter::dev(size_t bytes, bool& ok) {
     void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+    if (!ok || hipMalloc(&p, std::max<size_t>(bytes, 16)) != hipSuccess) {
         ok = false;
-        (void) cudaGetLastError();
+        (void) hipGetLastError();
         return nullptr;
     }
     allocs_.push_back(p);
@@ -315,10 +316,10 @@ void DmtpDrafter::set_case_dump(std::string path) {
     if (case_path_ == path || case_hist_ != nullptr) return;
     case_path_ = std::move(path);
     const size_t ld = (size_t) tap_ld();
-    bool ok = cudaHostAlloc((void**) &case_hist_, (size_t) kCaseRows * ld * 4, cudaHostAllocDefault) == cudaSuccess &&
-              cudaHostAlloc((void**) &case_emb_, (size_t) c_.block * (size_t) n_embd_ * 4, cudaHostAllocDefault) == cudaSuccess &&
-              cudaHostAlloc((void**) &case_h_, (size_t) n_embd_ * 4, cudaHostAllocDefault) == cudaSuccess &&
-              cudaHostAlloc((void**) &case_tok_, (size_t) c_.block * 4, cudaHostAllocDefault) == cudaSuccess;
+    bool ok = hipHostAlloc((void**) &case_hist_, (size_t) kCaseRows * ld * 4, hipHostMallocDefault) == hipSuccess &&
+              hipHostAlloc((void**) &case_emb_, (size_t) c_.block * (size_t) n_embd_ * 4, hipHostMallocDefault) == hipSuccess &&
+              hipHostAlloc((void**) &case_h_, (size_t) n_embd_ * 4, hipHostMallocDefault) == hipSuccess &&
+              hipHostAlloc((void**) &case_tok_, (size_t) c_.block * 4, hipHostMallocDefault) == hipSuccess;
     if (ok) std::memset(case_hist_, 0, (size_t) kCaseRows * ld * 4);
     if (!ok) {
         basalt::log::warn("basalt dmtp", "--exp dmtp_case: the staging buffers failed, no case is written");
@@ -327,11 +328,11 @@ void DmtpDrafter::set_case_dump(std::string path) {
 }
 
 // A commit's tap rows to the host history, with their positions (the taps are overwritten by the next window).
-void DmtpDrafter::case_note(int lane, int row0, int n, int64_t pos, cudaStream_t s) {
+void DmtpDrafter::case_note(int lane, int row0, int n, int64_t pos, hipStream_t s) {
     if (case_path_.empty() || case_dumped_ || n <= 0 || case_n_ + n > kCaseRows) return;
     const size_t ld = (size_t) tap_ld();
-    if (cudaMemcpyAsync(case_hist_ + case_n_ * ld, lane_[lane].taps + (size_t) row0 * ld, (size_t) n * ld * 4,
-                        cudaMemcpyDeviceToHost, s) != cudaSuccess)
+    if (hipMemcpyAsync(case_hist_ + case_n_ * ld, lane_[lane].taps + (size_t) row0 * ld, (size_t) n * ld * 4,
+                        hipMemcpyDeviceToHost, s) != hipSuccess)
         return;
     for (int t = 0; t < n; ++t) case_pos_.push_back(pos + t);
     case_n_ += n;
@@ -383,7 +384,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     // BF16: the section's bytes, as they are, to the device; rounded: each tensor on its own
     if (wf == DmtpWeights::Bf16) {
         w_ = (uint8_t*) dev(section.bytes, ok);
-        if (!ok || cudaMemcpy(w_, host.data(), section.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (!ok || hipMemcpy(w_, host.data(), section.bytes, hipMemcpyHostToDevice) != hipSuccess) {
             err = "dmtp: the weights do not fit on the device";
             return false;
         }
@@ -404,7 +405,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
             return m;
         }
         void* d = dev((size_t) elems * 2, ok);
-        if (!ok || cudaMemcpy(d, host.data() + off, (size_t) elems * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (!ok || hipMemcpy(d, host.data() + off, (size_t) elems * 2, hipMemcpyHostToDevice) != hipSuccess) {
             err = "dmtp: the weights do not fit on the device";
             return m;
         }
@@ -416,7 +417,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     void* q8d = nullptr;   // the Q8_0 blocks on the device while they convert
     struct Free {
         void*& p;
-        ~Free() { if (p) cudaFree(p); }
+        ~Free() { if (p) hipFree(p); }
     } free_q8d{q8d};
     auto rounded = [&](wg::Format f, const uint16_t* src, int64_t rows, int64_t K, const std::string& what) -> Mat {
         Mat m;
@@ -429,9 +430,9 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
             uint64_t most = q8_bytes(N, N * NT);
             for (const Shape& sh : layer_shapes(c_, N)) most = std::max(most, q8_bytes(sh.rows, sh.K));
             most = std::max(most, q8_bytes(cr, N));
-            if (cudaMalloc(&q8d, most) != cudaSuccess) {
+            if (hipMalloc(&q8d, most) != hipSuccess) {
                 q8d = nullptr;
-                (void) cudaGetLastError();
+                (void) hipGetLastError();
                 ok = false;
             }
         }
@@ -440,13 +441,13 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
         if (!ok) { err = "dmtp: the weights do not fit on the device"; return m; }
         q8h.resize(qb);
         quantize_bf16_q8_0(src, qb / 34 * 32, q8h.data());
-        if (cudaMemcpy(q8d, q8h.data(), qb, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (hipMemcpy(q8d, q8h.data(), qb, hipMemcpyHostToDevice) != hipSuccess) {
             err = "dmtp: rounding " + what + " failed on the device";
             return m;
         }
         if (f == wg::Format::Q8) wg::q8_planes(q8d, rows, K, d, nullptr);
         else kernels::nvfp4p::from_q8(q8d, rows, K, d, sc, nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess) {
+        if (hipDeviceSynchronize() != hipSuccess) {
             err = "dmtp: rounding " + what + " failed on the device";
             return m;
         }
@@ -468,7 +469,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
         const uint16_t* src = (const uint16_t*) (host.data() + off);
         for (int64_t i = 0; i < elems; ++i) v[(size_t) i] = bf16_to_f32(src[i]) + (plus_one ? 1.0f : 0.0f);
         float* d = (float*) dev((size_t) elems * 4, ok);
-        if (!ok || cudaMemcpy(d, v.data(), (size_t) elems * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (!ok || hipMemcpy(d, v.data(), (size_t) elems * 4, hipMemcpyHostToDevice) != hipSuccess) {
             err = "dmtp: out of device memory";
             return nullptr;
         }
@@ -490,7 +491,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
         if (big_ == wg::Format::Bf16) {
             Mat m;
             m.w = (const uint8_t*) dev((size_t) 2 * AQ * N * 2, ok);
-            if (!ok || cudaMemcpy((void*) m.w, v.data(), (size_t) 2 * AQ * N * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (!ok || hipMemcpy((void*) m.w, v.data(), (size_t) 2 * AQ * N * 2, hipMemcpyHostToDevice) != hipSuccess) {
                 err = "dmtp: the weights do not fit on the device";
                 return Mat{};
             }
@@ -549,7 +550,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     host.clear();
     host.shrink_to_fit();
     if (q8d != nullptr) {
-        cudaFree(q8d);
+        hipFree(q8d);
         q8d = nullptr;
     }
     // the rings: sliding layers a window and a block past it, so a block's own cells never cover a position the window
@@ -569,8 +570,8 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
         ln.kb = (float*) dev((size_t) R * KV * 4, ok);
         ln.vb = (float*) dev((size_t) R * KV * 4, ok);
         ln.pos3 = (int32_t*) dev((size_t) R * 3 * 4, ok);
-        if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * R * 3 * 4, cudaHostAllocDefault) != cudaSuccess) ok = false;
-        if (ok) cudaMemset(ln.taps, 0, (size_t) R * NT * N * 4);
+        if (ok && hipHostAlloc((void**) &ln.h_pos, (size_t) kStages * R * 3 * 4, hipHostMallocDefault) != hipSuccess) ok = false;
+        if (ok) hipMemset(ln.taps, 0, (size_t) R * NT * N * 4);
     }
     act_ = lane_[0].act;
     if (big_ == wg::Format::Nvfp4) act_h_ = dev(wg::act_bytes(c_.ff), ok);
@@ -610,12 +611,12 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     picks_ = (int32_t*) dev(64 * 4, ok);
     ids_ = (int32_t*) dev(64 * 4, ok);
     conf_ = (float*) dev(64 * 4, ok);
-    if (!ok || cudaHostAlloc((void**) &h_meta_, 64 * 4, cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &m_meta_, h_meta_, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_ids_, 64 * 4, cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &m_ids_, h_ids_, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_conf_, 64 * 4, cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &m_conf_, h_conf_, 0) != cudaSuccess) {
+    if (!ok || hipHostAlloc((void**) &h_meta_, 64 * 4, hipHostMallocMapped) != hipSuccess ||
+        hipHostGetDevicePointer((void**) &m_meta_, h_meta_, 0) != hipSuccess ||
+        hipHostAlloc((void**) &h_ids_, 64 * 4, hipHostMallocMapped) != hipSuccess ||
+        hipHostGetDevicePointer((void**) &m_ids_, h_ids_, 0) != hipSuccess ||
+        hipHostAlloc((void**) &h_conf_, 64 * 4, hipHostMallocMapped) != hipSuccess ||
+        hipHostGetDevicePointer((void**) &m_conf_, h_conf_, 0) != hipSuccess) {
         err = "dmtp: out of device memory for its rings and scratch";
         return false;
     }
@@ -623,9 +624,9 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     std::memset(h_ids_, 0, 64 * 4);
     std::memset(h_conf_, 0, 64 * 4);
     gexec_.assign((size_t) sessions, nullptr);
-    if (ok && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
-    if (ok && cudaStreamCreateWithFlags(&early_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
-    if (ok && cudaEventCreateWithFlags(&early_done_, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && hipStreamCreateWithFlags(&own_, hipStreamNonBlocking) != hipSuccess) ok = false;
+    if (ok && hipStreamCreateWithFlags(&early_, hipStreamNonBlocking) != hipSuccess) ok = false;
+    if (ok && hipEventCreateWithFlags(&early_done_, hipEventDisableTiming) != hipSuccess) ok = false;
     size_t need_p = 0, need_t = 0;
     lane_workspace(N, lr, cr, wide, NT, KV, AQ, c_.ff, groups, c_.rank, hc, B, R, big_, small_, need_p, need_t);
     for (Lane& ln : lane_) {
@@ -633,11 +634,11 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
         ln.ws.tickets = (int32_t*) dev(need_t * 4, ok);
         ln.ws.partial_floats = need_p;
         ln.ws.tickets_n = need_t;
-        if (ok) cudaMemset(ln.ws.tickets, 0, need_t * 4);
+        if (ok) hipMemset(ln.ws.tickets, 0, need_t * 4);
     }
     if (!ok) { err = "dmtp: out of device memory for its workspace"; return false; }
     kernels::gqa_warmup();   // opt HD=256 NTL=2 into extended dynamic SMEM before draft graph capture
-    if (cudaGetLastError() != cudaSuccess) { err = "dmtp: load failed on the device"; return false; }
+    if (hipGetLastError() != hipSuccess) { err = "dmtp: load failed on the device"; return false; }
     if (wf == DmtpWeights::Nvfp4)
         basalt::log::info("basalt dmtp", "dmtp: projections rounded at load to NVFP4 (fc, convolutions, mixers and conditioner Q8)");
     loaded_ = true;
@@ -680,7 +681,7 @@ bool DmtpDrafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err
         screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, B), ok);
         if (!ok) { err = "dmtp: out of device memory for the head's 2-bit copy"; return false; }
         kernels::q80_screen_pack(head->weights(), (int) n_embd_, n_vocab, screen_, nullptr, head->planes());
-        if (cudaDeviceSynchronize() != cudaSuccess) { err = "dmtp: the head's 2-bit copy failed"; return false; }
+        if (hipDeviceSynchronize() != hipSuccess) { err = "dmtp: the head's 2-bit copy failed"; return false; }
         return true;
     }
     logits_ = (float*) dev((size_t) B * n_vocab * 4, ok);
@@ -694,12 +695,12 @@ void DmtpDrafter::note_prompt(const int32_t* ids, int64_t n) {
 }
 
 void DmtpDrafter::gemm(const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
-                       const kernels::wgemm::Workspace& ws, cudaStream_t s) const {
+                       const kernels::wgemm::Workspace& ws, hipStream_t s) const {
     gemm(wg::Format::Bf16, w, rows, y, n, K, act, T, ws, s);
 }
 
 void DmtpDrafter::gemm(wg::Format fmt, const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
-                       int T, const kernels::wgemm::Workspace& ws, cudaStream_t s) const {
+                       int T, const kernels::wgemm::Workspace& ws, hipStream_t s) const {
     wg::Call cl;
     cl.fmt = fmt;
     cl.K = K;
@@ -708,7 +709,7 @@ void DmtpDrafter::gemm(wg::Format fmt, const Mat* w, const int64_t* rows, float*
     wg::gemm(cl, act, T, ws, s);
 }
 
-void DmtpDrafter::mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, float* out, int row0) {
+void DmtpDrafter::mix(const Mixer& m, const Mat& inject, int T, hipStream_t s, float* out, int row0) {
     const int64_t N = n_embd_, wide = (int64_t) c_.hc * N, lr = c_.hc_lowrank;
     dk::dmtp_hc_norm(x_ + (size_t) row0 * wide, m.norm, c_.eps, T, c_.hc, N, xhat_, s);
     wg::pack(xhat_, wide, wide, T, act_, s);
@@ -739,7 +740,7 @@ void DmtpDrafter::mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, 
     dk::dmtp_mix_mean(mixw_, xhat_, T, c_.hc, N, out, s);
 }
 
-bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err) {
+bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, hipStream_t s, std::string& err) {
     if (n <= 0) return true;
     if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > kTapRows) {
         err = "dmtp: a commit outside the drafter's rows";
@@ -755,7 +756,7 @@ bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaS
     int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
     ln.at += n;
     for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
-    cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
+    hipMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, hipMemcpyHostToDevice, s);
     const kernels::PdlScope pdl(true, true);
     wg::pack(ln.taps + (size_t) row0 * K, K, K, n, ln.act, s);
     {
@@ -778,22 +779,22 @@ bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaS
         kernels::attn_qk_prepare(nullptr, ln.kb, ln.vb, nullptr, D.k_norm, c_.eps, rope, ln.pos3, n, 0, c_.n_kv, nullptr, rg.k,
                                  rg.v, pos, s, c_.head_dim, false, rg.cap);
     }
-    if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dmtp: a prompt commit failed"; return false; }
-    if (cudaGetLastError() != cudaSuccess) { err = "dmtp: commit failed on the device"; return false; }
+    if (lane == 1 && hipStreamSynchronize(s) != hipSuccess) { err = "dmtp: a prompt commit failed"; return false; }
+    if (hipGetLastError() != hipSuccess) { err = "dmtp: commit failed on the device"; return false; }
     return true;
 }
 
-bool DmtpDrafter::commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err) {
-    if (cudaStreamWaitEvent(early_, after, 0) != cudaSuccess) { err = "dmtp: an early commit could not wait"; return false; }
+bool DmtpDrafter::commit_after(hipEvent_t after, int sess, int n, int64_t pos, hipStream_t s, std::string& err) {
+    if (hipStreamWaitEvent(early_, after, 0) != hipSuccess) { err = "dmtp: an early commit could not wait"; return false; }
     if (!commit(0, sess, 0, n, pos, early_, err)) return false;
-    if (cudaEventRecord(early_done_, early_) != cudaSuccess || cudaStreamWaitEvent(s, early_done_, 0) != cudaSuccess) {
+    if (hipEventRecord(early_done_, early_) != hipSuccess || hipStreamWaitEvent(s, early_done_, 0) != hipSuccess) {
         err = "dmtp: an early commit could not be joined";
         return false;
     }
     return true;
 }
 
-bool DmtpDrafter::commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
+bool DmtpDrafter::commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, hipStream_t s,
                                 std::string& err) {
     int T = 0;
     for (int i = 0; i < count; ++i) {
@@ -816,7 +817,7 @@ bool DmtpDrafter::commit_window(const int* sess, const int* row0, const int* n, 
             int32_t* h = hp + (size_t) (row0[i] + t) * 3;
             h[0] = h[1] = h[2] = (int32_t) (pos[i] + t);
         }
-    cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s);
+    hipMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, hipMemcpyHostToDevice, s);
     const kernels::PdlScope pdl(true, true);
     wg::pack(ln.taps, K, K, T, ln.act, s);
     {
@@ -843,11 +844,11 @@ bool DmtpDrafter::commit_window(const int* sess, const int* row0, const int* n, 
                                      pos[i], s, c_.head_dim, false, rg.cap);
         }
     }
-    if (cudaGetLastError() != cudaSuccess) { err = "dmtp: commit failed on the device"; return false; }
+    if (hipGetLastError() != hipSuccess) { err = "dmtp: commit failed on the device"; return false; }
     return true;
 }
 
-bool DmtpDrafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err) {
+bool DmtpDrafter::draft(int sess, int32_t anchor, int64_t pos, hipStream_t s, std::string& err) {
     if (sess < 0 || (size_t) sess >= rings_.size()) {
         err = "dmtp: a draft for a session the drafter does not hold";
         return false;
@@ -864,10 +865,10 @@ bool DmtpDrafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, s
     const bool dumped = draft_launch(sess, emb_, h_mtp_src_, pos, s, true, err);
     if (dumped && !case_dumped_ && !case_path_.empty() && rounds >= 50 && case_n_ == pos && !case_pos_.empty() &&
         case_pos_.back() == pos - 1) {   // the context's every position is on the host: this round is the case
-        case_dumped_ = cudaMemcpyAsync(case_tok_, tok_, (size_t) B * 4, cudaMemcpyDeviceToHost, s) == cudaSuccess &&
-                       cudaMemcpyAsync(case_emb_, emb_, (size_t) B * (size_t) n_embd_ * 4, cudaMemcpyDeviceToHost, s) ==
-                       cudaSuccess &&
-                       cudaMemcpyAsync(case_h_, h_mtp_src_, (size_t) n_embd_ * 4, cudaMemcpyDeviceToHost, s) == cudaSuccess;
+        case_dumped_ = hipMemcpyAsync(case_tok_, tok_, (size_t) B * 4, hipMemcpyDeviceToHost, s) == hipSuccess &&
+                       hipMemcpyAsync(case_emb_, emb_, (size_t) B * (size_t) n_embd_ * 4, hipMemcpyDeviceToHost, s) ==
+                       hipSuccess &&
+                       hipMemcpyAsync(case_h_, h_mtp_src_, (size_t) n_embd_ * 4, hipMemcpyDeviceToHost, s) == hipSuccess;
         case_at_pos_ = pos;
     }
     return dumped;
@@ -875,7 +876,7 @@ bool DmtpDrafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, s
 
 // The block: the T1 conditioner (delta = up (down (RMSNorm (h_mtp)))), then the layers, then the head and the
 // selector over the scored rows (the walk starts from T1, read on the device).  The draft graph's body.
-void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cudaStream_t s) {
+void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, hipStream_t s) {
     const int B = c_.block, Dn = drafts();
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim, cr = c_.cond_rank;
     const int groups = (int) (N / c_.conv_group);
@@ -1025,12 +1026,12 @@ bool DmtpDrafter::capture(int sess, bool staged, const float* emb, const float* 
     if (staged && !mask_x_set_) {
         std::vector<int32_t> mk((size_t) (B - 2));
         for (int j = 2; j < B; ++j) mk[(size_t) (j - 2)] = c_.mask_id + j - 1;
-        cudaMemcpyAsync(tok_ + 2, mk.data(), (size_t) (B - 2) * 4, cudaMemcpyHostToDevice, own_);
+        hipMemcpyAsync(tok_ + 2, mk.data(), (size_t) (B - 2) * 4, hipMemcpyHostToDevice, own_);
         native_embed()->gather_dev(tok_ + 2, B - 2, mask_x_, own_);
-        cudaStreamSynchronize(own_);
+        hipStreamSynchronize(own_);
         mask_x_set_ = true;
     }
-    bool ok = cudaStreamBeginCapture(own_, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+    bool ok = hipStreamBeginCapture(own_, hipStreamCaptureModeThreadLocal) == hipSuccess;
     if (ok) {
         // the staging is mapped memory the host writes per round: the copies read it at execution
         dk::copy_i32_from_mapped(tok_, m_meta_, B, own_);
@@ -1039,7 +1040,7 @@ bool DmtpDrafter::capture(int sess, bool staged, const float* emb, const float* 
             dk::copy_i32_from_mapped(tok_ + c_.t1_slot, t1_tok_, 1, own_);   // T1 from the MTP's round
             dk::copy_i32_from_mapped((int32_t*) t1p_, (const int32_t*) t1_prob_, 1, own_);   // its chance
             native_embed()->gather_dev(tok_, 2, emb_, own_);
-            cudaMemcpyAsync(emb_ + 2 * n_embd_, mask_x_, (size_t) (B - 2) * (size_t) n_embd_ * 4, cudaMemcpyDeviceToDevice, own_);
+            hipMemcpyAsync(emb_ + 2 * n_embd_, mask_x_, (size_t) (B - 2) * (size_t) n_embd_ * 4, hipMemcpyDeviceToDevice, own_);
         }
         block_seq(sess, staged ? emb_ : emb, h_mtp, own_);
         if (staged && head_ != nullptr) {   // the round's outputs: T1 and its chance first, then the drafts'
@@ -1049,26 +1050,26 @@ bool DmtpDrafter::capture(int sess, bool staged, const float* emb, const float* 
             dk::copy_i32_from_mapped((int32_t*) (m_conf_ + 1), (const int32_t*) conf_, Dn, own_);
         }
     }
-    cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(own_, &graph);
+    hipGraph_t graph = nullptr;
+    const hipError_t ce = hipStreamEndCapture(own_, &graph);
     if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) hipGraphDestroy(graph);
         err = "dmtp: begin capture";
         return false;
     }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&gexec_[(size_t) sess], graph, 0) != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
-        err = std::string("dmtp: draft capture: ") + cudaGetErrorString(ce);
+    if (ce != hipSuccess || hipGraphInstantiate(&gexec_[(size_t) sess], graph, 0) != hipSuccess) {
+        if (graph) hipGraphDestroy(graph);
+        err = std::string("dmtp: draft capture: ") + hipGetErrorString(ce);
         return false;
     }
-    cudaGraphDestroy(graph);
+    hipGraphDestroy(graph);
     // an explicit upload: the first launch's implicit one would run mid-round
-    cudaGraphUpload(gexec_[(size_t) sess], own_);
-    cudaStreamSynchronize(own_);
+    hipGraphUpload(gexec_[(size_t) sess], own_);
+    hipStreamSynchronize(own_);
     return true;
 }
 
-bool DmtpDrafter::draft_launch(int sess, const float* emb, const float* h_mtp, int64_t pos, cudaStream_t s, bool staged,
+bool DmtpDrafter::draft_launch(int sess, const float* emb, const float* h_mtp, int64_t pos, hipStream_t s, bool staged,
                                std::string& err) {
     if (sess < 0 || (size_t) sess >= rings_.size()) {
         err = "dmtp: a draft for a session the drafter does not hold";
@@ -1082,23 +1083,23 @@ bool DmtpDrafter::draft_launch(int sess, const float* emb, const float* h_mtp, i
     }
     h_meta_[8 + 3 * B] = (int32_t) pos;   // the block's cell0, the staging's last int
     if (gexec_[(size_t) sess] == nullptr && !capture(sess, staged, emb, h_mtp, err)) return false;
-    if (cudaGraphLaunch(gexec_[(size_t) sess], s) != cudaSuccess) {
-        err = std::string("dmtp: draft launch: ") + cudaGetErrorString(cudaGetLastError());
+    if (hipGraphLaunch(gexec_[(size_t) sess], s) != hipSuccess) {
+        err = std::string("dmtp: draft launch: ") + hipGetErrorString(hipGetLastError());
         return false;
     }
-    if (cudaGetLastError() != cudaSuccess) { err = "dmtp: draft failed on the device"; return false; }
+    if (hipGetLastError() != hipSuccess) { err = "dmtp: draft failed on the device"; return false; }
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++rounds;
     return true;
 }
 
-bool DmtpDrafter::draft_core(int sess, const float* emb, const float* h_mtp, int64_t pos, cudaStream_t s, std::string& err) {
+bool DmtpDrafter::draft_core(int sess, const float* emb, const float* h_mtp, int64_t pos, hipStream_t s, std::string& err) {
     if (head_ != nullptr && vocab_map_.on() && !vocab_map_.send(nullptr, 0, s, "dmtp", err)) return false;
     return draft_launch(sess, emb, h_mtp, pos, s, false, err);
 }
 
-int DmtpDrafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {
-    cudaStreamSynchronize(s);
+int DmtpDrafter::take(hipStream_t s, int32_t* ids, float* conf, int max_n) {
+    hipStreamSynchronize(s);
     if (case_dumped_) {   // the stream is synced: the case's rows are on the host
         case_write(case_at_pos_);
         case_dumped_ = false;

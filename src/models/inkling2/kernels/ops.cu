@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/ops.cu - Inkling 2's block-residual mixes, loop-controller glue, attention preparation
 // (short convolutions, clips, cache writes), output gate, post-sublayer convolutions, expert plan and sum, and softcap.
 #include "basalt/kernels/doorbell.cuh"
@@ -6,9 +8,9 @@
 #include "basalt/models/inkling2/kernels.hpp"
 #include "prep.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <cmath>
 #include <stdexcept>
@@ -23,13 +25,13 @@ constexpr int kPerThread = kWidth / kThreads;   // 9
 static_assert(kWidth % kThreads == 0, "the width splits evenly over a block");
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + hipGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 __device__ __forceinline__ void int8_scales(const float (&v)[4], float f, int lane, float (&scale)[2]) {
@@ -37,7 +39,7 @@ __device__ __forceinline__ void int8_scales(const float (&v)[4], float f, int la
 #pragma unroll
     for (int u = 0; u < 4; ++u) a = fmaxf(a, fabsf(v[u] * f));
 #pragma unroll
-    for (int m = 8; m; m >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, m));
+    for (int m = 8; m; m >>= 1) a = fmaxf(a, w32_shfl_xor(0xffffffffu, a, m));
     scale[lane >> 4] = __half2float(__float2half_rn(a / 127.f));
 }
 
@@ -221,7 +223,7 @@ __device__ __forceinline__ float4 conv_in4(const float* __restrict__ y, int ld, 
 
 __device__ __forceinline__ void store_kv4(void* cache, bool fp8, size_t idx, float v0, float v1, float v2, float v3) {
     if (fp8) {
-        __nv_fp8_e4m3 q0(v0), q1(v1), q2(v2), q3(v3);
+        __hip_fp8_e4m3_fnuz q0(v0), q1(v1), q2(v2), q3(v3);
         const uint32_t packed = (uint32_t) *reinterpret_cast<uint8_t*>(&q0) |
                                 ((uint32_t) *reinterpret_cast<uint8_t*>(&q1) << 8) |
                                 ((uint32_t) *reinterpret_cast<uint8_t*>(&q2) << 16) |
@@ -247,7 +249,7 @@ __device__ __forceinline__ void store_kv(void* row, bool fp8, bool int8, size_t 
         if (idx == kHeadDim - 1)   // the last channel writes the row padding as zeros
             for (int b = kHeadDim + 4; b < kKvInt8RowBytes; b += 4) *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(row) + b) = 0u;
     } else if (fp8) {
-        __nv_fp8_e4m3 q(v);
+        __hip_fp8_e4m3_fnuz q(v);
         static_cast<uint8_t*>(row)[idx] = *reinterpret_cast<uint8_t*>(&q);
     } else {
         static_cast<__half*>(row)[idx] = __float2half_rn(v);
@@ -354,7 +356,7 @@ __global__ void ring_store_kernel(const float* __restrict__ x, int ld, int off, 
         dst[c] = x[(size_t) r * ld + off + c];
 }
 
-void ring_store(const float* x, int ld, int off, int width, const int32_t* pos, int rows, float* ring, cudaStream_t s) {
+void ring_store(const float* x, int ld, int off, int width, const int32_t* pos, int rows, float* ring, hipStream_t s) {
     const int n = rows < kConvRing ? rows : kConvRing;
     ring_store_kernel<<<dim3((unsigned) ((width + 255) / 256), (unsigned) n), 256, 0, s>>>(x, ld, off, width, pos, rows, ring);
 }
@@ -611,7 +613,7 @@ void attnres_mix(const MixStates& st, const float* queries, int n_q, int rows, f
                  void* stream) {
     if (rows <= 0) return;
     if (st.n < 1 || st.n > kMaxMix) throw std::runtime_error("inkling2 attnres_mix: state count");
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     switch (n_q) {
         case 1: attnres_mix_kernel<1><<<rows, kMixThreads, 0, s>>>(st, queries, eps, out, out_stride); break;
         case 3: attnres_mix_kernel<3><<<rows, kMixThreads, 0, s>>>(st, queries, eps, out, out_stride); break;
@@ -623,20 +625,20 @@ void attnres_mix(const MixStates& st, const float* queries, int n_q, int rows, f
 
 void ctrl_pair_norm(const float* dest, const float* msg, int rows, float* pair, void* stream) {
     if (rows <= 0) return;
-    ctrl_pair_norm_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(dest, msg, pair);
+    ctrl_pair_norm_kernel<<<rows, kThreads, 0, (hipStream_t) stream>>>(dest, msg, pair);
     check("ctrl_pair_norm");
 }
 
 void ctrl_blend(const float* dest, const float* msg, const float* gf, int rows, float* out, void* stream) {
     const int n = rows * kWidth;
     if (n <= 0) return;
-    ctrl_blend_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(dest, msg, gf, n, out);
+    ctrl_blend_kernel<<<(n + 255) / 256, 256, 0, (hipStream_t) stream>>>(dest, msg, gf, n, out);
     check("ctrl_blend");
 }
 
 void attn_prepare(const AttnPrep& a, int rows, void* stream) {
     if (rows <= 0) return;
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     attn_prepare_kernel<<<rows, kThreads, 0, s>>>(a);
     check("attn_prepare");
     ring_store(a.yk, (int) a.ldk, 0, kKvHeads * kHeadDim, a.pos, rows, a.k_ring, s);
@@ -647,14 +649,14 @@ void attn_prepare(const AttnPrep& a, int rows, void* stream) {
 void attn_gate(const float* attn, const float* yq, int rows, float* out, void* stream, int64_t yq_ld) {
     const int n4 = rows * (kHeads * kHeadDim / 4);
     if (n4 <= 0) return;
-    attn_gate_kernel<<<(n4 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(attn, yq, yq_ld, n4, out);
+    attn_gate_kernel<<<(n4 + 255) / 256, 256, 0, (hipStream_t) stream>>>(attn, yq, yq_ld, n4, out);
     check("attn_gate");
 }
 
 void post_conv(const float* x, const int32_t* pos, const float* taps, float* ring, const float* add, int rows, float* out,
                void* stream) {
     if (rows <= 0) return;
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     post_conv_kernel<<<dim3(kWidth / (4 * kPostConvThreads), (unsigned) ((rows + kPostConvTile - 1) / kPostConvTile)),
                        kPostConvThreads, 0, s>>>(x, pos, taps, ring, add, rows, out);
     check("post_conv");
@@ -673,14 +675,14 @@ __global__ void heat_fold_kernel(const int32_t* __restrict__ ids, const int32_t*
 void heat_fold(const int32_t* ids, const int32_t* layer, int visits, int row_stride, int rows, int k, int n_expert,
                uint32_t* tally, void* stream) {
     if (visits <= 0 || rows <= 0) return;
-    heat_fold_kernel<<<visits, 64, 0, (cudaStream_t) stream>>>(ids, layer, row_stride, rows, k, n_expert, tally);
+    heat_fold_kernel<<<visits, 64, 0, (hipStream_t) stream>>>(ids, layer, row_stride, rows, k, n_expert, tally);
     check("heat_fold");
 }
 
 void moe_cpu_rows(const float* x, int rows, int layer, float* x_m, CpuBell* bell, uint32_t* seq, void* stream) {
     if (rows <= 0) return;
     if (rows > kBatchRows || layer < 0 || layer > 0xff) throw std::runtime_error("inkling2 moe_cpu_rows: rows or layer");
-    moe_cpu_rows_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(x, rows, layer, x_m, bell, seq);
+    moe_cpu_rows_kernel<<<1, kRingThreads, 0, (hipStream_t) stream>>>(x, rows, layer, x_m, bell, seq);
     check("moe_cpu_rows");
 }
 
@@ -689,14 +691,14 @@ void moe_cpu_ring(const int32_t* ids, int rows, int k, const unsigned long long*
     if (rows <= 0) return;
     if (rows > kBatchRows || rows * k > kMaxPairs || layer < 0 || layer > 0xff)
         throw std::runtime_error("inkling2 moe_cpu_ring: rows, pairs or layer");
-    moe_cpu_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, blobs, layer, ids_m, bell, seq);
+    moe_cpu_ring_kernel<<<1, kRingThreads, 0, (hipStream_t) stream>>>(ids, rows, k, blobs, layer, ids_m, bell, seq);
     check("moe_cpu_ring");
 }
 
 void moe_cpu_merge(const int32_t* ids, int rows, int k, const unsigned long long* blobs, const float* cpu, float* output,
                    uint32_t* tally, void* stream, CpuBell* bell, const uint32_t* seq) {
     if (rows <= 0) return;
-    moe_cpu_merge_kernel<<<rows * k, kMergeThreads, 0, (cudaStream_t) stream>>>(ids, blobs, cpu, output, tally, bell, seq);
+    moe_cpu_merge_kernel<<<rows * k, kMergeThreads, 0, (hipStream_t) stream>>>(ids, blobs, cpu, output, tally, bell, seq);
     check("moe_cpu_merge");
 }
 
@@ -714,20 +716,20 @@ __global__ void __launch_bounds__(256) l2_fill_kernel(const uint4* __restrict__ 
 
 void l2_fill(const void* p, uint64_t bytes, int blocks, uint32_t* sink, void* stream) {
     if (bytes == 0 || bytes % 16 || blocks <= 0) throw std::runtime_error("inkling2 l2_fill: bytes or blocks");
-    l2_fill_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((const uint4*) p, bytes / 16, sink);
+    l2_fill_kernel<<<blocks, 256, 0, (hipStream_t) stream>>>((const uint4*) p, bytes / 16, sink);
     check("l2_fill");
 }
 
 void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64_t bytes, void* stream) {
     if (bytes == 0 || bytes % 16) throw std::runtime_error("inkling2 expert_read_ahead: bytes");
-    expert_read_ahead_kernel<<<kAheadBlocks, 32, 0, (cudaStream_t) stream>>>(blobs, n, bytes);
+    expert_read_ahead_kernel<<<kAheadBlocks, 32, 0, (hipStream_t) stream>>>(blobs, n, bytes);
     check("expert_read_ahead");
 }
 
 void expert_prefetch(const int32_t* ids, int n, const unsigned long long* blobs, uint64_t bytes, uint32_t* sink, void* stream) {
     if (n <= 0) return;
     if (n > kPrefetchMax || bytes == 0 || bytes % 16) throw std::runtime_error("inkling2 expert_prefetch: experts or bytes");
-    expert_prefetch_kernel<<<kPrefetchBlocks, kPrefetchThreads, 0, (cudaStream_t) stream>>>(ids, n, blobs, bytes, sink);
+    expert_prefetch_kernel<<<kPrefetchBlocks, kPrefetchThreads, 0, (hipStream_t) stream>>>(ids, n, blobs, bytes, sink);
     check("expert_prefetch");
 }
 
@@ -788,7 +790,7 @@ router_select_plan_kernel(const float* __restrict__ logits, const float* __restr
     int sv = c;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int tv = __shfl_up_sync(0xffffffffu, sv, o);
+        const int tv = w32_shfl_up(0xffffffffu, sv, o);
         if (lane >= o) sv += tv;
     }
     if (lane == 31) wsum[w][0] = sv;
@@ -890,9 +892,9 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
             }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                const float os = __shfl_xor_sync(0xffffffffu, bs, o);
+                const float ov = w32_shfl_xor(0xffffffffu, bv, o);
+                const int oi = w32_shfl_xor(0xffffffffu, bi, o);
+                const float os = w32_shfl_xor(0xffffffffu, bs, o);
                 if (ov > bv || (ov == bv && oi < bi)) {
                     bv = ov;
                     bi = oi;
@@ -908,7 +910,7 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
                 if (bi == lane + 32 * j) taken |= 1u << j;
         }
         float sum = 0.f;
-        for (int rank = 0; rank < k; ++rank) sum += __shfl_sync(0xffffffffu, sel_s, rank);
+        for (int rank = 0; rank < k; ++rank) sum += w32_shfl(0xffffffffu, sel_s, rank);
         if (lane < k) {
             const int i = r * k + lane;
             ids[i] = sel_id;
@@ -924,7 +926,7 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
         int s = c, used = c > 0;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int t = __shfl_up_sync(0xffffffffu, s, o), u = __shfl_up_sync(0xffffffffu, used, o);
+            const int t = w32_shfl_up(0xffffffffu, s, o), u = w32_shfl_up(0xffffffffu, used, o);
             if (lane >= o) {
                 s += t;
                 used += u;
@@ -942,7 +944,7 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
         int s = c, used = c > 0;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int t = __shfl_up_sync(0xffffffffu, s, o), u = __shfl_up_sync(0xffffffffu, used, o);
+            const int t = w32_shfl_up(0xffffffffu, s, o), u = w32_shfl_up(0xffffffffu, used, o);
             if (lane >= o) {
                 s += t;
                 used += u;
@@ -985,10 +987,10 @@ void router_select_plan(const float* logits, const float* bias, int rows, int k,
     if (n_expert != 128 || rows * k > kMaxPairs || k > 16)
         throw std::runtime_error("inkling2 router_select_plan: unsupported geometry");
     if (rows == 1) {
-        bk::launch_pdl(router_select_plan_kernel, dim3(1), dim3(128), 0, (cudaStream_t) stream, logits, bias, k,
+        bk::launch_pdl(router_select_plan_kernel, dim3(1), dim3(128), 0, (hipStream_t) stream, logits, bias, k,
                        weight_scale, ids, weights, blobs, ptr, start, n_groups, dst, tok, tally, rec_blobs, rec_n);
     } else {
-        bk::launch_pdl(router_select_plan_multi_kernel, dim3(1), dim3(256), 0, (cudaStream_t) stream, logits, bias, rows, k,
+        bk::launch_pdl(router_select_plan_multi_kernel, dim3(1), dim3(256), 0, (hipStream_t) stream, logits, bias, rows, k,
                        weight_scale, ids, weights, blobs, ptr, start, n_groups, dst, tok, tally, rec_blobs, rec_n);
     }
     check("router_select_plan");
@@ -996,13 +998,13 @@ void router_select_plan(const float* logits, const float* bias, int rows, int k,
 
 void moe_combine(const float* out, const float* w, int rows, int k, float* y, void* stream, const int32_t* ids) {
     if (rows <= 0) return;
-    moe_combine_kernel<<<dim3((kWidth + 255) / 256, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(out, w, k, y, ids);
+    moe_combine_kernel<<<dim3((kWidth + 255) / 256, (unsigned) rows), 256, 0, (hipStream_t) stream>>>(out, w, k, y, ids);
     check("moe_combine");
 }
 
 void softcap(float* x, int rows, int n, int64_t ld, float cap, void* stream) {
     if (rows <= 0 || n <= 0 || cap <= 0.f) return;
-    bk::launch_pdl(softcap_kernel, dim3(256, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, x, n, ld, cap);
+    bk::launch_pdl(softcap_kernel, dim3(256, (unsigned) rows), dim3(256), 0, (hipStream_t) stream, x, n, ld, cap);
     check("softcap");
 }
 

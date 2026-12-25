@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // SPDX-License-Identifier: MIT
 // The MMQ kernel: quantized weights times q8_1 activations on int8 tensor cores, grouped by expert (stream-k work
 // partitioning), for the formats Basalt uses.
@@ -828,7 +829,8 @@ static void mul_mat_q_raise_smem(const int nbytes_shared) {
 }
 
 template <ggml_type type, int J, bool fallback>
-static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_args & args, hipStream_t stream) {
+    BASALT_GFX906_STUB("mmq mul_mat_q (int8 tensor-core mma/ldmatrix)");   // HIP port M0
     const int id = ggml_cuda_get_device();
     const int nsm = ggml_cuda_info().devices[id].nsm;
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
@@ -904,7 +906,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
         return;
     }
 
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(hipGetLastError());
     mul_mat_q_stream_k_fixup<type, J, fallback><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
         (args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
          args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,
@@ -912,7 +914,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 }
 
 template <ggml_type type, int J, bool fallback>
-static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, hipStream_t stream) {
     // A tile size without a config (half of them) has no kernel and no launch code: mul_mat_q_switch_J never picks it.
     if constexpr (ggml_cuda_mmq_get_config(type, J, fallback).type == GGML_TYPE_COUNT) {
         GGML_ABORT("mul_mat_q: no config for J=%d", J);
@@ -922,7 +924,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 }
 
 template <ggml_type type, bool fallback>
-void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, hipStream_t stream) {
     const int    id    = ggml_cuda_get_device();
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
 
@@ -1004,7 +1006,7 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
 }
 
 template <ggml_type type>
-void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, hipStream_t stream) {
     if (args.nrows_x % 128 == 0) {
         constexpr bool fallback = false;
         mul_mat_q_switch_J<type, fallback>(ctx, args, stream);
@@ -1042,7 +1044,7 @@ void mul_mat_q_load(int64_t nrows_x) {
 
 // explicit instantiations live in instances/
 #define MMQ_INSTANCES(prefix, type) \
-    prefix template void mul_mat_q_case<type>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream); \
+    prefix template void mul_mat_q_case<type>(ggml_backend_cuda_context & ctx, const mmq_args & args, hipStream_t stream); \
     prefix template void mul_mat_q_load<type>(int64_t nrows_x)
 #define DECL_MMQ_CASE(type) MMQ_INSTANCES(, type)
 

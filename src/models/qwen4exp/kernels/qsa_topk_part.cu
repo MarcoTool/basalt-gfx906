@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/qsa_topk_part.cu - see include/basalt/models/qwen4exp/kernels/qsa_select.hpp
 // (qsa_block_topk_part).
 //
@@ -14,8 +15,8 @@
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/log.hpp"
 
-#include <cub/block/block_scan.cuh>
-#include <cuda_runtime.h>
+#include <hipcub/hipcub.hpp>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -30,7 +31,7 @@ constexpr int KMAX = 513;          // blocks kept: 512 complete ones and the one
 constexpr int RB = 4;              // cells a block
 constexpr int FAN = 16;            // candidate lists a merge reads
 
-using Scan = cub::BlockScan<int, PT>;
+using Scan = hipcub::BlockScan<int, PT>;
 
 __device__ __forceinline__ uint32_t order_bits(float s) {
     const float v = s + 0.0f;
@@ -94,8 +95,8 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
 #pragma unroll
     for (int j = 0; j < Items; ++j)
         if (keys[j]) difference |= keys[j] ^ anchor;
-    const unsigned low = __reduce_or_sync(0xffffffffu, (unsigned) difference);
-    const unsigned high = __reduce_or_sync(0xffffffffu, (unsigned) (difference >> 32));
+    const unsigned low = w32_reduce_or(0xffffffffu, (unsigned) difference);
+    const unsigned high = w32_reduce_or(0xffffffffu, (unsigned) (difference >> 32));
     __syncthreads();
     if (tid % 32 == 0) {
         s.temp.differences[tid / 32] = low;
@@ -103,8 +104,8 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
     }
     __syncthreads();
     if (tid < 32) {
-        const unsigned lo = __reduce_or_sync(0xffffffffu, tid < 8 ? s.temp.differences[tid] : 0u);
-        const unsigned hi = __reduce_or_sync(0xffffffffu, tid < 8 ? s.temp.differences[8 + tid] : 0u);
+        const unsigned lo = w32_reduce_or(0xffffffffu, tid < 8 ? s.temp.differences[tid] : 0u);
+        const unsigned hi = w32_reduce_or(0xffffffffu, tid < 8 ? s.temp.differences[8 + tid] : 0u);
         if (tid == 0) {
             s.shift = ((hi ? 63 - __clz(hi) : 31 - __clz(lo)) / Bits) * Bits;
             s.mask = s.shift >= 64 - Bits ? 0 : (~uint64_t(0) << (s.shift + Bits));
@@ -168,11 +169,11 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Stor
     unsigned highest = 0;
 #pragma unroll
     for (int j = 0; j < Items; ++j) highest = max(highest, (unsigned) (keys[j] >> 32));
-    highest = __reduce_max_sync(~0u, highest);
+    highest = w32_reduce_max(~0u, highest);
     if (lane == 0) s.temp.differences[tid / 32] = highest;
     __syncthreads();
     if (tid < 32) {
-        highest = __reduce_max_sync(~0u, tid < 8 ? s.temp.differences[tid] : 0u);
+        highest = w32_reduce_max(~0u, tid < 8 ? s.temp.differences[tid] : 0u);
         if (tid == 0) s.anchor = highest > (4u << 23) ? highest - (4u << 23) : 0u;
     }
     __syncthreads();
@@ -401,7 +402,7 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
     int64_t sub = per_q ? (int64_t) (scratch ? scratch_bytes / per_q : 0) : nq;
     if (sub > 0x7fffffff / parts) sub = 0x7fffffff / parts;   // a launch's CTAs
     if (sub < 1) return false;
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     uint64_t* cand = (uint64_t*) scratch;
     for (int64_t q0 = 0; q0 < nq; q0 += sub) {
         const int64_t n = nq - q0 < sub ? nq - q0 : sub;
@@ -421,9 +422,9 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
         else
             merge_kernel<kItemsFan, true><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts, (int) stride, 1, cand, ids0);
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "qsa_block_topk_part: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "qsa_block_topk_part: %s", hipGetErrorString(e));
         std::exit(1);
     }
     return true;

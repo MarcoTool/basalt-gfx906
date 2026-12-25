@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/ernie55/kernels/kernels_parity.cpp - GPU parity tests for all ERNIE-5.5-Flash CUDA kernels
 // against FP64 CPU references:
 //   1. mHC mixes (1 / (sqrt(mean) + rms_eps)), pre, post (destination-first comb[d,s]), contract
@@ -16,10 +17,10 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/row_norm.hpp"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#include <cublas_v2.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
 
 #include <algorithm>
 #include <cmath>
@@ -37,9 +38,9 @@ using namespace basalt::models::ernie55;
 
 #define CUDA_CHECK(expr)                                                                                 \
     do {                                                                                                 \
-        cudaError_t _e = (expr);                                                                         \
-        if (_e != cudaSuccess) {                                                                         \
-            std::fprintf(stderr, "CUDA error %s at %s:%d\n", cudaGetErrorString(_e), __FILE__, __LINE__); \
+        hipError_t _e = (expr);                                                                         \
+        if (_e != hipSuccess) {                                                                         \
+            std::fprintf(stderr, "CUDA error %s at %s:%d\n", hipGetErrorString(_e), __FILE__, __LINE__); \
             std::exit(2);                                                                                \
         }                                                                                                \
     } while (0)
@@ -49,20 +50,20 @@ struct DevBuf {
     T* ptr = nullptr;
     size_t count = 0;
     explicit DevBuf(size_t n = 0) : count(n) {
-        if (n) CUDA_CHECK(cudaMalloc(&ptr, n * sizeof(T)));
+        if (n) CUDA_CHECK(hipMalloc(&ptr, n * sizeof(T)));
     }
     ~DevBuf() {
-        if (ptr) cudaFree(ptr);
+        if (ptr) hipFree(ptr);
     }
     DevBuf(const DevBuf&) = delete;
     DevBuf& operator=(const DevBuf&) = delete;
-    void upload(const T* src, size_t n) { CUDA_CHECK(cudaMemcpy(ptr, src, n * sizeof(T), cudaMemcpyHostToDevice)); }
+    void upload(const T* src, size_t n) { CUDA_CHECK(hipMemcpy(ptr, src, n * sizeof(T), hipMemcpyHostToDevice)); }
     void upload(const std::vector<T>& v) { upload(v.data(), v.size()); }
     void download(std::vector<T>& dst) const {
-        CUDA_CHECK(cudaMemcpy(dst.data(), ptr, dst.size() * sizeof(T), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(hipMemcpy(dst.data(), ptr, dst.size() * sizeof(T), hipMemcpyDeviceToHost));
     }
     void zero() {
-        if (count) CUDA_CHECK(cudaMemset(ptr, 0, count * sizeof(T)));
+        if (count) CUDA_CHECK(hipMemset(ptr, 0, count * sizeof(T)));
     }
 };
 
@@ -220,7 +221,7 @@ void test_mhc() {
     mhc_mixes(dx.ptr, dfn.ptr, dsc.ptr, dbs.ptr, T, H, rms_eps, hc_eps, sink_iters, dws.ptr, dcoef.ptr, nullptr);
     mhc_pre(dx.ptr, dcoef.ptr, kHcCoef, T, H, dpre.ptr, nullptr);
     mhc_post(df.ptr, dx.ptr, dcoef.ptr, kHcCoef, T, H, dpost.ptr, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
 
     std::vector<float> hcoef(ref_coef.size()), hpre(ref_pre.size()), hpost(ref_post.size());
     dcoef.download(hcoef); dpre.download(hpre); dpost.download(hpost);
@@ -252,7 +253,7 @@ void test_mhc() {
     DevBuf<float> dhfn(hfn.size()), dhsc(1), dhbs(4), dcoef4((size_t) T * 4), dcon((size_t) T * H);
     dhfn.upload(hfn); dhsc.upload(hsc); dhbs.upload(hbs);
     mhc_contract(dx.ptr, dhfn.ptr, dhsc.ptr, dhbs.ptr, T, H, rms_eps, hc_eps, dws.ptr, dcoef4.ptr, dcon.ptr, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     std::vector<float> hcon(ref_con.size());
     dcon.download(hcon);
     check_tol("mhc_contract", max_abs_err(hcon, ref_con), 1e-5);
@@ -279,7 +280,7 @@ void test_elementwise_and_router() {
     DevBuf<float> dlog(logits.size()), dr(4), dts(4);
     dlog.upload(logits); dr.upload(ranges); dts.upload(ts);
     multimax_f32(dlog.ptr, dr.ptr, dts.ptr, T, V, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     std::vector<float> hlog(logits.size());
     dlog.download(hlog);
     check_tol("multimax_f32", max_abs_err(hlog, ref_mm), 1e-4);
@@ -298,7 +299,7 @@ void test_elementwise_and_router() {
     DevBuf<float> dg(gate.size()), du(up.size()), do_situ(gate.size());
     dg.upload(gate); du.upload(up);
     situ_glu_f32(dg.ptr, du.ptr, T, FF, 4.0f, 25.0f, do_situ.ptr, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     std::vector<float> hsitu(gate.size());
     do_situ.download(hsitu);
     check_tol("situ_glu_f32 (4.0 / 25.0)", max_abs_err(hsitu, ref_situ), 1e-4);
@@ -328,7 +329,7 @@ void test_elementwise_and_router() {
     DevBuf<int32_t> dri((size_t) T * K);
     drl.upload(rlog); drb.upload(rbias); drs.upload(rscale);
     split_sigmoid_route(drl.ptr, drb.ptr, drs.ptr, T, E, K, true, dri.ptr, drw.ptr, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     std::vector<int32_t> hri(ref_ids.size());
     std::vector<float> hrw(ref_w.size());
     dri.download(hri); drw.download(hrw);
@@ -354,7 +355,7 @@ void test_elementwise_and_router() {
     dvin.upload(vin); dvmix.upload(vmix); dgvec.upload(gvec);
     vha_postmix_f32(dvin.ptr, dvmix.ptr, T, NH, HD, dvout.ptr, nullptr);
     sigmoid_gate_mul_f32(dvout.ptr, dgvec.ptr, (int64_t) vin.size(), nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     std::vector<float> hvout(vin.size());
     dvout.download(hvout);
     check_tol("vha_postmix + sigmoid_gate_mul", max_abs_err(hvout, ref_vha), 1e-5);
@@ -377,7 +378,7 @@ void test_elementwise_and_router() {
     DevBuf<float> dlnx(lnx.size()), dlnw(D), dlnb(D), dlno(lnx.size());
     dlnx.upload(lnx); dlnw.upload(lnw); dlnb.upload(lnb);
     layernorm_f32(dlnx.ptr, dlnw.ptr, dlnb.ptr, T, D, 1e-6f, dlno.ptr, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     std::vector<float> hlno(lnx.size());
     dlno.download(hlno);
     check_tol("layernorm_f32", max_abs_err(hlno, ref_ln), 1e-5);
@@ -400,12 +401,12 @@ void test_elementwise_and_router() {
         for (int i = 0; i < D; ++i) ref_had[t * D + i] = v[i] * inv_sqrt128;
     }
     hadamard_128_f32(dlnx.ptr, T, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     std::vector<float> hhad(lnx.size());
     dlnx.download(hhad);
     check_tol("hadamard_128_f32 (Sylvester)", max_abs_err(hhad, ref_had), 1e-5);
     hadamard_128_f32(dlnx.ptr, T, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     dlnx.download(hhad);
     std::vector<double> lnx_d(lnx.begin(), lnx.end());
     check_tol("hadamard_128_f32 (involution H^2=I)", max_abs_err(hhad, lnx_d), 1e-5);
@@ -532,7 +533,7 @@ void test_hca() {
     hca_attention(dq.ptr + (size_t) t_last * NH * HD, dcomp.ptr, dwin.ptr, nullptr, dsink.ptr, dpos_last.ptr,
                   1, NH, HD, win, ratio, false, dout.ptr, nullptr);
     hca_inv_rope(dout.ptr, dpos_last.ptr, 1, NH, HD, rt, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
 
     std::vector<float> hout(ref_out.size());
     dout.download(hout);
@@ -543,7 +544,7 @@ void test_hca() {
     hca_attention_split(dq.ptr + (size_t) t_last * NH * HD, dcomp.ptr, dwin.ptr, nullptr, dsink.ptr, dpos_last.ptr, 1,
                         NH, win, ratio, false, dout2.ptr, dpart.ptr, nullptr, 0);
     hca_inv_rope(dout2.ptr, dpos_last.ptr, 1, NH, HD, rt, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     std::vector<float> hout2(ref_out.size());
     dout2.download(hout2);
     check_tol("hca_attention_split", rel_l2_err(hout2, ref_out), 2e-3);
@@ -578,7 +579,7 @@ void test_mla_dsa() {
                         didx_k.ptr, false, nullptr);
     dsa_indexer_topk_merge(diq.ptr, diw.ptr, didx_k.ptr, dpos.ptr, N, idx_h, idx_d, top_k, win, false,
                            dsel.ptr, nullptr, dscores.ptr, N);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
 
     // Download transformed iq, ik and verify top-K for last token t = N - 1 against CPU scoring
     std::vector<float> hiq(iq.size()), hik(ik.size());
@@ -629,7 +630,7 @@ void test_mla_dsa() {
     dsa_mla_attention(dqm.ptr + (size_t) t * NH * (qk_nope + qk_rope), dkv_cache.ptr, dkvb.ptr, dsink.ptr,
                       dsel.ptr + (size_t) t * width, 1, NH, qk_nope, qk_rope, kv_lora, v_dim, width, false,
                       dmo.ptr, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
 
     // Download post-RoPE q and FP16 kv_cache to compare attention math directly
     std::vector<float> hqm(q_mla.size()), hmo((size_t) NH * v_dim);
@@ -729,7 +730,7 @@ void test_dsa_split() {
                           da.ptr, nullptr);
         const bool ok = dsa_mla_attention_split(dq.ptr, dcache.ptr, dkvb.ptr, dsink.ptr, dsel.ptr, dpos.ptr, rows, NH, nope,
                                                 rope, lora, vd, width, true, db.ptr, dpart.ptr, dql.ptr, nullptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(hipDeviceSynchronize());
         std::vector<float> ha((size_t) RW * NH * vd), hb((size_t) RW * NH * vd);
         da.download(ha);
         db.download(hb);
@@ -748,8 +749,8 @@ void test_dsa_split() {
 template <typename T>
 bool same_bits(const DevBuf<T>& a, const DevBuf<T>& b, size_t n) {
     std::vector<T> ha(n), hb(n);
-    CUDA_CHECK(cudaMemcpy(ha.data(), a.ptr, n * sizeof(T), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(hb.data(), b.ptr, n * sizeof(T), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(hipMemcpy(ha.data(), a.ptr, n * sizeof(T), hipMemcpyDeviceToHost));
+    CUDA_CHECK(hipMemcpy(hb.data(), b.ptr, n * sizeof(T), hipMemcpyDeviceToHost));
     return std::memcmp(ha.data(), hb.data(), n * sizeof(T)) == 0;
 }
 
@@ -761,8 +762,8 @@ void check_bits(const char* name, bool ok) {
 void test_fused() {
     namespace bk = basalt::kernels;
     {   // many values: the quantization's division is native_mmvq.cu's fast-math one
-        cudaStream_t st = nullptr;
-        CUDA_CHECK(cudaStreamCreate(&st));
+        hipStream_t st = nullptr;
+        CUDA_CHECK(hipStreamCreate(&st));
         const int T = 8, cols = 8192;
         bool ok = true;
         for (uint32_t seed = 0; seed < 40 && ok; ++seed) {
@@ -774,7 +775,7 @@ void test_fused() {
             bk::rms_norm_rows(dv.ptr, dl.ptr, T, cols, 1e-6f, nrm.ptr, st);
             bk::native_quantize_q8_1(nrm.ptr, qa.ptr, cols, T, st);
             rms_norm_q8(dv.ptr, dl.ptr, T, cols, 1e-6f, nullptr, qb.ptr, st);
-            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(hipStreamSynchronize(st));
             ok = same_bits(qa, qb, qn);
         }
         check_bits("rms_norm_q8 (40 x 8 rows of 8192)", ok);
@@ -791,7 +792,7 @@ void test_fused() {
                 DevBuf<int32_t> di((size_t) R * K);
                 dl.upload(lg); db.upload(bias); ds.upload(sc);
                 split_sigmoid_route(dl.ptr, db.ptr, ds.ptr, R, E, K, true, di.ptr, dw.ptr, st);
-                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(hipStreamSynchronize(st));
                 std::vector<int32_t> hi((size_t) R * K);
                 di.download(hi);
                 for (int r = 0; r < R && ok3; ++r) {
@@ -833,12 +834,12 @@ void test_fused() {
                     bk::native_quantize_q8_1(o3.ptr + (size_t) c0 * gin, qa.ptr + (size_t) c0 * bk::native_q8_1_bytes(gin, 1), gin,
                                              std::min(8, G * T - c0), st);
                 hca_post_rope_q8(din.ptr, dmix.ptr, dpos.ptr, T, NH, HD, hpg, rt, qb.ptr, st);
-                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(hipStreamSynchronize(st));
                 ok2 = same_bits(qa, qb, qn);
             }
             check_bits("hca_post_rope_q8 (24 x 8 rows)", ok2);
         }
-        CUDA_CHECK(cudaStreamDestroy(st));
+        CUDA_CHECK(hipStreamDestroy(st));
     }
     const int H = 4096, flat = kHcMult * H;
     const float rms_eps = 1e-6f, hc_eps = 1e-6f;
@@ -857,8 +858,8 @@ void test_fused() {
         DevBuf<uint8_t> q_a(qb), q_b(qb);
         DevBuf<unsigned> cnt(8);
         cnt.zero();
-        cudaStream_t st = nullptr;
-        CUDA_CHECK(cudaStreamCreate(&st));
+        hipStream_t st = nullptr;
+        CUDA_CHECK(hipStreamCreate(&st));
         mhc_mixes(dx.ptr, dfn.ptr, dsc.ptr, dbs.ptr, T, H, rms_eps, hc_eps, 20, ws.ptr, coef_a.ptr, st);
         mhc_pre(dx.ptr, coef_a.ptr, kHcCoef, T, H, xin.ptr, st);
         bk::rms_norm_rows(xin.ptr, dnw.ptr, T, H, rms_eps, xn_a.ptr, st);
@@ -866,7 +867,7 @@ void test_fused() {
         for (int rep = 0; rep < 2; ++rep)   // twice: the counters are left zeroed
             mhc_pre_norm(dx.ptr, dfn.ptr, dsc.ptr, dbs.ptr, T, H, rms_eps, hc_eps, 20, dnw.ptr, rms_eps, ws.ptr, cnt.ptr,
                          coef_b.ptr, xn_b.ptr, q_b.ptr, st);
-        CUDA_CHECK(cudaStreamSynchronize(st));
+        CUDA_CHECK(hipStreamSynchronize(st));
         std::snprintf(name, sizeof name, "mhc_pre_norm coef+x_norm+q8 (T=%d)", T);
         check_bits(name, same_bits(coef_a, coef_b, coef_a.count) && same_bits(xn_a, xn_b, xn_a.count) &&
                              same_bits(q_a, q_b, qb));
@@ -878,7 +879,7 @@ void test_fused() {
         mhc_post(df.ptr, dx.ptr, coef_a.ptr, kHcCoef, T, H, out_b.ptr, st, df2.ptr);
         add_f32(df.ptr, df2.ptr, (int64_t) T * H, st);
         mhc_post(df.ptr, dx.ptr, coef_a.ptr, kHcCoef, T, H, out_a.ptr, st);
-        CUDA_CHECK(cudaStreamSynchronize(st));
+        CUDA_CHECK(hipStreamSynchronize(st));
         std::snprintf(name, sizeof name, "mhc_post with f2 (T=%d)", T);
         check_bits(name, same_bits(out_a, out_b, out_a.count));
 
@@ -899,7 +900,7 @@ void test_fused() {
             bk::rms_norm_rows(sum.ptr, dl.ptr, T, cols, rms_eps, nrm.ptr, st);
             bk::native_quantize_q8_1(nrm.ptr, qc.ptr, cols, T, st);
             rms_norm_q8(dv.ptr, dl.ptr, T, cols, rms_eps, nullptr, qd.ptr, st, dw.ptr, K);
-            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(hipStreamSynchronize(st));
             std::snprintf(name, sizeof name, "rms_norm_q8 (T=%d, %d cols)", T, cols);
             check_bits(name, same_bits(qa, qb2, qn));
             std::snprintf(name, sizeof name, "rms_norm_q8 weighted sum (T=%d, %d cols)", T, cols);
@@ -912,7 +913,7 @@ void test_fused() {
             drp.upload(rp.data(), rp.size());
             DevBuf<uint8_t> qe(qn);
             rms_norm_q8_ptrs(drp.ptr, dl.ptr, T, cols, rms_eps, nullptr, qe.ptr, st, dw.ptr, K);
-            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(hipStreamSynchronize(st));
             std::snprintf(name, sizeof name, "rms_norm_q8_ptrs weighted sum (T=%d, %d cols)", T, cols);
             check_bits(name, same_bits(qd, qe, qn));
         }
@@ -935,7 +936,7 @@ void test_fused() {
             drp.upload(rp.data(), rp.size());
             DevBuf<uint8_t> qe(qn);
             rms_norm_q8_ptrs(drp.ptr, dl.ptr, T, cols, rms_eps, nullptr, qe.ptr, st, dw.ptr, K);
-            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(hipStreamSynchronize(st));
             std::snprintf(name, sizeof name, "rms_norm_q8_ptrs (T=%d, %d cols, top_k=%d)", T, cols, K);
             check_bits(name, same_bits(qd, qe, qn) && same_bits(qc, qe, qn));
         }
@@ -951,7 +952,7 @@ void test_fused() {
             situ_glu_f32(dg.ptr, du.ptr, T, F, 4.0f, 25.0f, hh.ptr, st);
             bk::native_quantize_q8_1(hh.ptr, qa.ptr, F, T, st);
             situ_glu_q8(dg.ptr, du.ptr, T, F, 4.0f, 25.0f, qb2.ptr, st);
-            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(hipStreamSynchronize(st));
             std::snprintf(name, sizeof name, "situ_glu_q8 (T=%d)", T);
             check_bits(name, same_bits(qa, qb2, qn));
         }
@@ -965,11 +966,11 @@ void test_fused() {
             const size_t qn = bk::native_q8_1_bytes(G * gout, T);
             DevBuf<uint8_t> qa(qn), qb2(qn);
             if (G > 1) hca_groups_merge_f32(ds.ptr, T, G, gout, z.ptr, st);
-            else CUDA_CHECK(cudaMemcpyAsync(z.ptr, ds.ptr, src.size() * sizeof(float), cudaMemcpyDeviceToDevice, st));
+            else CUDA_CHECK(hipMemcpyAsync(z.ptr, ds.ptr, src.size() * sizeof(float), hipMemcpyDeviceToDevice, st));
             sigmoid_gate_mul_f32(z.ptr, dg.ptr, (int64_t) T * G * gout, st);
             bk::native_quantize_q8_1(z.ptr, qa.ptr, G * gout, T, st);
             merge_gate_q8(ds.ptr, dg.ptr, T, G, gout, qb2.ptr, st);
-            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(hipStreamSynchronize(st));
             std::snprintf(name, sizeof name, "merge_gate_q8 (T=%d, %d groups)", T, G);
             check_bits(name, same_bits(qa, qb2, qn));
         }
@@ -994,7 +995,7 @@ void test_fused() {
                 bk::native_quantize_q8_1(o3.ptr + (size_t) c0 * gin, qa.ptr + (size_t) c0 * bk::native_q8_1_bytes(gin, 1), gin,
                                          std::min(8, G * T - c0), st);
             hca_post_rope_q8(din.ptr, dmix.ptr, dpos.ptr, T, NH, HD, hpg, rt, qb2.ptr, st);
-            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(hipStreamSynchronize(st));
             std::snprintf(name, sizeof name, "hca_post_rope_q8 (T=%d)", T);
             check_bits(name, same_bits(qa, qb2, qn));
 
@@ -1011,7 +1012,7 @@ void test_fused() {
                 hca_kv_norm_rope(kva.ptr, dkvw.ptr, dpos.ptr, T, HD, rms_eps, rt, kva.ptr, st);
                 hca_win_commit(kva.ptr, dpos.ptr, T, HD, win, wa.ptr, fp8, st, cap);
                 hca_qkv_rope_commit(qb1.ptr, kvb.ptr, dkvw.ptr, dpos.ptr, T, NH, HD, rms_eps, rt, kvb.ptr, cap, wb.ptr, fp8, st);
-                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(hipStreamSynchronize(st));
                 std::snprintf(name, sizeof name, "hca_qkv_rope_commit (T=%d, %s)", T, fp8 ? "fp8" : "f16");
                 const bool sq = same_bits(qa1, qb1, q.size()), sk = same_bits(kva, kvb, kv.size()), sw = same_bits(wa, wb, cap * row);
                 if (!sq || !sk || !sw) std::printf("  q %d kv %d window %d\n", (int) sq, (int) sk, (int) sw);
@@ -1025,7 +1026,7 @@ void test_fused() {
                 check_bits(name, sq && sk && sw);
             }
         }
-        CUDA_CHECK(cudaStreamDestroy(st));
+        CUDA_CHECK(hipStreamDestroy(st));
     }
 }
 
@@ -1061,7 +1062,7 @@ void test_prefill_fast_kernels() {
                       false, dout_ref.ptr, nullptr);
     dequant_q8_0_to_f16(dkvb.ptr, dkvb_f16.ptr, (int64_t) kvb_f.size() / 32, nullptr);
     dsa_pack_q_nope_f16(dq.ptr, dqn_f16.ptr, N, NH, qk_nope, qk_rope, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
 
     std::vector<uint16_t> hkvb16(kvb_f.size()), hqn16((size_t) NH * N * qk_nope);
     dkvb_f16.download(hkvb16);
@@ -1084,7 +1085,7 @@ void test_prefill_fast_kernels() {
     dqlat.upload(hqlat);
     dsa_mla_attention_preabsorbed(dqlat.ptr, dq.ptr, dkv_c.ptr, dsink.ptr, dsel.ptr, N, NH, qk_nope, qk_rope, kv_lora,
                                   sel_w, false, dolat_f16.ptr, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
 
     std::vector<uint16_t> holat16((size_t) NH * N * kv_lora);
     std::vector<float> href_out((size_t) N * NH * v_dim);
@@ -1119,7 +1120,7 @@ void test_prefill_fast_kernels() {
                           v_dim, sel_w, true, dout_fp8_ref.ptr, nullptr);
         dsa_mla_attention_preabsorbed(dqlat.ptr, dq_fp8.ptr, dkv_fp8.ptr, dsink.ptr, dsel.ptr, N, NH, qk_nope, qk_rope,
                                       kv_lora, sel_w, true, dolat_fp8.ptr, nullptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(hipDeviceSynchronize());
         std::vector<uint16_t> holat_fp8((size_t) NH * N * kv_lora);
         std::vector<float> href_fp8((size_t) N * NH * v_dim), hgot_fp8((size_t) N * NH * v_dim, 0.0f);
         dolat_fp8.download(holat_fp8);
@@ -1154,7 +1155,7 @@ void test_prefill_fast_kernels() {
         drw.upload(rw_bf16);
         bf16_widen_f32(drw.ptr, drw_wide.ptr, (int64_t) rw_f.size(), nullptr);
         basalt::kernels::bf16_gemv_fp32_mmvf_cols(drx.ptr, drw.ptr, dry_dec.ptr, RH, RN, RT, nullptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(hipDeviceSynchronize());
         std::vector<float> hw_wide(rw_f.size()), hy_dec((size_t) RT * RN);
         drw_wide.download(hw_wide);
         dry_dec.download(hy_dec);
@@ -1180,7 +1181,7 @@ void test_prefill_fast_kernels() {
     dvin.upload(hgot_out); dvhm.upload(hgot_hm); dvmix.upload(vha_mix);
     vha_postmix_f32(dvin.ptr, dvmix.ptr, N, NH, v_dim, dv1.ptr, nullptr, false);
     vha_postmix_f32(dvhm.ptr, dvmix.ptr, N, NH, v_dim, dv2.ptr, nullptr, true);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     std::vector<float> hv1(hgot_out.size()), hv2(hgot_out.size());
     dv1.download(hv1); dv2.download(hv2);
     std::vector<double> hv1d(hv1.begin(), hv1.end());
@@ -1200,18 +1201,18 @@ void test_prefill_fast_kernels() {
     const size_t comp_bytes = 4 * (size_t) hd * 2;
     DevBuf<uint8_t> cc1(comp_bytes), cc2(comp_bytes);
     dckv.upload(ckv); dcsc.upload(csc); dape.upload(ape); dcnw.upload(cnw); dp2.upload(hpos);
-    CUDA_CHECK(cudaMemset(skv1.ptr, 0, (size_t) ratio * hd * sizeof(float)));
-    CUDA_CHECK(cudaMemset(ssc1.ptr, 0, (size_t) ratio * hd * sizeof(float)));
-    CUDA_CHECK(cudaMemset(skv2.ptr, 0, (size_t) ratio * hd * sizeof(float)));
-    CUDA_CHECK(cudaMemset(ssc2.ptr, 0, (size_t) ratio * hd * sizeof(float)));
-    CUDA_CHECK(cudaMemset(cc1.ptr, 0, comp_bytes));
-    CUDA_CHECK(cudaMemset(cc2.ptr, 0, comp_bytes));
+    CUDA_CHECK(hipMemset(skv1.ptr, 0, (size_t) ratio * hd * sizeof(float)));
+    CUDA_CHECK(hipMemset(ssc1.ptr, 0, (size_t) ratio * hd * sizeof(float)));
+    CUDA_CHECK(hipMemset(skv2.ptr, 0, (size_t) ratio * hd * sizeof(float)));
+    CUDA_CHECK(hipMemset(ssc2.ptr, 0, (size_t) ratio * hd * sizeof(float)));
+    CUDA_CHECK(hipMemset(cc1.ptr, 0, comp_bytes));
+    CUDA_CHECK(hipMemset(cc2.ptr, 0, comp_bytes));
     const RopeTable hrt = rope_table_yarn(160000.0f, 16.0f, 32.0f, 1.0f, 65536);
     hca_compress(dckv.ptr, dcsc.ptr, dape.ptr, dcnw.ptr, dp2.ptr, T, ratio, hd, 1e-6f, hrt, skv1.ptr, ssc1.ptr,
                  cc1.ptr, false, nullptr, -1);
     hca_compress(dckv.ptr, dcsc.ptr, dape.ptr, dcnw.ptr, dp2.ptr, T, ratio, hd, 1e-6f, hrt, skv2.ptr, ssc2.ptr,
                  cc2.ptr, false, nullptr, p0);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     std::vector<uint8_t> hcc1(comp_bytes), hcc2(comp_bytes);
     cc1.download(hcc1); cc2.download(hcc2);
     check_tol("hca_compress parallel vs sequential", std::memcmp(hcc1.data(), hcc2.data(), comp_bytes) == 0 ? 0.0 : 1.0,
@@ -1241,12 +1242,12 @@ void test_prefill_fast_kernels() {
         diq.download(hiq_prep);
         DevBuf<uint16_t> dk_bf16((size_t) tile_k * ID);
         DevBuf<float> ddots((size_t) TN * IH * tile_k);
-        CUDA_CHECK(cudaMemset(dsc_tc.ptr, 0, (size_t) TN * TN * sizeof(float)));
+        CUDA_CHECK(hipMemset(dsc_tc.ptr, 0, (size_t) TN * TN * sizeof(float)));
         const int max_old = TN - win_i;
         for (int k0 = 0; k0 < max_old; k0 += tile_k) {
             const int kn = std::min(tile_k, max_old - k0);
             dsa_dequant_idx_k_bf16(dkcache.ptr, k0, kn, ID, true, dk_bf16.ptr, nullptr);
-            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(hipDeviceSynchronize());
             std::vector<uint16_t> hk16((size_t) tile_k * ID);
             dk_bf16.download(hk16);
             std::vector<float> hdots((size_t) TN * IH * kn, 0.0f);
@@ -1264,12 +1265,12 @@ void test_prefill_fast_kernels() {
                     }
                 }
             }
-            CUDA_CHECK(cudaMemcpy(ddots.ptr, hdots.data(), hdots.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(hipMemcpy(ddots.ptr, hdots.data(), hdots.size() * sizeof(float), hipMemcpyHostToDevice));
             dsa_indexer_reduce_tile(ddots.ptr, diw.ptr, dpos_i.ptr, TN, IH, ID, tk_i, win_i, k0, kn, dsc_tc.ptr, TN,
                                     nullptr);
         }
         dsa_indexer_select_cached(dsc_tc.ptr, TN, dpos_i.ptr, TN, tk_i, win_i, dsel_tc.ptr, nullptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(hipDeviceSynchronize());
 
         std::vector<float> hsc_ref((size_t) TN * TN), hsc_tc((size_t) TN * TN);
         dsc_ref.download(hsc_ref); dsc_tc.download(hsc_tc);
@@ -1313,7 +1314,7 @@ void test_prefill_fast_kernels() {
         dpos.upload(std::vector<int32_t>{seq_len - 1});
         dsa_indexer_select_cached(dsc.ptr, seq_len, dpos.ptr, 1, tk_s, win_s, dsel1.ptr, nullptr);
         dsa_indexer_select_cached(dsc.ptr, seq_len, dpos.ptr, 1, tk_s, win_s, dsel2.ptr, nullptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(hipDeviceSynchronize());
         std::vector<int32_t> got1(width), got2(width);
         dsel1.download(got1);
         dsel2.download(got2);
@@ -1408,8 +1409,8 @@ void test_hca_mma512() {
 
         DevBuf<uint8_t> dcomp((size_t) 4 * row_bytes), dwin((size_t) cap * row_bytes);
         DevBuf<float> dkv_rot(kv_rot.size());
-        CUDA_CHECK(cudaMemcpy(dcomp.ptr, cache.data(), 4 * row_bytes, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(dwin.ptr, cache.data() + 4 * row_bytes, (size_t) cap * row_bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(hipMemcpy(dcomp.ptr, cache.data(), 4 * row_bytes, hipMemcpyHostToDevice));
+        CUDA_CHECK(hipMemcpy(dwin.ptr, cache.data() + 4 * row_bytes, (size_t) cap * row_bytes, hipMemcpyHostToDevice));
         dkv_rot.upload(kv_rot);
 
         // the FP64 reference: compressed blocks [0 .. n_comp) + the window (a chunk row's slot equals its kv_rot row)
@@ -1446,7 +1447,7 @@ void test_hca_mma512() {
         for (int t = 0; t < T; ++t)
             hca_attention(dq.ptr + (size_t) t * NH * HD, dcomp.ptr, dwin.ptr, dkv_rot.ptr + (size_t) t * HD,
                           dsink.ptr, dpos.ptr + t, 1, NH, HD, win, ratio, fp8, d1.ptr + (size_t) t * NH * HD, nullptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(hipDeviceSynchronize());
         std::vector<float> hmm((size_t) T * NH * HD), h1((size_t) T * NH * HD);
         dmma.download(hmm); d1.download(h1);
 
@@ -1575,7 +1576,7 @@ void test_dsa_preabsorbed_mma512() {
         DevBuf<uint16_t> dmma((size_t) NH * T * kLora);
         dsa_mla_attention_preabsorbed(dql.ptr, dqf.ptr, dkv.ptr, dsink.ptr, dsel.ptr, T, NH, kNope, kRope, kLora,
                                       sel_w, fp8, dmma.ptr, nullptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(hipDeviceSynchronize());
         std::vector<uint16_t> hmm16((size_t) NH * T * kLora);
         dmma.download(hmm16);
         std::vector<float> hmm(hmm16.size());
@@ -1633,7 +1634,7 @@ void test_dsa_indexer_batched128() {
     DevBuf<uint8_t> dk_idx((size_t) n_keys * layout::kIdxFp4RowBytes);
     dsa_indexer_prepare(diq.ptr, dik.ptr, dknw.ptr, dknb.ptr, dpos_keys.ptr, n_keys, idx_h, idx_d, 64, 1e-6f, rt,
                         dk_idx.ptr, true, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
 
     // The Tensor-Core path scores BF16 queries against BF16 keys; round the queries to BF16 and hand the very same
     // values to the FP32 dsa_indexer_topk_merge reference, so the two paths differ only by their accumulation order
@@ -1656,41 +1657,41 @@ void test_dsa_indexer_batched128() {
     d_scores.upload(all_nan);   // nothing outside a row's [0, older_n) is ever written: what is left must stay NaN
     d_ref_scores.upload(all_nan);
 
-    cublasHandle_t hb = nullptr;
-    if (cublasCreate(&hb) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasCreate failed\n"); std::exit(2); }
+    hipblasHandle_t hb = nullptr;
+    if (hipblasCreate(&hb) != HIPBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "hipblasCreate failed\n"); std::exit(2); }
     const float alpha = 1.0f, beta = 0.0f;
     for (int k0 = 0; k0 < tw_older; k0 += tile_k) {
         const int kn = std::min(tile_k, tw_older - k0);
         dsa_dequant_idx_k_bf16(dk_idx.ptr, k0, kn, idx_d, true, d_kb.ptr, nullptr);
-        if (cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, kn, tw * idx_h, idx_d, &alpha, d_kb.ptr, CUDA_R_16BF, idx_d,
-                         d_qb.ptr + (size_t) pos0 * idx_h * idx_d, CUDA_R_16BF, idx_d, &beta, d_dots.ptr, CUDA_R_32F,
-                         kn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
-            std::fprintf(stderr, "cublasGemmEx failed\n");
+        if (hipblasGemmEx(hb, HIPBLAS_OP_T, HIPBLAS_OP_N, kn, tw * idx_h, idx_d, &alpha, d_kb.ptr, HIP_R_16BF, idx_d,
+                         d_qb.ptr + (size_t) pos0 * idx_h * idx_d, HIP_R_16BF, idx_d, &beta, d_dots.ptr, HIP_R_32F,
+                         kn, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "hipblasGemmEx failed\n");
             std::exit(2);
         }
         dsa_indexer_reduce_tile(d_dots.ptr, diw.ptr, dpos.ptr, tw, idx_h, idx_d, top_k, win, k0, kn, d_scores.ptr,
                                 scores_stride, nullptr);
     }
     dsa_indexer_select_cached(d_scores.ptr, scores_stride, dpos.ptr, tw, top_k, win, d_sel.ptr, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
-    cublasDestroy(hb);
+    CUDA_CHECK(hipDeviceSynchronize());
+    hipblasDestroy(hb);
 
     std::vector<float> h_scores(all_nan.size());
     h_scores.assign(h_scores.size(), 0.0f);
-    CUDA_CHECK(cudaMemcpy(h_scores.data(), d_scores.ptr, h_scores.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(hipMemcpy(h_scores.data(), d_scores.ptr, h_scores.size() * sizeof(float), hipMemcpyDeviceToHost));
     std::vector<int32_t> h_sel((size_t) tw * sel_w), h_ref_sel((size_t) tw * sel_w);
     d_sel.download(h_sel);
 
     // The FP32 reference path on the same cache and the same (BF16-rounded) queries, one batch of 128 tokens
     dsa_indexer_topk_merge(diq.ptr + (size_t) pos0 * idx_h * idx_d, diw.ptr, dk_idx.ptr, dpos.ptr, tw, idx_h, idx_d,
                            top_k, win, true, d_ref_sel.ptr, nullptr, d_ref_scores.ptr, scores_stride);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     d_ref_sel.download(h_ref_sel);
 
     // The keys exactly as the GEMM saw them (MXFP4 dequantized to BF16 is exact), for the CPU score reference
     DevBuf<uint16_t> d_kb_all((size_t) tw_older * idx_d);
     dsa_dequant_idx_k_bf16(dk_idx.ptr, 0, tw_older, idx_d, true, d_kb_all.ptr, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     std::vector<uint16_t> h_kb_all((size_t) tw_older * idx_d);
     d_kb_all.download(h_kb_all);
 
@@ -1779,7 +1780,7 @@ void test_mhc_prefill() {
         mhc_mixes(dx.ptr + (size_t) t * flat, dfn.ptr, dsc.ptr, dbs.ptr, 1, H, 1e-6f, 1e-4f, 20, dws.ptr,
                   dcoef_single.ptr + (size_t) t * kHcCoef, nullptr);
     }
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(hipDeviceSynchronize());
     std::vector<float> hp((size_t) T * kHcCoef), hs((size_t) T * kHcCoef);
     dcoef_prefill.download(hp); dcoef_single.download(hs);
     std::vector<double> hsd(hs.begin(), hs.end());
@@ -1822,7 +1823,7 @@ void test_long_ctx_decode_kernels() {
         dsc.upload(scores);
         dpos.upload(std::vector<int32_t>{seq_len - 1});
         dsa_indexer_select_cached(dsc.ptr, seq_len, dpos.ptr, 1, tk_s, win_s, dsel_m.ptr, nullptr, dws.ptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(hipDeviceSynchronize());
         std::vector<int32_t> got_m(width);
         dsel_m.download(got_m);
         check_tol("dsa_indexer_select_multi deterministic order & tie-break", (got_m == expected) ? 0.0 : 1.0, 0.0);
@@ -1844,7 +1845,7 @@ void test_long_ctx_decode_kernels() {
         dpos.upload(hpos);
         dsa_indexer_select_cached(dsc.ptr, stride, dpos.ptr, T, tk_s, win_s, dsel_s.ptr, nullptr, nullptr);
         dsa_indexer_select_cached(dsc.ptr, stride, dpos.ptr, T, tk_s, win_s, dsel_m.ptr, nullptr, dws.ptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(hipDeviceSynchronize());
         std::vector<int32_t> hs((size_t) T * width), hm((size_t) T * width);
         dsel_s.download(hs);
         dsel_m.download(hm);
@@ -1903,7 +1904,7 @@ void test_long_ctx_decode_kernels() {
         hca_attention_split_prepare(true);
         hca_attention_split(dq.ptr, dcomp.ptr, dwin.ptr, nullptr, dsink.ptr, dpos.ptr, T, NH, win, ratio, true,
                             dout_e.ptr, dpart.ptr, nullptr, cap);
-        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(hipDeviceSynchronize());
         std::vector<float> hout0(q.size());
         dout_e.download(hout0);
         int nonfinite = 0;
@@ -1913,33 +1914,33 @@ void test_long_ctx_decode_kernels() {
         // Capture a CUDA graph with PDL enabled containing both dsa_indexer_topk_merge and hca_attention_split,
         // then replay at two different positions (pos = 100..102 and pos = 4094..4096) and verify
         // bitwise equality with eager execution.
-        cudaStream_t st = nullptr;
-        CUDA_CHECK(cudaStreamCreate(&st));
+        hipStream_t st = nullptr;
+        CUDA_CHECK(hipStreamCreate(&st));
         hca_attention_split_prepare(true);
-        cudaGraph_t graph = nullptr;
-        cudaGraphExec_t exec = nullptr;
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
         {
             basalt::kernels::PdlScope pdl(true, /*first_plain=*/true);
-            CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+            CUDA_CHECK(hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed));
             dsa_indexer_topk_merge(diq.ptr, diw.ptr, didxk.ptr, dpos.ptr, T, 64, 128, tk, win, true, dsel_g.ptr, st,
                                    dsc.ptr, max_pos + 1, dws.ptr);
             hca_attention_split(dq.ptr, dcomp.ptr, dwin.ptr, nullptr, dsink.ptr, dpos.ptr, T, NH, win, ratio, true,
                                 dout_g.ptr, dpart.ptr, st, cap);
-            CUDA_CHECK(cudaStreamEndCapture(st, &graph));
+            CUDA_CHECK(hipStreamEndCapture(st, &graph));
         }
-        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
 
         for (int p0 : {100, 4094}) {
             std::vector<int32_t> hp = {p0, p0 + 1, p0 + 2};
             dpos.upload(hp);
-            CUDA_CHECK(cudaGraphLaunch(exec, st));
-            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(hipGraphLaunch(exec, st));
+            CUDA_CHECK(hipStreamSynchronize(st));
 
             dsa_indexer_topk_merge(diq.ptr, diw.ptr, didxk.ptr, dpos.ptr, T, 64, 128, tk, win, true, dsel_e.ptr, st,
                                    dsc.ptr, max_pos + 1, dws.ptr);
             hca_attention_split(dq.ptr, dcomp.ptr, dwin.ptr, nullptr, dsink.ptr, dpos.ptr, T, NH, win, ratio, true,
                                 dout_e.ptr, dpart.ptr, st, cap);
-            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(hipStreamSynchronize(st));
 
             std::vector<int32_t> se((size_t) T * sel_w), sg((size_t) T * sel_w);
             std::vector<float> oe(q.size()), og(q.size());
@@ -1952,9 +1953,9 @@ void test_long_ctx_decode_kernels() {
             check_tol(p0 == 100 ? "CUDA graph replay hca_split (pos=100)" : "CUDA graph replay hca_split (pos=4094)",
                       hca_ok ? 0.0 : 1.0, 0.0);
         }
-        CUDA_CHECK(cudaGraphExecDestroy(exec));
-        CUDA_CHECK(cudaGraphDestroy(graph));
-        CUDA_CHECK(cudaStreamDestroy(st));
+        CUDA_CHECK(hipGraphExecDestroy(exec));
+        CUDA_CHECK(hipGraphDestroy(graph));
+        CUDA_CHECK(hipStreamDestroy(st));
 
         // D. Window-width and slot-position invariance (T=1 vs T=3 and permuted T=3 slots) for both
         //    dsa_indexer_topk_merge (with multi-block radix workspace) and hca_attention_split (FP8 & FP16).
@@ -1966,7 +1967,7 @@ void test_long_ctx_decode_kernels() {
             hca_attention_split_prepare(true);
             hca_attention_split(dq.ptr, dcomp.ptr, dwin.ptr, nullptr, dsink.ptr, dpos.ptr, T, NH, win, ratio, true,
                                 dout_e.ptr, dpart.ptr, nullptr, cap);
-            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(hipDeviceSynchronize());
             std::vector<int32_t> sel3((size_t) T * sel_w);
             std::vector<float> hca3(q.size());
             dsel_e.download(sel3);
@@ -1982,7 +1983,7 @@ void test_long_ctx_decode_kernels() {
                                        max_pos + 1, dws.ptr);
                 hca_attention_split(dq.ptr + (size_t) t * NH * HD, dcomp.ptr, dwin.ptr, nullptr, dsink.ptr,
                                     dpos1.ptr, 1, NH, win, ratio, true, dout1.ptr, dpart.ptr, nullptr, cap);
-                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(hipDeviceSynchronize());
                 std::vector<int32_t> s1(sel_w);
                 std::vector<float> o1((size_t) NH * HD);
                 dsel1.download(s1);
@@ -2015,7 +2016,7 @@ void test_long_ctx_decode_kernels() {
                                    nullptr, dsc.ptr, max_pos + 1, dws.ptr);
             hca_attention_split(dqp.ptr, dcomp.ptr, dwin.ptr, nullptr, dsink.ptr, dpos.ptr, T, NH, win, ratio, true,
                                 dout_g.ptr, dpart.ptr, nullptr, cap);
-            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(hipDeviceSynchronize());
             std::vector<int32_t> selp((size_t) T * sel_w);
             std::vector<float> hcap(q.size());
             dsel_g.download(selp);
@@ -2054,7 +2055,7 @@ void test_long_ctx_decode_kernels() {
             hca_attention_split(dqp.ptr, reinterpret_cast<const uint8_t*>(dcomp16.ptr),
                                 reinterpret_cast<const uint8_t*>(dwin16.ptr), nullptr, dsink.ptr, dpos.ptr, T, NH, win,
                                 ratio, false, dout_g.ptr, dpart.ptr, nullptr, cap);
-            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(hipDeviceSynchronize());
             std::vector<float> hca16_3(q.size()), hca16_1((size_t) NH * HD), hca16_p(q.size());
             dout_e.download(hca16_3); dout1.download(hca16_1); dout_g.download(hca16_p);
             std::vector<double> hca16_ref(hca16_3.begin() + (size_t) 2 * NH * HD, hca16_3.end());
@@ -2073,7 +2074,7 @@ void test_long_ctx_decode_kernels() {
 
 int main() {
     int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) {
         std::fprintf(stderr, "No CUDA device available\n");
         return 77;
     }

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/ernie55/dspark.cpp - ERNIE-5.5-Flash DSpark speculative drafter runtime.
 #include "models/ernie55/dspark.hpp"
 
@@ -15,8 +16,8 @@
 #include "basalt/models/ernie55/kernels.hpp"
 #include "models/ernie55/model.hpp"
 
-#include <cublas_v2.h>
-#include <cuda_runtime.h>
+#include <hipblas/hipblas.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <array>
@@ -53,9 +54,9 @@ inline float bf16_to_f32(uint16_t u) {
     return f;
 }
 
-bool ck(cudaError_t e, const char* what, std::string& err) {
-    if (e == cudaSuccess) return true;
-    err = std::string("ernie55 dspark: ") + what + ": " + cudaGetErrorString(e);
+bool ck(hipError_t e, const char* what, std::string& err) {
+    if (e == hipSuccess) return true;
+    err = std::string("ernie55 dspark: ") + what + ": " + hipGetErrorString(e);
     return false;
 }
 
@@ -63,12 +64,12 @@ template <typename T>
 bool dalloc(T*& p, size_t count, const char* what, std::string& err) {
     p = nullptr;
     if (count == 0) return true;
-    return ck(cudaMalloc(&p, count * sizeof(T)), what, err);
+    return ck(hipMalloc(&p, count * sizeof(T)), what, err);
 }
 
 template <typename T>
 void dfree(T*& p) {
-    if (p) { cudaFree(p); p = nullptr; }
+    if (p) { hipFree(p); p = nullptr; }
 }
 
 struct Window {
@@ -146,13 +147,13 @@ struct ErnieDsparkDrafter::Impl {
     std::vector<Window> windows;
     int next_win = 0;
 
-    cudaStream_t stream = nullptr;
-    cudaStream_t promote_stream = nullptr;
-    cublasHandle_t cublas = nullptr;
-    cudaEvent_t sync_ev = nullptr;
-    cudaEvent_t ids_ev = nullptr, hint_ev = nullptr;   // a stage's choices and inputs on the host; its hint there
-    cudaEvent_t stage_gpu_ev = nullptr;
-    std::vector<cudaEvent_t> promote_ev;
+    hipStream_t stream = nullptr;
+    hipStream_t promote_stream = nullptr;
+    hipblasHandle_t cublas = nullptr;
+    hipEvent_t sync_ev = nullptr;
+    hipEvent_t ids_ev = nullptr, hint_ev = nullptr;   // a stage's choices and inputs on the host; its hint there
+    hipEvent_t stage_gpu_ev = nullptr;
+    std::vector<hipEvent_t> promote_ev;
     std::vector<bool> promote_active;
 
     // Device scratch buffers sized for max(kDsparkBlock, kMaxInjectBatch) = 8 rows
@@ -192,7 +193,7 @@ struct ErnieDsparkDrafter::Impl {
     int32_t* h_ent_dst = nullptr;
     int32_t* h_ent_tok = nullptr;
     std::vector<float> h_conf_w_tail;     ///< conf_proj.weight's markov-rank tail, for the host's confidence
-    cudaEvent_t conf_h_ev = nullptr;      ///< behind the conf_h copy, ahead of the LM head's matmul
+    hipEvent_t conf_h_ev = nullptr;      ///< behind the conf_h copy, ahead of the LM head's matmul
 
     // A draft between its two calls: draft_begin's stages ran, draft_end finishes the markov chain
     int pending_n_gen = 0;                ///< 0: no draft pending
@@ -207,21 +208,21 @@ struct ErnieDsparkDrafter::Impl {
 
     ~Impl() {
         core::OnDevice here(device);   // the drafter's tensors ride with its card (gpu-mode split: the head card)
-        if (promote_stream) cudaStreamSynchronize(promote_stream);
-        if (stream) cudaStreamSynchronize(stream);
+        if (promote_stream) hipStreamSynchronize(promote_stream);
+        if (stream) hipStreamSynchronize(stream);
         if (n_blocks > 0) {
             const double pct = cache_lookups > 0 ? 100.0 * (double) cache_hits / (double) cache_lookups : 0.0;
             basalt::log::info("basalt ernie55", "dspark stats: %lld blocks, %.2f ms/block, gpu-cache hit=%.1f%% (%lld/%lld)",
                               (long long) n_blocks, total_draft_ms / (double) n_blocks, pct,
                               (long long) cache_hits, (long long) cache_lookups);
         }
-        for (cudaEvent_t ev : promote_ev)
-            if (ev) cudaEventDestroy(ev);
-        if (stage_gpu_ev) cudaEventDestroy(stage_gpu_ev);
-        if (promote_stream) cudaStreamDestroy(promote_stream);
+        for (hipEvent_t ev : promote_ev)
+            if (ev) hipEventDestroy(ev);
+        if (stage_gpu_ev) hipEventDestroy(stage_gpu_ev);
+        if (promote_stream) hipStreamDestroy(promote_stream);
         for (auto& [k, t] : dev)
-            if (t.ptr) cudaFree(t.ptr);
-        if (experts_pinned) cudaFreeHost(experts_pinned);
+            if (t.ptr) hipFree(t.ptr);
+        if (experts_pinned) hipHostFree(experts_pinned);
         for (auto& c : gpu_cache) dfree(c.dev_pool);
         for (auto& w : windows)
             for (uint16_t* r : w.ctx_ring) dfree(r);
@@ -234,25 +235,25 @@ struct ErnieDsparkDrafter::Impl {
         dfree(d_amax_v); dfree(d_amax_i); dfree(d_tok); dfree(d_xq); dfree(d_exp_scratch);
         dfree(d_conf_h); dfree(d_mhc_cnt); dfree(d_grp_ptr); dfree(d_grp_start); dfree(d_n_groups); dfree(d_ent_dst); dfree(d_ent_tok);
         dfree(d_hint_ids); dfree(d_hint_w);
-        if (h_hint_ids) cudaFreeHost(h_hint_ids);
-        if (ids_ev) cudaEventDestroy(ids_ev);
-        if (hint_ev) cudaEventDestroy(hint_ev);
-        if (h_emb) cudaFreeHost(h_emb);
-        if (h_x_lat) cudaFreeHost(h_x_lat);
-        if (h_exp_out) cudaFreeHost(h_exp_out);
-        if (h_exp_ids) cudaFreeHost(h_exp_ids);
-        if (h_me) cudaFreeHost(h_me);
-        if (h_tok) cudaFreeHost(h_tok);
-        if (h_conf_h) cudaFreeHost(h_conf_h);
-        if (h_grp_ptr) cudaFreeHost(h_grp_ptr);
-        if (h_grp_start) cudaFreeHost(h_grp_start);
-        if (h_n_groups) cudaFreeHost(h_n_groups);
-        if (h_ent_dst) cudaFreeHost(h_ent_dst);
-        if (h_ent_tok) cudaFreeHost(h_ent_tok);
-        if (conf_h_ev) cudaEventDestroy(conf_h_ev);
-        if (sync_ev) cudaEventDestroy(sync_ev);
-        if (cublas) cublasDestroy(cublas);
-        if (stream) cudaStreamDestroy(stream);
+        if (h_hint_ids) hipHostFree(h_hint_ids);
+        if (ids_ev) hipEventDestroy(ids_ev);
+        if (hint_ev) hipEventDestroy(hint_ev);
+        if (h_emb) hipHostFree(h_emb);
+        if (h_x_lat) hipHostFree(h_x_lat);
+        if (h_exp_out) hipHostFree(h_exp_out);
+        if (h_exp_ids) hipHostFree(h_exp_ids);
+        if (h_me) hipHostFree(h_me);
+        if (h_tok) hipHostFree(h_tok);
+        if (h_conf_h) hipHostFree(h_conf_h);
+        if (h_grp_ptr) hipHostFree(h_grp_ptr);
+        if (h_grp_start) hipHostFree(h_grp_start);
+        if (h_n_groups) hipHostFree(h_n_groups);
+        if (h_ent_dst) hipHostFree(h_ent_dst);
+        if (h_ent_tok) hipHostFree(h_ent_tok);
+        if (conf_h_ev) hipEventDestroy(conf_h_ev);
+        if (sync_ev) hipEventDestroy(sync_ev);
+        if (cublas) hipblasDestroy(cublas);
+        if (stream) hipStreamDestroy(stream);
     }
 
     const DevTensor* req(const std::string& name, std::string& err) const {
@@ -268,23 +269,23 @@ struct ErnieDsparkDrafter::Impl {
         return req("blk." + std::to_string(s) + "." + suf, err);
     }
 
-    void matmul_q8_on(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int T, cudaStream_t st) const {
+    void matmul_q8_on(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int T, hipStream_t st) const {
         kernels::native_quantize_q8_1(x, d_xq, n_in, T, st);
         const Q8xMat m{w->ptr, d_xq, y, n_out};
         q8_mmvq(&m, 1, n_in, T, st);
     }
 
-    void matmul_f32_on(const float* w, const float* x, float* y, int n_in, int n_out, int T, cublasHandle_t cb) const {
+    void matmul_f32_on(const float* w, const float* x, float* y, int n_in, int n_out, int T, hipblasHandle_t cb) const {
         const float alpha = 1.0f, beta = 0.0f;
-        cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &alpha, w, n_in, x, n_in, &beta, y, n_out);
+        hipblasSgemm(cb, HIPBLAS_OP_T, HIPBLAS_OP_N, n_out, T, n_in, &alpha, w, n_in, x, n_in, &beta, y, n_out);
     }
 
     // A stage's choices and latent inputs to the host (behind its router and down projection), its own event behind them.
     void begin_stage(int B) {
         const int entries = B * kDraftTopK;
-        cudaMemcpyAsync(h_exp_ids, d_exp_ids, (size_t) entries * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-        cudaMemcpyAsync(h_x_lat, d_x_lat, (size_t) B * (size_t) g.n_latent * sizeof(float), cudaMemcpyDeviceToHost, stream);
-        cudaEventRecord(ids_ev, stream);
+        hipMemcpyAsync(h_exp_ids, d_exp_ids, (size_t) entries * sizeof(int32_t), hipMemcpyDeviceToHost, stream);
+        hipMemcpyAsync(h_x_lat, d_x_lat, (size_t) B * (size_t) g.n_latent * sizeof(float), hipMemcpyDeviceToHost, stream);
+        hipEventRecord(ids_ev, stream);
     }
 
     // Stage s + 1's routing predicted from stage s's router input (`x_norm`, B rows) to the host behind its own event.
@@ -296,8 +297,8 @@ struct ErnieDsparkDrafter::Impl {
         kernels::bf16_gemv_fp32_mmvf_cols(x_norm, (const uint16_t*) rg->ptr, d_rlogits, g.n_embd, 2 * g.n_expert, B, stream);
         split_sigmoid_route(d_rlogits, (const float*) rb->ptr, (const float*) rs->ptr, B, g.n_expert, kDraftHintK,
                             g.norm_topk_prob, d_hint_ids, d_hint_w, stream);
-        cudaMemcpyAsync(h_hint_ids, d_hint_ids, (size_t) B * kDraftHintK * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-        cudaEventRecord(hint_ev, stream);
+        hipMemcpyAsync(h_hint_ids, d_hint_ids, (size_t) B * kDraftHintK * sizeof(int32_t), hipMemcpyDeviceToHost, stream);
+        hipEventRecord(hint_ev, stream);
         hint_rows = B;
         return true;
     }
@@ -307,7 +308,7 @@ struct ErnieDsparkDrafter::Impl {
     // the pool's caches while the card runs that stage up to its router.
     bool warm_next(int s, kernels::cpu::ExpertPool* pool, std::string& err) {
         if (hint_rows <= 0 || pool->groups() < 2) return true;
-        if (!ck(cudaEventSynchronize(hint_ev), "stage hint sync", err)) return false;
+        if (!ck(hipEventSynchronize(hint_ev), "stage hint sync", err)) return false;
         const uint8_t* next_base = experts_data() + (size_t) (s + 1) * dp.stage_stride;
         int picked[kDraftWarm];
         int n = 0;
@@ -337,7 +338,7 @@ struct ErnieDsparkDrafter::Impl {
         const int L = g.n_latent;
         const int entries = B * K;
 
-        if (!ck(cudaEventSynchronize(ids_ev), "stage expert D2H sync", err)) return false;
+        if (!ck(hipEventSynchronize(ids_ev), "stage expert D2H sync", err)) return false;
 
         // Deduplicate experts across the B block rows
         struct Slot {
@@ -419,23 +420,23 @@ struct ErnieDsparkDrafter::Impl {
         // 1. Launch GPU-0 grouped MXFP4 hits asynchronously FIRST so GPU & CPU overlap!
         if (n_gpu_grp > 0) {
             if (promote_stream && promote_active[(size_t) s]) {
-                cudaStreamWaitEvent(stream, promote_ev[(size_t) s], 0);
+                hipStreamWaitEvent(stream, promote_ev[(size_t) s], 0);
                 promote_active[(size_t) s] = false;
             }
             *h_n_groups = n_gpu_grp;
             kernels::native_quantize_q8_1(d_x_lat, d_xq, L, B, stream);
-            cudaMemcpyAsync(d_grp_ptr, h_grp_ptr, (size_t) n_gpu_grp * sizeof(unsigned long long),
-                            cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d_grp_start, h_grp_start, (size_t) (n_gpu_grp + 1) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d_n_groups, h_n_groups, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d_ent_dst, h_ent_dst, (size_t) n_gpu_ent * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d_ent_tok, h_ent_tok, (size_t) n_gpu_ent * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream);
+            hipMemcpyAsync(d_grp_ptr, h_grp_ptr, (size_t) n_gpu_grp * sizeof(unsigned long long),
+                            hipMemcpyHostToDevice, stream);
+            hipMemcpyAsync(d_grp_start, h_grp_start, (size_t) (n_gpu_grp + 1) * sizeof(int32_t),
+                            hipMemcpyHostToDevice, stream);
+            hipMemcpyAsync(d_n_groups, h_n_groups, sizeof(int32_t), hipMemcpyHostToDevice, stream);
+            hipMemcpyAsync(d_ent_dst, h_ent_dst, (size_t) n_gpu_ent * sizeof(int32_t),
+                            hipMemcpyHostToDevice, stream);
+            hipMemcpyAsync(d_ent_tok, h_ent_tok, (size_t) n_gpu_ent * sizeof(int32_t),
+                            hipMemcpyHostToDevice, stream);
             kernels::native_expert_grouped(gpu_lay, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                                            n_gpu_grp, n_gpu_ent, d_xq, d_exp_scratch, d_exp_out, stream);
-            if (promote_stream && n_promote > 0) cudaEventRecord(stage_gpu_ev, stream);
+            if (promote_stream && n_promote > 0) hipEventRecord(stage_gpu_ev, stream);
         }
 
         // 2. Run CPU-RAM misses in parallel on the 15-worker AVX-VNNI multi-row MXFP4 pool!
@@ -448,13 +449,13 @@ struct ErnieDsparkDrafter::Impl {
             pool->finish_split_multi_native();
 
             if (n_gpu_grp == 0) {
-                cudaMemcpyAsync(d_exp_out, h_exp_out, (size_t) entries * (size_t) L * sizeof(float),
-                                cudaMemcpyHostToDevice, stream);
+                hipMemcpyAsync(d_exp_out, h_exp_out, (size_t) entries * (size_t) L * sizeof(float),
+                                hipMemcpyHostToDevice, stream);
             } else {
                 for (int i = 0; i < n_cpu_rows; ++i) {
                     const int row = cpu_rows[(size_t) i];
-                    cudaMemcpyAsync(d_exp_out + (size_t) row * L, h_exp_out + (size_t) row * L,
-                                    (size_t) L * sizeof(float), cudaMemcpyHostToDevice, stream);
+                    hipMemcpyAsync(d_exp_out + (size_t) row * L, h_exp_out + (size_t) row * L,
+                                    (size_t) L * sizeof(float), hipMemcpyHostToDevice, stream);
                 }
             }
         }
@@ -463,20 +464,20 @@ struct ErnieDsparkDrafter::Impl {
 
         // 3. Promote up to 2 hot experts asynchronously on promote_stream once this stage's GPU reads finish
         if (n_promote > 0 && promote_stream) {
-            if (n_gpu_grp > 0) cudaStreamWaitEvent(promote_stream, stage_gpu_ev, 0);
+            if (n_gpu_grp > 0) hipStreamWaitEvent(promote_stream, stage_gpu_ev, 0);
             bool copied = false;
             for (int i = 0; i < n_promote; ++i) {
                 const int e = promote_ids[(size_t) i];
                 const int sl = cache.alloc_victim(e);
                 if (sl >= 0) {
-                    cudaMemcpyAsync(cache.dev_pool + (size_t) sl * dp.blob_bytes,
+                    hipMemcpyAsync(cache.dev_pool + (size_t) sl * dp.blob_bytes,
                                     stage_base + (size_t) e * dp.blob_bytes, dp.blob_bytes,
-                                    cudaMemcpyHostToDevice, promote_stream);
+                                    hipMemcpyHostToDevice, promote_stream);
                     copied = true;
                 }
             }
             if (copied) {
-                cudaEventRecord(promote_ev[(size_t) s], promote_stream);
+                hipEventRecord(promote_ev[(size_t) s], promote_stream);
                 promote_active[(size_t) s] = true;
             }
         }
@@ -527,33 +528,33 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
         p->gpu_cache[(size_t) s].init(cache_cap, p->dp.n_expert, p->dp.blob_bytes);
         if (cache_cap > 0) {
             const size_t pool_bytes = (size_t) cache_cap * p->dp.blob_bytes;
-            if (!ck(cudaMalloc(&p->gpu_cache[(size_t) s].dev_pool, pool_bytes), "dspark gpu cache", err))
+            if (!ck(hipMalloc(&p->gpu_cache[(size_t) s].dev_pool, pool_bytes), "dspark gpu cache", err))
                 return nullptr;
             p->dev_bytes += pool_bytes;
         }
     }
 
-    if (!ck(cudaStreamCreate(&p->stream), "stream", err) ||
-        !ck(cudaEventCreateWithFlags(&p->sync_ev, cudaEventDisableTiming), "event", err) ||
-        !ck(cudaEventCreateWithFlags(&p->ids_ev, cudaEventDisableTiming), "event", err) ||
-        !ck(cudaEventCreateWithFlags(&p->hint_ev, cudaEventDisableTiming), "event", err))
+    if (!ck(hipStreamCreate(&p->stream), "stream", err) ||
+        !ck(hipEventCreateWithFlags(&p->sync_ev, hipEventDisableTiming), "event", err) ||
+        !ck(hipEventCreateWithFlags(&p->ids_ev, hipEventDisableTiming), "event", err) ||
+        !ck(hipEventCreateWithFlags(&p->hint_ev, hipEventDisableTiming), "event", err))
         return nullptr;
     if (cache_cap > 0) {
-        if (!ck(cudaStreamCreateWithFlags(&p->promote_stream, cudaStreamNonBlocking), "promote_stream", err) ||
-            !ck(cudaEventCreateWithFlags(&p->stage_gpu_ev, cudaEventDisableTiming), "stage_gpu_ev", err))
+        if (!ck(hipStreamCreateWithFlags(&p->promote_stream, hipStreamNonBlocking), "promote_stream", err) ||
+            !ck(hipEventCreateWithFlags(&p->stage_gpu_ev, hipEventDisableTiming), "stage_gpu_ev", err))
             return nullptr;
         p->promote_ev.resize((size_t) p->dp.n_stages, nullptr);
         p->promote_active.assign((size_t) p->dp.n_stages, false);
         for (int s = 0; s < p->dp.n_stages; ++s) {
-            if (!ck(cudaEventCreateWithFlags(&p->promote_ev[(size_t) s], cudaEventDisableTiming), "promote_ev", err))
+            if (!ck(hipEventCreateWithFlags(&p->promote_ev[(size_t) s], hipEventDisableTiming), "promote_ev", err))
                 return nullptr;
         }
     }
-    if (cublasCreate(&p->cublas) != CUBLAS_STATUS_SUCCESS) {
-        err = "ernie55 dspark: cublasCreate failed";
+    if (hipblasCreate(&p->cublas) != HIPBLAS_STATUS_SUCCESS) {
+        err = "ernie55 dspark: hipblasCreate failed";
         return nullptr;
     }
-    cublasSetStream(p->cublas, p->stream);
+    hipblasSetStream(p->cublas, p->stream);
 
     // Load dense tensors: markov_w1 to host RAM (BF16), everything else to GPU 0
     p->h_conf_w_tail.assign((size_t) p->dp.markov_rank, 0.0f);   // the confidence tail, filled with the weight below
@@ -589,8 +590,8 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
             d.bytes = t.bytes / 2;
         }
         const uint64_t pad = (d.type == kTypeQ8_0) ? 256 : 0;
-        if (!ck(cudaMalloc(&d.ptr, d.bytes + pad), name.c_str(), err)) return nullptr;
-        if (pad) cudaMemset((uint8_t*) d.ptr + d.bytes, 0, pad);
+        if (!ck(hipMalloc(&d.ptr, d.bytes + pad), name.c_str(), err)) return nullptr;
+        if (pad) hipMemset((uint8_t*) d.ptr + d.bytes, 0, pad);
         core::LoadItem it;
         it.file = file_handle;
         it.off = t.offset;
@@ -622,12 +623,12 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
     if (p->dp.experts_bytes == 0) {
         // nothing to allocate
     } else if (cache_cap > 0 &&
-               cudaHostAlloc(reinterpret_cast<void**>(&exp_base), p->dp.experts_bytes, cudaHostAllocDefault) == cudaSuccess) {
+               hipHostAlloc(reinterpret_cast<void**>(&exp_base), p->dp.experts_bytes, hipHostMallocDefault) == hipSuccess) {
         p->experts_pinned = exp_base;
         exp_base = p->experts_pinned;
     } else {
         if (cache_cap > 0) {
-            (void) cudaGetLastError();   // the declined pinning is handled: the same bytes go pageable, just copied slower
+            (void) hipGetLastError();   // the declined pinning is handled: the same bytes go pageable, just copied slower
             basalt::log::info("basalt ernie55", "dspark: %.1f GiB of draft experts in pageable RAM (host pinning declined)",
                               (double) p->dp.experts_bytes / (double) (1ull << 30));
         }
@@ -658,7 +659,7 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
         p->windows[(size_t) w].ctx_ring.resize((size_t) p->dp.n_stages, nullptr);
         for (int s = 0; s < p->dp.n_stages; ++s) {
             if (!dalloc(p->windows[(size_t) w].ctx_ring[(size_t) s], ring_elems, "ctx_ring", err)) return nullptr;
-            cudaMemsetAsync(p->windows[(size_t) w].ctx_ring[(size_t) s], 0, ring_elems * sizeof(uint16_t), p->stream);
+            hipMemsetAsync(p->windows[(size_t) w].ctx_ring[(size_t) s], 0, ring_elems * sizeof(uint16_t), p->stream);
             p->dev_bytes += ring_elems * sizeof(uint16_t);
         }
     }
@@ -711,8 +712,8 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
     const size_t q8_bytes = std::max(kernels::native_q8_1_bytes(q8_cols_max, maxR),
                                      kernels::native_q8_1_bytes(o_gin, 1) * (size_t) (p->g.hca_o_groups * maxR));
     const size_t exp_scratch = kernels::native_expert_scratch_bytes(max_entries, p->g.n_ff_exp);
-    if (!ck(cudaMalloc(&p->d_xq, q8_bytes), "d_xq", err) ||
-        !ck(cudaMalloc(&p->d_exp_scratch, exp_scratch), "d_exp_scratch", err) ||
+    if (!ck(hipMalloc(&p->d_xq, q8_bytes), "d_xq", err) ||
+        !ck(hipMalloc(&p->d_exp_scratch, exp_scratch), "d_exp_scratch", err) ||
         !dalloc(p->d_conf_h, kDsparkBlock, "d_conf_h", err) ||
         !dalloc(p->d_mhc_cnt, kDsparkBlock, "d_mhc_cnt", err) ||
         !dalloc(p->d_grp_ptr, max_entries, "d_grp_ptr", err) ||
@@ -722,22 +723,22 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
         !dalloc(p->d_ent_tok, max_entries, "d_ent_tok", err))
         return nullptr;
     // Pinned host staging buffers
-    if (!ck(cudaHostAlloc(&p->h_emb, (size_t) maxR * H * sizeof(float), cudaHostAllocPortable), "h_emb", err) ||
-        !ck(cudaHostAlloc(&p->h_x_lat, (size_t) maxR * p->g.n_latent * sizeof(float), cudaHostAllocPortable), "h_x_lat", err) ||
-        !ck(cudaHostAlloc(&p->h_exp_out, (size_t) max_entries * p->g.n_latent * sizeof(float), cudaHostAllocPortable), "h_exp_out", err) ||
-        !ck(cudaHostAlloc(&p->h_exp_ids, (size_t) max_entries * sizeof(int32_t), cudaHostAllocPortable), "h_exp_ids", err) ||
-        !ck(cudaHostAlloc(&p->h_hint_ids, (size_t) maxR * kDraftHintK * sizeof(int32_t), cudaHostAllocPortable), "h_hint_ids", err) ||
-        !ck(cudaHostAlloc(&p->h_me, (size_t) p->dp.markov_rank * sizeof(float), cudaHostAllocPortable), "h_me", err) ||
-        !ck(cudaHostAlloc(&p->h_tok, sizeof(int32_t), cudaHostAllocPortable), "h_tok", err) ||
-        !ck(cudaHostAlloc(&p->h_conf_h, (size_t) kDsparkBlock * sizeof(float), cudaHostAllocPortable), "h_conf_h", err) ||
-        !ck(cudaHostAlloc(&p->h_grp_ptr, (size_t) max_entries * sizeof(unsigned long long), cudaHostAllocPortable), "h_grp_ptr", err) ||
-        !ck(cudaHostAlloc(&p->h_grp_start, (size_t) (max_entries + 1) * sizeof(int32_t), cudaHostAllocPortable), "h_grp_start", err) ||
-        !ck(cudaHostAlloc(&p->h_n_groups, sizeof(int32_t), cudaHostAllocPortable), "h_n_groups", err) ||
-        !ck(cudaHostAlloc(&p->h_ent_dst, (size_t) max_entries * sizeof(int32_t), cudaHostAllocPortable), "h_ent_dst", err) ||
-        !ck(cudaHostAlloc(&p->h_ent_tok, (size_t) max_entries * sizeof(int32_t), cudaHostAllocPortable), "h_ent_tok", err) ||
-        !ck(cudaEventCreateWithFlags(&p->conf_h_ev, cudaEventDisableTiming), "conf_h_ev", err))
+    if (!ck(hipHostAlloc(&p->h_emb, (size_t) maxR * H * sizeof(float), hipHostMallocPortable), "h_emb", err) ||
+        !ck(hipHostAlloc(&p->h_x_lat, (size_t) maxR * p->g.n_latent * sizeof(float), hipHostMallocPortable), "h_x_lat", err) ||
+        !ck(hipHostAlloc(&p->h_exp_out, (size_t) max_entries * p->g.n_latent * sizeof(float), hipHostMallocPortable), "h_exp_out", err) ||
+        !ck(hipHostAlloc(&p->h_exp_ids, (size_t) max_entries * sizeof(int32_t), hipHostMallocPortable), "h_exp_ids", err) ||
+        !ck(hipHostAlloc(&p->h_hint_ids, (size_t) maxR * kDraftHintK * sizeof(int32_t), hipHostMallocPortable), "h_hint_ids", err) ||
+        !ck(hipHostAlloc(&p->h_me, (size_t) p->dp.markov_rank * sizeof(float), hipHostMallocPortable), "h_me", err) ||
+        !ck(hipHostAlloc(&p->h_tok, sizeof(int32_t), hipHostMallocPortable), "h_tok", err) ||
+        !ck(hipHostAlloc(&p->h_conf_h, (size_t) kDsparkBlock * sizeof(float), hipHostMallocPortable), "h_conf_h", err) ||
+        !ck(hipHostAlloc(&p->h_grp_ptr, (size_t) max_entries * sizeof(unsigned long long), hipHostMallocPortable), "h_grp_ptr", err) ||
+        !ck(hipHostAlloc(&p->h_grp_start, (size_t) (max_entries + 1) * sizeof(int32_t), hipHostMallocPortable), "h_grp_start", err) ||
+        !ck(hipHostAlloc(&p->h_n_groups, sizeof(int32_t), hipHostMallocPortable), "h_n_groups", err) ||
+        !ck(hipHostAlloc(&p->h_ent_dst, (size_t) max_entries * sizeof(int32_t), hipHostMallocPortable), "h_ent_dst", err) ||
+        !ck(hipHostAlloc(&p->h_ent_tok, (size_t) max_entries * sizeof(int32_t), hipHostMallocPortable), "h_ent_tok", err) ||
+        !ck(hipEventCreateWithFlags(&p->conf_h_ev, hipEventDisableTiming), "conf_h_ev", err))
         return nullptr;
-    (void) cudaMemset(p->d_mhc_cnt, 0, (size_t) kDsparkBlock * sizeof(unsigned));   // mhc_pre_norm's counters, left zeroed
+    (void) hipMemset(p->d_mhc_cnt, 0, (size_t) kDsparkBlock * sizeof(unsigned));   // mhc_pre_norm's counters, left zeroed
     p->h_nact.resize((size_t) maxR * p->nat_fmt.act_bytes);
 
     return std::unique_ptr<ErnieDsparkDrafter>(new ErnieDsparkDrafter(std::move(p)));
@@ -811,7 +812,7 @@ bool ErnieDsparkDrafter::inject_device(int w, int64_t pos0, int n_rows, const fl
         return false;
     }
     core::OnDevice here(p_->device);
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     const DevTensor *fproj = p_->req("feature_proj.weight", err),
                     *fnorm = p_->req("feature_norm.weight", err);
     if (!fproj || !fnorm) return false;
@@ -859,8 +860,8 @@ bool ErnieDsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_o
 
     // Order DSpark stream after caller_stream (e.g. inject_device)
     if (caller_stream && caller_stream != (void*) p_->stream) {
-        if (!ck(cudaEventRecord(p_->sync_ev, (cudaStream_t) caller_stream), "record sync_ev", err) ||
-            !ck(cudaStreamWaitEvent(p_->stream, p_->sync_ev, 0), "wait sync_ev", err))
+        if (!ck(hipEventRecord(p_->sync_ev, (hipStream_t) caller_stream), "record sync_ev", err) ||
+            !ck(hipStreamWaitEvent(p_->stream, p_->sync_ev, 0), "wait sync_ev", err))
             return false;
     }
 
@@ -883,8 +884,8 @@ bool ErnieDsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_o
             return false;
         }
     }
-    cudaMemcpyAsync(p_->d_pos, h_pos, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, p_->stream);
-    cudaMemcpyAsync(p_->d_x_in, p_->h_emb, (size_t) B * (size_t) H * sizeof(float), cudaMemcpyHostToDevice, p_->stream);
+    hipMemcpyAsync(p_->d_pos, h_pos, (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, p_->stream);
+    hipMemcpyAsync(p_->d_x_in, p_->h_emb, (size_t) B * (size_t) H * sizeof(float), hipMemcpyHostToDevice, p_->stream);
     broadcast_streams(p_->d_x_in, B, H, p_->d_res_a, p_->stream);
 
     float* res = p_->d_res_a;
@@ -1049,8 +1050,8 @@ bool ErnieDsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_o
                  g.hc_eps, p_->d_mhc_ws, p_->d_mhc_coef, p_->d_hcout, p_->stream);
     // each row's head side of its confidence, on its way to the host beside the LM head's matmul
     dspark_conf_h((const float*) conf_w->ptr, p_->d_hcout, n_gen, H, p_->d_conf_h, p_->stream);
-    cudaMemcpyAsync(p_->h_conf_h, p_->d_conf_h, (size_t) n_gen * sizeof(float), cudaMemcpyDeviceToHost, p_->stream);
-    cudaEventRecord(p_->conf_h_ev, p_->stream);
+    hipMemcpyAsync(p_->h_conf_h, p_->d_conf_h, (size_t) n_gen * sizeof(float), hipMemcpyDeviceToHost, p_->stream);
+    hipEventRecord(p_->conf_h_ev, p_->stream);
 
     if (head->type == kTypeQ8_0) {
         rms_norm_q8(p_->d_hcout, (const float*) onorm->ptr, n_gen, H, g.rms_eps, nullptr, p_->d_xq, p_->stream);
@@ -1093,7 +1094,7 @@ bool ErnieDsparkDrafter::draft_end(DsparkDraft& out, const std::function<bool(co
 
     // ---- Autoregressive Markov chain + multimax: the confidences are the host's own ----
     const int rank = p_->dp.markov_rank;
-    if (!ck(cudaEventSynchronize(p_->conf_h_ev), "conf_h sync", err)) return false;
+    if (!ck(hipEventSynchronize(p_->conf_h_ev), "conf_h sync", err)) return false;
     int32_t prev = p_->pending_anchor;
     for (int i = 0; i < n_gen; ++i) {
         if (prev < 0 || prev >= g.n_vocab) {
@@ -1107,7 +1108,7 @@ bool ErnieDsparkDrafter::draft_end(DsparkDraft& out, const std::function<bool(co
         out.conf[i] = (float) (1.0 / (1.0 + std::exp(-tot)));
         if (need && !need(out.conf, i, n_gen)) break;   // no window would verify it: not even a launch
 
-        cudaMemcpyAsync(p_->d_me, p_->h_me, (size_t) rank * sizeof(float), cudaMemcpyHostToDevice, p_->stream);
+        hipMemcpyAsync(p_->d_me, p_->h_me, (size_t) rank * sizeof(float), hipMemcpyHostToDevice, p_->stream);
         if (mw2->type == kTypeQ8_0) {
             dspark_markov_q8_multimax_argmax(p_->d_base_logits + (size_t) i * g.n_vocab, mw2->ptr, p_->d_me,
                                              (const float*) mmr->ptr, (const float*) mmt->ptr, g.n_vocab, rank,
@@ -1118,8 +1119,8 @@ bool ErnieDsparkDrafter::draft_end(DsparkDraft& out, const std::function<bool(co
                                           (const float*) mmr->ptr, (const float*) mmt->ptr, g.n_vocab, p_->d_amax_v,
                                           p_->d_amax_i, p_->d_tok, p_->stream);
         }
-        cudaMemcpyAsync(p_->h_tok, p_->d_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, p_->stream);
-        if (!ck(cudaStreamSynchronize(p_->stream), "markov step sync", err)) return false;
+        hipMemcpyAsync(p_->h_tok, p_->d_tok, sizeof(int32_t), hipMemcpyDeviceToHost, p_->stream);
+        if (!ck(hipStreamSynchronize(p_->stream), "markov step sync", err)) return false;
 
         out.token[i] = prev = *p_->h_tok;
         ++out.n;

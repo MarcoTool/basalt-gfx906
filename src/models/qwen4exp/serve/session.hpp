@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/session.hpp - a Flash-Next slot as a session of the shared engine: its windows on the engine's
 // verifier over the slot's own state, its cells and running state, its prompt reads and its drafts.
 #pragma once
@@ -112,7 +113,7 @@ protected:
     const char* batch_name() const override { return "qwen4exp"; }
     int64_t batch_context() const override;
     basalt::model::BatchShared& batch_shared() override;
-    cudaStream_t batch_stream() const override;
+    hipStream_t batch_stream() const override;
     bool batch_reserve(const basalt::model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const basalt::model::BatchView&, basalt::model::GraphLru<basalt::core::CapturedGraph>::Key&, std::string&) override {
         return true;
@@ -123,8 +124,8 @@ protected:
     const int32_t* batch_draw(const basalt::model::BatchView& v, int i, std::string& err) override;
     // the 2-card split-pipeline hooks: the batch check's staged passes, and serve's two-group pipeline (chain B on, pipe_batch_on)
     bool batch_stage0_capable() const override;
-    cudaStream_t batch_stream_stage0() const override;
-    cudaStream_t batch_stream_stage1() const override;
+    hipStream_t batch_stream_stage0() const override;
+    hipStream_t batch_stream_stage1() const override;
     bool batch_reserve_stage0(const basalt::model::DecodeRequest& r, std::string& err) override;
     bool batch_reserve_stage1(const basalt::model::DecodeRequest& r, std::string& err) override;
     bool batch_forward_stage0(const basalt::model::BatchView& v, std::string& err) override;

@@ -1,10 +1,12 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/prompt_ops.cu - the prompt path's small kernels: the staged sliding-window keys moved into
 // the window rings, the rows' positions, the experts' remap and combine.
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -14,8 +16,8 @@ namespace basalt::models::inkling2 {
 namespace {
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + hipGetErrorString(e));
 }
 
 // One 16-byte piece of one position's cell (its key or value rows of every head): x = position, y = (value).
@@ -41,7 +43,7 @@ __global__ void prompt_rows_kernel(int32_t* __restrict__ pos, int64_t pos0, int 
 
 void prompt_rows(int32_t* pos, int64_t pos0, int rows, int32_t* bounds, void* stream) {
     if (rows <= 0) return;
-    prompt_rows_kernel<<<(rows + 255) / 256, 256, 0, (cudaStream_t) stream>>>(pos, pos0, rows, bounds);
+    prompt_rows_kernel<<<(rows + 255) / 256, 256, 0, (hipStream_t) stream>>>(pos, pos0, rows, bounds);
     check("prompt_rows");
 }
 
@@ -54,7 +56,7 @@ __global__ void remap_ids_kernel(int32_t* __restrict__ ids, int n, const int32_t
 
 void remap_ids(int32_t* ids, int n, const int32_t* map, void* stream) {
     if (n <= 0) return;
-    remap_ids_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(ids, n, map);
+    remap_ids_kernel<<<(n + 255) / 256, 256, 0, (hipStream_t) stream>>>(ids, n, map);
     check("remap_ids");
 }
 
@@ -64,7 +66,7 @@ void stage_to_ring(const void* k_stage, const void* v_stage, int64_t stage_cap, 
     const int n = (int) (end - first);
     if (n <= 0) return;
     const int pieces = kKvHeads * row_bytes / 16;
-    stage_to_ring_kernel<<<dim3((unsigned) n, 2), 128, 0, (cudaStream_t) stream>>>(
+    stage_to_ring_kernel<<<dim3((unsigned) n, 2), 128, 0, (hipStream_t) stream>>>(
         static_cast<const uint4*>(k_stage), static_cast<const uint4*>(v_stage), stage_cap, static_cast<uint4*>(k_ring),
         static_cast<uint4*>(v_ring), ring_cap, first, pieces);
     check("stage_to_ring");
@@ -95,8 +97,8 @@ __device__ __forceinline__ void mma_tf32_2(float (&acc)[4], unsigned a0, unsigne
 }
 
 __device__ __forceinline__ float quad_sum_f(float v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    return v + __shfl_xor_sync(0xffffffffu, v, 2);
+    v += w32_shfl_xor(0xffffffffu, v, 1);
+    return v + w32_shfl_xor(0xffffffffu, v, 2);
 }
 
 // 16 rows x 64 outputs per block (4 warps, each 16 rows x 16 outputs), K=kWidth in 64-wide double-buffered stages.
@@ -313,7 +315,7 @@ void ctrl_down_prompt(const float* dest, const float* msg, const uint16_t* w_dow
     if (rows <= 0) return;
     if (rank <= 0 || rank % 16 != 0) throw std::runtime_error("inkling2 ctrl_down_prompt: rank");
     const dim3 grid((unsigned) ((rows + kCdT - 1) / kCdT), (unsigned) ((rank + kCdN - 1) / kCdN));
-    ctrl_down_prompt_kernel<<<grid, 32 * kCdW, 0, (cudaStream_t) stream>>>(dest, msg, w_down, hid, rows, rank);
+    ctrl_down_prompt_kernel<<<grid, 32 * kCdW, 0, (hipStream_t) stream>>>(dest, msg, w_down, hid, rows, rank);
     check("ctrl_down_prompt");
 }
 
@@ -322,7 +324,7 @@ void ctrl_up_blend_prompt(const float* dest, const float* msg, const float* hid,
     if (rows <= 0) return;
     if (rank <= 0 || rank % 8 != 0) throw std::runtime_error("inkling2 ctrl_up_blend_prompt: rank");
     const dim3 grid((unsigned) ((rows + kCuT - 1) / kCuT), (unsigned) (kWidth / kCuC));
-    ctrl_up_blend_prompt_kernel<<<grid, 32 * kCuW, 0, (cudaStream_t) stream>>>(dest, msg, hid, w_gf, out, rows, rank);
+    ctrl_up_blend_prompt_kernel<<<grid, 32 * kCuW, 0, (hipStream_t) stream>>>(dest, msg, hid, w_gf, out, rows, rank);
     check("ctrl_up_blend_prompt");
 }
 
@@ -335,7 +337,7 @@ __device__ __forceinline__ void emit_q8_planes_sub32(float4 v, int col, int r, i
                                                      int8_t* __restrict__ codes, float* __restrict__ scales) {
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, o));
     const float d = amax * (1.0f / 127.0f);
     const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
     const uint32_t q0 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.x * id);
@@ -369,7 +371,7 @@ __global__ void __launch_bounds__(kNormQ8Threads)
         ss = fmaf(v.w, v.w, ss);
     }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    for (int o = 16; o > 0; o >>= 1) ss += w32_shfl_xor(0xffffffffu, ss, o);
     if ((tid & 31) == 0) red[tid >> 5] = ss;
     __syncthreads();
     float tot = 0.f;
@@ -408,7 +410,7 @@ void rms_norm_q8_planes_prompt(const float* x, const float* w, int rows, float e
     if (rows <= 0) return;
     const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
     const size_t sc_off = ((size_t) rows * kWidth + 15) & ~size_t(15);
-    rms_norm_q8_planes_prompt_kernel<<<(unsigned) rows, kNormQ8Threads, 0, (cudaStream_t) stream>>>(
+    rms_norm_q8_planes_prompt_kernel<<<(unsigned) rows, kNormQ8Threads, 0, (hipStream_t) stream>>>(
         x, w, rows, eps, sc_ld, static_cast<int8_t*>(act),
         reinterpret_cast<float*>(static_cast<uint8_t*>(act) + sc_off));
     check("rms_norm_q8_planes_prompt");
@@ -419,7 +421,7 @@ void attn_gate_q8_planes_prompt(const float* attn, const float* yq, int64_t yq_l
     const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
     const size_t sc_off = ((size_t) rows * (kHeads * kHeadDim) + 15) & ~size_t(15);
     const dim3 grid((unsigned) rows, (unsigned) ((kHeads * kHeadDim) / (4 * kGateQ8Threads)));
-    attn_gate_q8_planes_prompt_kernel<<<grid, kGateQ8Threads, 0, (cudaStream_t) stream>>>(
+    attn_gate_q8_planes_prompt_kernel<<<grid, kGateQ8Threads, 0, (hipStream_t) stream>>>(
         attn, yq, yq_ld, rows, sc_ld, static_cast<int8_t*>(act),
         reinterpret_cast<float*>(static_cast<uint8_t*>(act) + sc_off));
     check("attn_gate_q8_planes_prompt");
@@ -462,7 +464,7 @@ __global__ void __launch_bounds__(kCombF16Threads)
 void moe_combine_f16(const uint16_t* out, const float* w, int rows, int k, float* y, void* stream, const int32_t* ids) {
     if (rows <= 0) return;
     if (k <= 0 || k > 32) throw std::runtime_error("inkling2 moe_combine_f16: k");
-    moe_combine_f16_kernel<<<(unsigned) rows, kCombF16Threads, 0, (cudaStream_t) stream>>>(out, w, k, y, ids);
+    moe_combine_f16_kernel<<<(unsigned) rows, kCombF16Threads, 0, (hipStream_t) stream>>>(out, w, k, y, ids);
     check("moe_combine_f16");
 }
 
@@ -479,7 +481,7 @@ void add_rows(const float* x, float* y, int rows, void* stream) {
     if (rows <= 0) return;
     static_assert(kWidth % 4 == 0, "rows are whole float4s");
     const int64_t n4 = (int64_t) rows * kWidth / 4;
-    add_rows_kernel<<<(unsigned) std::min<int64_t>((n4 + 255) / 256, 4096), 256, 0, (cudaStream_t) stream>>>(
+    add_rows_kernel<<<(unsigned) std::min<int64_t>((n4 + 255) / 256, 4096), 256, 0, (hipStream_t) stream>>>(
         reinterpret_cast<const float4*>(x), reinterpret_cast<float4*>(y), n4);
     check("add_rows");
 }
@@ -501,7 +503,7 @@ __global__ void __launch_bounds__(kPlanRows) peer_rows_plan_kernel(const int32_t
         int f = 0;
         if (r < rows)
             for (int s = 0; s < k; ++s) f |= slot_map[ids[(size_t) r * k + s]] < 0;
-        const unsigned b = __ballot_sync(0xffffffffu, f);
+        const unsigned b = w32_ballot(0xffffffffu, f);
         if (lane == 0) wsum[w] = __popc(b);
         __syncthreads();
         int off = 0, all = 0;
@@ -536,20 +538,20 @@ __global__ void peer_rows_add_kernel(const float* __restrict__ part, const int32
 }  // namespace
 
 void peer_rows_plan(const int32_t* ids, int rows, int k, const int32_t* slot_map, int32_t* row_ix, int32_t* count, void* stream) {
-    peer_rows_plan_kernel<<<1, kPlanRows, 0, (cudaStream_t) stream>>>(ids, rows, k, slot_map, row_ix, count);
+    peer_rows_plan_kernel<<<1, kPlanRows, 0, (hipStream_t) stream>>>(ids, rows, k, slot_map, row_ix, count);
     check("peer_rows_plan");
 }
 
 void peer_rows_gather(const float* x, const int32_t* ids, const float* w, int k, const int32_t* row_ix, int count, float* x_c,
                       int32_t* ids_c, float* w_c, void* stream) {
     if (count <= 0) return;
-    peer_rows_gather_kernel<<<(unsigned) count, 256, 0, (cudaStream_t) stream>>>(x, ids, w, k, row_ix, x_c, ids_c, w_c);
+    peer_rows_gather_kernel<<<(unsigned) count, 256, 0, (hipStream_t) stream>>>(x, ids, w, k, row_ix, x_c, ids_c, w_c);
     check("peer_rows_gather");
 }
 
 void peer_rows_add(const float* part, const int32_t* row_ix, int count, float* y, void* stream) {
     if (count <= 0) return;
-    peer_rows_add_kernel<<<(unsigned) count, 256, 0, (cudaStream_t) stream>>>(part, row_ix, y);
+    peer_rows_add_kernel<<<(unsigned) count, 256, 0, (hipStream_t) stream>>>(part, row_ix, y);
     check("peer_rows_add");
 }
 

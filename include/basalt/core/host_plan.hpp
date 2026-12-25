@@ -7,7 +7,7 @@
 // page-locked memory at each step as without the hold.
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +17,7 @@ namespace basalt::core {
 /// Holds `bytes` of RAM, its pages written, for a later host_alloc.  False when the RAM is not there.
 bool host_plan(size_t bytes);
 /// cudaHostAlloc, after giving back the smallest hold of at least `bytes` (else the largest one).
-cudaError_t host_alloc(void** p, size_t bytes, unsigned flags);
+hipError_t host_alloc(void** p, size_t bytes, unsigned flags);
 /// The RAM still held.
 uint64_t host_plan_bytes();
 /// Gives back every hold; returns their bytes.

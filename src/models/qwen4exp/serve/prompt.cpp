@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/prompt.cpp - prompt operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/prefill/chunk_plan.hpp"
@@ -120,9 +121,9 @@ int Engine::init_prompt() {
                 const PfPart& p = pf_parts[i];
                 if (fits_one(p, alone, o.prefill_auto)) continue;
                 const int dev = p.dev < 0 ? 0 : p.dev;
-                cudaDeviceProp prop{};
-                if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
-                    (void) cudaGetLastError();
+                hipDeviceProp_t prop{};
+                if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+                    (void) hipGetLastError();
                     prop.name[0] = 0;
                 }
                 const std::string pct =
@@ -159,7 +160,7 @@ int Engine::init_prompt() {
                 for (PfPart& p : pf_parts) {
                     const basalt::core::OnDevice on(p.dev);
                     size_t fb = 0, tb = 0;
-                    if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                    if (basalt::core::gpu_mem_info(&fb, &tb) != hipSuccess) { (void) hipGetLastError(); continue; }
                     const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk);
                     if ((uint64_t) fb >= need + (3ull << 29)) {
                         basalt::log::info("basalt serve", "  CUDA%d keeps its own prompt buffers (%.2f GiB of "
@@ -257,10 +258,10 @@ int Engine::init_prompt() {
             for (auto& stp : stages) {
                 const basalt::core::OnDevice on(stp->dev);
                 stp->sp.reset();
-                (void) cudaGetLastError();
+                (void) hipGetLastError();
             }
             sp.reset();
-            (void) cudaGetLastError();
+            (void) hipGetLastError();
             o.prefill_chunk = next;
             if (any_loan) {                  // smaller loans for the smaller chunk
                 for (PfPart& p : pf_parts)
@@ -328,7 +329,7 @@ int Engine::init_prompt() {
         bool ok = split_chunk_max >= 1024 &&
                   split_region(st, std::min<int64_t>(o.max_context, kSplitRefCells), split_chunk_max, st.lo, st.hi,
                                w_at, s_at, b_at);
-        ok = ok && cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) == cudaSuccess &&
+        ok = ok && hipStreamCreateWithFlags(&st.stream, hipStreamNonBlocking) == hipSuccess &&
              st.state_in.init(0, st.dev, 8u << 20, err) && st.state_back.init(st.dev, 0, 8u << 20, err);
         if (ok) {
             st.res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
@@ -342,7 +343,7 @@ int Engine::init_prompt() {
         // beside its stage declines here, before a read could fail on them
         constexpr size_t kStageFreeMin = 256ull << 20;
         size_t fb = 0, tb = 0;
-        if (ok && basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess && fb < kStageFreeMin) {
+        if (ok && basalt::core::gpu_mem_info(&fb, &tb) == hipSuccess && fb < kStageFreeMin) {
             ok = false;
             err = std::to_string(fb >> 20) + " MiB free beside its stage, a read needs " +
                   std::to_string(kStageFreeMin >> 20) + "; --peer-reserve-mib";
@@ -357,7 +358,7 @@ int Engine::init_prompt() {
             basalt::log::warn("basalt serve", "prompt split: off (CUDA%d: %s)", st.dev,
                               err.empty() ? "too few tier slots" : err.c_str());
             err.clear();
-            (void) cudaGetLastError();
+            (void) hipGetLastError();
             split_ready = false;
         }
     }

@@ -1,9 +1,10 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/ple_dev.cu - see include/basalt/models/qwen4exp/kernels/ple_dev.hpp.
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 #include <chrono>
 #include <mutex>
 #include <stdexcept>
@@ -120,19 +121,19 @@ const PleDev* ple_dev_get(const PleTable& table, const PleConsts& consts, std::s
     const uintptr_t b0 = held ? (uintptr_t) v.data : (uintptr_t) v.data & ~(uintptr_t) (page - 1);
     const uintptr_t b1 = ((uintptr_t) v.data + (size_t) v.n_rows * v.row_bytes + page - 1) & ~(uintptr_t) (page - 1);
     void* dp = (void*) v.device;
-    cudaError_t e = held ? cudaSuccess : cudaHostRegister((void*) b0, b1 - b0, cudaHostRegisterMapped | cudaHostRegisterPortable);
-    if (e == cudaSuccess && !held) e = cudaHostGetDevicePointer(&dp, (void*) b0, 0);
+    hipError_t e = held ? hipSuccess : hipHostRegister((void*) b0, b1 - b0, hipHostRegisterMapped | hipHostRegisterPortable);
+    if (e == hipSuccess && !held) e = hipHostGetDevicePointer(&dp, (void*) b0, 0);
     float *bias = nullptr, *mul1 = nullptr;
-    if (e == cudaSuccess && v.fmt == 1) {
-        e = cudaMalloc((void**) &bias, sizeof(float) * PLE_N_HEADS * v.hd);
-        if (e == cudaSuccess) e = cudaMalloc((void**) &mul1, sizeof(float) * 1021);
-        if (e == cudaSuccess) e = cudaMemcpy(bias, v.head_bias, sizeof(float) * PLE_N_HEADS * v.hd, cudaMemcpyHostToDevice);
-        if (e == cudaSuccess) e = cudaMemcpy(mul1, v.mul1_by_sum, sizeof(float) * 1021, cudaMemcpyHostToDevice);
+    if (e == hipSuccess && v.fmt == 1) {
+        e = hipMalloc((void**) &bias, sizeof(float) * PLE_N_HEADS * v.hd);
+        if (e == hipSuccess) e = hipMalloc((void**) &mul1, sizeof(float) * 1021);
+        if (e == hipSuccess) e = hipMemcpy(bias, v.head_bias, sizeof(float) * PLE_N_HEADS * v.hd, hipMemcpyHostToDevice);
+        if (e == hipSuccess) e = hipMemcpy(mul1, v.mul1_by_sum, sizeof(float) * 1021, hipMemcpyHostToDevice);
     }
-    if (e != cudaSuccess) {
-        cudaGetLastError();
+    if (e != hipSuccess) {
+        hipGetLastError();
         g_failed = true;
-        why = std::string("the table's registration failed: ") + cudaGetErrorString(e);
+        why = std::string("the table's registration failed: ") + hipGetErrorString(e);
         return nullptr;
     }
     g_dev.rows = (const uint8_t*) dp + ((uintptr_t) v.data - b0);
@@ -157,9 +158,9 @@ const PleDev* ple_dev_get(const PleTable& table, const PleConsts& consts, std::s
 
 void ple_dev_gather(const PleDev& d, const int32_t* tokens, const int32_t* prev2, int T, float* out, void* stream) {
     if (T < 1 || d.rows == nullptr) throw std::invalid_argument("ple_dev_gather: no table or no tokens");
-    ple_dev_gather_kernel<<<dim3(PLE_N_HEADS, (unsigned) T), PLE_HEAD_DIM, 0, (cudaStream_t) stream>>>(d, tokens, prev2, out);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("ple_dev_gather: ") + cudaGetErrorString(e));
+    ple_dev_gather_kernel<<<dim3(PLE_N_HEADS, (unsigned) T), PLE_HEAD_DIM, 0, (hipStream_t) stream>>>(d, tokens, prev2, out);
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("ple_dev_gather: ") + hipGetErrorString(e));
 }
 
 }  // namespace basalt::kernels

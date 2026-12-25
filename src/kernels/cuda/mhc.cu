@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // Hyper-connections: adapted from build_hc_mixes, build_hc_sinkhorn, build_hc_pre and build_hc_post in the llama.cpp
 // support for a model with hyper-connections (src/models/ of llama.cpp).
 // MIT License
@@ -22,7 +24,7 @@
 // SOFTWARE.
 #include "basalt/kernels/mhc.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <stdexcept>
@@ -35,7 +37,7 @@ constexpr int kSlots = kHcCoef + 1;    // per partial: 24 dot products and the s
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
@@ -272,7 +274,7 @@ hc_partial_decode_3mix_kernel(const float* __restrict__ x, const float* __restri
 }
 
 __device__ __forceinline__ void hc_cp16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // Prompt-chunk mHC partials: 3-stage cp.async 2D-tiled FP32 GEMM (BT x 24) + fused sum-of-squares per split.
@@ -313,7 +315,7 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
     const int preload = min(ST - 1, n_stages);
     for (int stg = 0; stg < preload; ++stg) {
         issue_stage(stg, stg);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     }
 
     float acc[RT][RN] = {};
@@ -321,14 +323,14 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
     for (int stg = 0; stg < n_stages; ++stg) {
         const int cur = stg % ST;
         const int rem_after = min(ST - 2, (n_stages - 1) - stg);
-        if (rem_after == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
-        else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if (rem_after == 1) __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
+        else __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
         __syncthreads();
 
         if (stg + (ST - 1) < n_stages) {
             const int nxt = (stg + ST - 1) % ST;
             issue_stage(nxt, stg + ST - 1);
-            asm volatile("cp.async.commit_group;" ::: "memory");
+            __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
         }
 
 #pragma unroll
@@ -361,9 +363,9 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
 
 #pragma unroll
     for (int i = 0; i < RT; ++i) {
-        ss[i] += __shfl_xor_sync(0xffffffffu, ss[i], 1);
-        ss[i] += __shfl_xor_sync(0xffffffffu, ss[i], 2);
-        ss[i] += __shfl_xor_sync(0xffffffffu, ss[i], 4);
+        ss[i] += w32_shfl_xor(0xffffffffu, ss[i], 1);
+        ss[i] += w32_shfl_xor(0xffffffffu, ss[i], 2);
+        ss[i] += w32_shfl_xor(0xffffffffu, ss[i], 4);
     }
 
 #pragma unroll
@@ -394,27 +396,27 @@ __device__ void hc_coef_token(const float* __restrict__ ws, const float* __restr
         m *= rs;
     }
     mix_s[lane] = m;
-    __syncwarp();
+    w32_syncwarp();
     const float sc0 = scale[0], sc1 = scale[1], sc2 = scale[2];
     if (lane < 4) coef[lane] = sigmoidf(mix_s[lane] * sc0 + base[lane]) + hc_eps;
     else if (lane < 8) coef[lane] = 2.f * sigmoidf(mix_s[lane] * sc1 + base[lane]);
     // comb element e = src*4 + dst
     const int e = lane & 15;
     float v = mix_s[8 + e] * sc2 + base[8 + e];
-    float mx = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+    float mx = fmaxf(v, w32_shfl_xor(0xffffffffu, v, 1));
+    mx = fmaxf(mx, w32_shfl_xor(0xffffffffu, mx, 2));
     v = expf(v - mx);
-    float sm = v + __shfl_xor_sync(0xffffffffu, v, 1);
-    sm += __shfl_xor_sync(0xffffffffu, sm, 2);
+    float sm = v + w32_shfl_xor(0xffffffffu, v, 1);
+    sm += w32_shfl_xor(0xffffffffu, sm, 2);
     v = v / sm + hc_eps;
     for (int it = 0; it < iters; ++it) {
         if (it > 0) {
-            float r = v + __shfl_xor_sync(0xffffffffu, v, 1);
-            r += __shfl_xor_sync(0xffffffffu, r, 2);
+            float r = v + w32_shfl_xor(0xffffffffu, v, 1);
+            r += w32_shfl_xor(0xffffffffu, r, 2);
             v = v / (r + hc_eps);
         }
-        float c = v + __shfl_xor_sync(0xffffffffu, v, 4);
-        c += __shfl_xor_sync(0xffffffffu, c, 8);
+        float c = v + w32_shfl_xor(0xffffffffu, v, 4);
+        c += w32_shfl_xor(0xffffffffu, c, 8);
         v = v / (c + hc_eps);
     }
     if (lane < 16) coef[8 + e] = v;
@@ -490,6 +492,97 @@ __global__ void hc_post_kernel(const float* __restrict__ f, const float* __restr
                 i, out + (size_t) t * kHcMult * n_embd);
 }
 
+
+// ---- gfx906 port, round 7: a decode token's sublayer entry in one launch -------------------------------------------------
+// hc_pre_rms_norm (row_norm.cu) and hc_mixes both only read the streams x: blocks 0 .. kHcSplits*kHcCoef-1 run
+// hc_partial_kernel's (split, mix) partials, block kHcSplits*kHcCoef runs hc_pre_rms_norm_kernel's row, and the last
+// partial block to finish (a device counter, reset by that block for the next launch) runs hc_coef_kernel's token. Each
+// piece is its kernel's code on the same data, so every bit matches the three launches (hc_check in the session tests it).
+constexpr int kNormMaxVec = 8;   // row_norm.cu's kMaxVec: n <= 4 * kNormMaxVec * kThreads
+
+// row_norm.cu's rms_scale_store, verbatim
+__device__ __forceinline__ void hc_rms_scale_store(float4 (&v)[kNormMaxVec], int n, const float* __restrict__ w, float eps,
+                                                   float* __restrict__ out, float* red) {
+    const int n4 = n >> 2;
+    float ss = 0.f;
+#pragma unroll
+    for (int c = 0; c < kNormMaxVec; ++c) {
+        if (threadIdx.x + c * kThreads < n4) {
+            ss = fmaf(v[c].x, v[c].x, ss);
+            ss = fmaf(v[c].y, v[c].y, ss);
+            ss = fmaf(v[c].z, v[c].z, ss);
+            ss = fmaf(v[c].w, v[c].w, ss);
+        }
+    }
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    float t = 0.f;
+#pragma unroll
+    for (int i = 0; i < kThreads / 32; ++i) t += red[i];
+    const float scale = rsqrtf(t / (float) n + eps);
+#pragma unroll
+    for (int c = 0; c < kNormMaxVec; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        if (i < n4) {
+            const float4 wv = make_float4(w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3]);
+            reinterpret_cast<float4*>(out)[i] =
+                make_float4(v[c].x * scale * wv.x, v[c].y * scale * wv.y, v[c].z * scale * wv.z, v[c].w * scale * wv.w);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kThreads)
+hc_mix_norm_decode_kernel(const float* __restrict__ x, const float* __restrict__ fn, int flat, float* ws,
+                          const float* __restrict__ scale, const float* __restrict__ base, float rms_eps, float hc_eps,
+                          int iters, float* __restrict__ coef, unsigned* counter, const float* __restrict__ pre,
+                          const float* __restrict__ w, int n, float eps, float* __restrict__ cur, float* __restrict__ out) {
+    __shared__ float red[kThreads / 32];
+    __shared__ float wsl[kHcSplits * kSlots];
+    __shared__ float mix_s[32];
+    __shared__ int last;
+    constexpr int kParts = kHcSplits * kHcCoef;
+    if (blockIdx.x == kParts) {   // hc_pre_rms_norm_kernel, token 0
+        const int n4 = n >> 2;
+        float p[kHcMult];
+#pragma unroll
+        for (int s = 0; s < kHcMult; ++s) p[s] = pre[s];
+        const float4* xv = reinterpret_cast<const float4*>(x);
+        float4 v[kNormMaxVec];
+#pragma unroll
+        for (int c = 0; c < kNormMaxVec; ++c) {
+            const int i = threadIdx.x + c * kThreads;
+            if (i < n4) {
+                float4 acc = xv[i];
+                acc.x *= p[0]; acc.y *= p[0]; acc.z *= p[0]; acc.w *= p[0];
+#pragma unroll
+                for (int s = 1; s < kHcMult; ++s) {
+                    const float4 q = xv[(size_t) s * n4 + i];
+                    acc.x = fmaf(q.x, p[s], acc.x); acc.y = fmaf(q.y, p[s], acc.y);
+                    acc.z = fmaf(q.z, p[s], acc.z); acc.w = fmaf(q.w, p[s], acc.w);
+                }
+                v[c] = acc;
+                reinterpret_cast<float4*>(cur)[i] = acc;
+            }
+        }
+        hc_rms_scale_store(v, n, w, eps, out, red);
+        return;
+    }
+    const int split = blockIdx.x % kHcSplits, mix = blockIdx.x / kHcSplits;
+    hc_partial(x, fn, flat, split, mix, ws + (size_t) split * kSlots, red);
+    if (threadIdx.x == 0) {
+        __threadfence();   // this block's partials (written by thread 0) before its count
+        last = atomicAdd(counter, 1u) == (unsigned) (kParts - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    // every partial landed: read them past this CU's L1 (another block on it may have left no line, but be sure)
+    for (int i = threadIdx.x; i < kHcSplits * kSlots; i += kThreads) wsl[i] = __builtin_nontemporal_load(ws + i);
+    __syncthreads();
+    if (threadIdx.x < 32) hc_coef_token(wsl, scale, base, flat, rms_eps, hc_eps, iters, coef, mix_s);
+    if (threadIdx.x == 0) *counter = 0u;
+}
 }  // namespace
 
 void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const float* hc_base, int n_tokens,
@@ -497,7 +590,7 @@ void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const f
     if (n_tokens <= 0) return;
     const int flat = kHcMult * a.n_embd;
     if (flat % (kHcSplits * 4) || a.sinkhorn_iters < 1) throw std::invalid_argument("hc_mixes: geometry");
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     if (n_tokens >= kHcTokMin && flat / kHcSplits / 4 <= kHcMaxV * kThreads) {
         const int full = n_tokens / kHcTok, rem = n_tokens - full * kHcTok;   // whole blocks, then the tail
         hc_partial_tok_kernel<<<dim3(kHcSplits, full), kThreads, 0, st>>>(x, hc_fn, flat, workspace);
@@ -518,7 +611,19 @@ void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const f
     }
     hc_coef_kernel<<<(n_tokens + 3) / 4, 128, 0, st>>>(workspace, hc_scale, hc_base, flat, n_tokens, a.rms_eps, a.hc_eps,
                                                        a.sinkhorn_iters, coef);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
+}
+
+void hc_mix_norm_decode(const float* x, const float* hc_fn, const float* hc_scale, const float* hc_base, const HcArgs& a,
+                        float* workspace, float* coef, unsigned* counter, const float* pre, const float* norm_w, float eps,
+                        float* cur, float* out, void* stream) {
+    const int flat = kHcMult * a.n_embd;
+    if (flat % (kHcSplits * 4) || a.sinkhorn_iters < 1 || a.n_embd % 4 || a.n_embd > 4 * kNormMaxVec * kThreads)
+        throw std::invalid_argument("hc_mix_norm_decode: geometry");
+    hc_mix_norm_decode_kernel<<<kHcSplits * kHcCoef + 1, kThreads, 0, (hipStream_t) stream>>>(
+        x, hc_fn, flat, workspace, hc_scale, hc_base, a.rms_eps, a.hc_eps, a.sinkhorn_iters, coef, counter, pre, norm_w,
+        a.n_embd, eps, cur, out);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, const float* hc_base, int n_tokens,
@@ -530,7 +635,12 @@ void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, 
         hc_mixes(x, hc_fn, hc_scale, hc_base, n_tokens, a, workspace, coef, stream);
         return;
     }
-    cudaStream_t st = (cudaStream_t) stream;
+    if (BASALT_HIP) {   // HIP port: hc_partial_tiled_kernel (cp.async) is a stub; the per-token kernels serve
+        hc_mixes(x, hc_fn, hc_scale, hc_base, n_tokens, a, workspace, coef, stream);
+        return;
+    }
+    BASALT_GFX906_STUB("hc_partial_tiled_kernel (cp.async)");   // HIP port M0 (unreachable)
+    hipStream_t st = (hipStream_t) stream;
     if (n_tokens < 512) {
         hc_partial_tiled_kernel<16, 32, 3, 8, 8>
             <<<dim3(kHcSplits, (n_tokens + 15) / 16), 64, 0, st>>>(x, hc_fn, flat, n_tokens, workspace);
@@ -540,22 +650,22 @@ void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, 
     }
     hc_coef_kernel<<<(n_tokens + 3) / 4, 128, 0, st>>>(workspace, hc_scale, hc_base, flat, n_tokens, a.rms_eps, a.hc_eps,
                                                        a.sinkhorn_iters, coef);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void hc_pre(const float* x, const float* pre, int pre_stride, int n_tokens, int n_embd, float* out, void* stream) {
     const int n4 = n_embd / 4;
-    hc_pre_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, n_embd,
+    hc_pre_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (hipStream_t) stream>>>(x, pre, pre_stride, n_embd,
                                                                                          out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void hc_post(const float* f, const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
              float* out, void* stream) {
     const int n4 = n_embd / 4;
-    hc_post_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (cudaStream_t) stream>>>(f, x, coef, coef_stride,
+    hc_post_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (hipStream_t) stream>>>(f, x, coef, coef_stride,
                                                                                          n_embd, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 }  // namespace basalt::kernels

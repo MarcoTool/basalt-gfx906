@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/dflash2_parity.cpp - CPU vs GPU parity & solo/batched bit-identity tests for Inkling 2's
 // DFlash 2 block-diffusion drafter kernels (dflash2_kernels.hpp), both plain and inside PdlScope. Exit 77 without a GPU.
 #include "basalt/core/device_copy.hpp"
@@ -9,8 +10,8 @@
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -60,23 +61,23 @@ std::vector<uint16_t> bf16s(const std::vector<float>& v) {
 
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
-    cudaMalloc(&p, std::max<size_t>(h.size() * sizeof(T), 16));
-    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    hipMalloc(&p, std::max<size_t>(h.size() * sizeof(T), 16));
+    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice);
     return p;
 }
 
 template <class T> T* zeros(size_t n) {
     T* p = nullptr;
     const size_t b = std::max<size_t>(n * sizeof(T), 16);
-    cudaMalloc(&p, b);
-    cudaMemset(p, 0, b);
+    hipMalloc(&p, b);
+    hipMemset(p, 0, b);
     return p;
 }
 
 template <class T> std::vector<T> host(const T* d, size_t n) {
     std::vector<T> h(n);
-    cudaDeviceSynchronize();
-    basalt::core::device_copy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
+    hipDeviceSynchronize();
+    basalt::core::device_copy(h.data(), d, n * sizeof(T), hipMemcpyDeviceToHost);
     return h;
 }
 
@@ -106,13 +107,13 @@ void test_pack_tap_and_split_fc() {
     uint8_t *got_d = zeros<uint8_t>(q81_b), *ref_d = zeros<uint8_t>(q81_b);
     uint16_t *bf_got_d = zeros<uint16_t>((size_t) rows * kDf2Targets * E);
     uint16_t *bf_ref_d = zeros<uint16_t>((size_t) rows * kDf2Targets * E);
-    cudaStream_t st = nullptr;
-    cudaStreamCreate(&st);
+    hipStream_t st = nullptr;
+    hipStreamCreate(&st);
     dflash2_pack_tap_bf16(tap_d, (int64_t) tap_rows * E, rows, bf_got_d, st);
     basalt::kernels::wgemm::pack(cat_d, kDf2Targets * E, kDf2Targets * E, rows, bf_ref_d, st);
     dflash2_pack_tap_q8_1(tap_d, (int64_t) tap_rows * E, rows, got_d, st);
     basalt::kernels::native_quantize_q8_1(cat_d, ref_d, kDf2Targets * E, rows, st);
-    cudaStreamSynchronize(st);
+    hipStreamSynchronize(st);
 
     const bool ok_bf = (host(bf_got_d, (size_t) rows * kDf2Targets * E) == host(bf_ref_d, (size_t) rows * kDf2Targets * E));
     std::printf("  %-44s %s\n", "pack_tap_bf16 bitwise vs wgemm::pack", ok_bf ? "PASS" : "FAIL");
@@ -143,15 +144,15 @@ void test_pack_tap_and_split_fc() {
     std::printf("  %-44s %s\n", "split_fc_q8 exact block slice", ok_sp ? "PASS" : "FAIL");
     if (!ok_sp) ++failures;
 
-    cudaStreamDestroy(st);
-    cudaFree(tap_d);
-    cudaFree(cat_d);
-    cudaFree(got_d);
-    cudaFree(ref_d);
-    cudaFree(bf_got_d);
-    cudaFree(bf_ref_d);
-    cudaFree(fc_d);
-    cudaFree(sp_d);
+    hipStreamDestroy(st);
+    hipFree(tap_d);
+    hipFree(cat_d);
+    hipFree(got_d);
+    hipFree(ref_d);
+    hipFree(bf_got_d);
+    hipFree(bf_ref_d);
+    hipFree(fc_d);
+    hipFree(sp_d);
 }
 
 void test_conv2_and_qk_prep() {
@@ -260,14 +261,14 @@ void test_conv2_and_qk_prep() {
     std::printf("  %-44s %s\n", "norm_draft_pack solo vs batch bitwise", nd_id ? "PASS" : "FAIL");
     if (!nd_id) ++failures;
 
-    cudaFree(z_d); cudaFree(dyn_d); cudaFree(base_d); cudaFree(x_d); cudaFree(x2_d); cudaFree(y_d); cudaFree(act_d);
-    cudaFree(xn_sep_d); cudaFree(xn_fus_d); cudaFree(act_sep_d); cudaFree(act_fus_d);
-    cudaFree(q_d); cudaFree(kb_d); cudaFree(vb_d); cudaFree(qn_d); cudaFree(kn_d); cudaFree(nw_d); cudaFree(meta_d);
-    cudaFree(qout_b); cudaFree(qout_s);
+    hipFree(z_d); hipFree(dyn_d); hipFree(base_d); hipFree(x_d); hipFree(x2_d); hipFree(y_d); hipFree(act_d);
+    hipFree(xn_sep_d); hipFree(xn_fus_d); hipFree(act_sep_d); hipFree(act_fus_d);
+    hipFree(q_d); hipFree(kb_d); hipFree(vb_d); hipFree(qn_d); hipFree(kn_d); hipFree(nw_d); hipFree(meta_d);
+    hipFree(qout_b); hipFree(qout_s);
     for (int s = 0; s < count; ++s) {
-        cudaFree(kv_b.k[s]); cudaFree(kv_b.v[s]); cudaFree(kv_s.k[s]); cudaFree(kv_s.v[s]);
+        hipFree(kv_b.k[s]); hipFree(kv_b.v[s]); hipFree(kv_s.k[s]); hipFree(kv_s.v[s]);
     }
-    cudaFree(nd_act_b); cudaFree(nd_act_s); cudaFree(nd_hq_b); cudaFree(nd_hq_s); cudaFree(nd_f_b);
+    hipFree(nd_act_b); hipFree(nd_act_s); hipFree(nd_hq_b); hipFree(nd_hq_s); hipFree(nd_f_b);
 }
 
 void test_top16_and_selector() {
@@ -394,9 +395,9 @@ void test_top16_and_selector() {
     if (!sel_id_ok) ++failures;
     check_close("select calibrated full-vocab conf", got_conf_vec, ref_conf, 1e-4);
 
-    cudaFree(logits_d); cudaFree(scr_d); cudaFree(cand_d); cudaFree(tail_lse_d);
-    cudaFree(pred_d); cudaFree(succ_d); cudaFree(g_d); cudaFree(sc_tail_d); cudaFree(sc_cand_d); cudaFree(meta_d);
-    cudaFree(ids_d); cudaFree(ids_s); cudaFree(conf_d); cudaFree(conf_s);
+    hipFree(logits_d); hipFree(scr_d); hipFree(cand_d); hipFree(tail_lse_d);
+    hipFree(pred_d); hipFree(succ_d); hipFree(g_d); hipFree(sc_tail_d); hipFree(sc_cand_d); hipFree(meta_d);
+    hipFree(ids_d); hipFree(ids_s); hipFree(conf_d); hipFree(conf_s);
 }
 
 // A Q8 head in planes (int8 codes [V][E], then fp16 scales [V][NB]) and R draft rows in Q8_1, for the rescore tests.
@@ -597,8 +598,8 @@ void test_top16_rescore(bool bench) {
 
     bool rows_ok = true;
     for (const int n : {1, 3}) {
-        cudaMemset(cand_d, 0, (size_t) R * 2 * kDf2TopK * 4);
-        cudaMemset(tail_d, 0, (size_t) R * 2 * 4);
+        hipMemset(cand_d, 0, (size_t) R * 2 * kDf2TopK * 4);
+        hipMemset(tail_d, 0, (size_t) R * 2 * 4);
         for (int r0 = 0; r0 + n <= R; r0 += n) run(n, r0);
         const size_t done = (size_t) (R / n) * n;
         rows_ok = rows_ok && host(cand_d, done * 2 * kDf2TopK) == std::vector<int32_t>(cand_h.begin(), cand_h.begin() + done * 32) &&
@@ -619,33 +620,33 @@ void test_top16_rescore(bool bench) {
         // 192 MiB written before each call, then the logits read back into L2
         uint8_t* flush = zeros<uint8_t>((size_t) 192 << 20);
         float* warm = zeros<float>((size_t) R * V);
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
+        hipEvent_t e0, e1;
+        hipEventCreate(&e0);
+        hipEventCreate(&e1);
         for (const int n : {1, 3, 7}) {
             for (const bool rescored : {false, true}) {
                 double us = 0;
                 const int iters = 20;
                 for (int i = 0; i < iters + 2; ++i) {
-                    cudaMemsetAsync(flush, i & 0xff, (size_t) 192 << 20);
-                    cudaMemcpyAsync(warm, logits_d, (size_t) n * V * 4, cudaMemcpyDeviceToDevice);
-                    cudaEventRecord(e0);
+                    hipMemsetAsync(flush, i & 0xff, (size_t) 192 << 20);
+                    hipMemcpyAsync(warm, logits_d, (size_t) n * V * 4, hipMemcpyDeviceToDevice);
+                    hipEventRecord(e0);
                     dflash2_top16(logits_d, rescored ? planes_d : nullptr, true, hq_d, n, V, V, cap, scr_d, cand_d, tail_d,
                                   nullptr);
-                    cudaEventRecord(e1);
-                    cudaEventSynchronize(e1);
+                    hipEventRecord(e1);
+                    hipEventSynchronize(e1);
                     float ms = 0;
-                    cudaEventElapsedTime(&ms, e0, e1);
+                    hipEventElapsedTime(&ms, e0, e1);
                     if (i >= 2) us += 1e3 * ms;
                 }
                 std::printf("  bench top16 %s %d rows x %d: %.1f us (head cold, logits in L2)\n", rescored ? "Q8-rescored" : "unrescored", n, V,
                             us / iters);
             }
         }
-        cudaFree(flush);
-        cudaFree(warm);
+        hipFree(flush);
+        hipFree(warm);
     }
-    cudaFree(planes_d); cudaFree(hq_d); cudaFree(logits_d); cudaFree(scr_d); cudaFree(cand_d); cudaFree(tail_d);
+    hipFree(planes_d); hipFree(hq_d); hipFree(logits_d); hipFree(scr_d); hipFree(cand_d); hipFree(tail_d);
 }
 
 // The selector over rows whose top16 holds empty slots (id 0x7fffffff, logit -inf: fewer than 16 usable logits): it picks
@@ -720,8 +721,8 @@ void test_select_empty() {
     if (!ok) ++failures;
     if (!empty_ok) ++failures;
     if (ok) check_close("select: conf with empty slots", got_conf, ref_conf, 1e-4);
-    cudaFree(pred_d); cudaFree(succ_d); cudaFree(g_d); cudaFree(tail_d); cudaFree(cand_d); cudaFree(meta_d);
-    cudaFree(ids_d); cudaFree(conf_d);
+    hipFree(pred_d); hipFree(succ_d); hipFree(g_d); hipFree(tail_d); hipFree(cand_d); hipFree(meta_d);
+    hipFree(ids_d); hipFree(conf_d);
 }
 
 // The --draft-vocab shortlist: the head scores K columns, column c token map[c] (a scattered permutation of K of the
@@ -813,34 +814,34 @@ void test_top16_shortlist(bool bench) {
         int32_t* c7 = zeros<int32_t>((size_t) D * 2 * kDf2TopK);
         float* t7 = zeros<float>((size_t) D * 2);
         uint8_t* flush = zeros<uint8_t>((size_t) 192 << 20);
-        cudaStream_t st = nullptr;
-        cudaStreamCreate(&st);
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
+        hipStream_t st = nullptr;
+        hipStreamCreate(&st);
+        hipEvent_t e0, e1;
+        hipEventCreate(&e0);
+        hipEventCreate(&e1);
         for (const bool shortlist : {false, true}) {
             const int iters = 20;
             double us = 0;
             for (int i = 0; i < iters + 2; ++i) {
-                cudaMemsetAsync(flush, i & 0xff, (size_t) 192 << 20, st);   // head rows and logits out of L2
-                cudaEventRecord(e0, st);
+                hipMemsetAsync(flush, i & 0xff, (size_t) 192 << 20, st);   // head rows and logits out of L2
+                hipEventRecord(e0, st);
                 dflash2_top16(lg_d, planes_d, true, hq7_d, D, V, shortlist ? KS : V, cap, scr7, c7, t7, st,
                               shortlist ? m32_d : nullptr, KS);
-                cudaEventRecord(e1, st);
-                cudaEventSynchronize(e1);
+                hipEventRecord(e1, st);
+                hipEventSynchronize(e1);
                 float ms = 0;
-                cudaEventElapsedTime(&ms, e0, e1);
+                hipEventElapsedTime(&ms, e0, e1);
                 if (i >= 2) us += 1e3 * ms;
             }
             std::printf("  bench top16 %d rows x %d columns%s: %.1f us (after a 192 MiB flush)\n", D, shortlist ? KS : V,
                         shortlist ? " (shortlist)" : "", us / iters);
         }
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
-        cudaStreamDestroy(st);
-        cudaFree(lg_d); cudaFree(m32_d); cudaFree(hq7_d); cudaFree(scr7); cudaFree(c7); cudaFree(t7); cudaFree(flush);
+        hipEventDestroy(e0);
+        hipEventDestroy(e1);
+        hipStreamDestroy(st);
+        hipFree(lg_d); hipFree(m32_d); hipFree(hq7_d); hipFree(scr7); hipFree(c7); hipFree(t7); hipFree(flush);
     }
-    cudaFree(planes_d); cudaFree(hq_d); cudaFree(logits_d); cudaFree(map_d); cudaFree(scr_d); cudaFree(cand_d); cudaFree(tail_d);
+    hipFree(planes_d); hipFree(hq_d); hipFree(logits_d); hipFree(map_d); hipFree(scr_d); hipFree(cand_d); hipFree(tail_d);
 }
 
 // The selector with a shortlist: the card holds the listed tokens' pred/succ rows, an unlisted token's row is read from
@@ -874,12 +875,12 @@ void test_select_shortlist() {
     }
     uint16_t *pred_d = dev(pred_h), *succ_d = dev(succ_h), *pred_sd = dev(pred_s), *succ_sd = dev(succ_s);
     void *pred_host = nullptr, *succ_host = nullptr, *pred_view = nullptr, *succ_view = nullptr;
-    cudaHostAlloc(&pred_host, pred_h.size() * 2, cudaHostAllocMapped);
-    cudaHostAlloc(&succ_host, succ_h.size() * 2, cudaHostAllocMapped);
+    hipHostAlloc(&pred_host, pred_h.size() * 2, hipHostMallocMapped);
+    hipHostAlloc(&succ_host, succ_h.size() * 2, hipHostMallocMapped);
     std::memcpy(pred_host, pred_h.data(), pred_h.size() * 2);
     std::memcpy(succ_host, succ_h.data(), succ_h.size() * 2);
-    cudaHostGetDevicePointer(&pred_view, pred_host, 0);
-    cudaHostGetDevicePointer(&succ_view, succ_host, 0);
+    hipHostGetDevicePointer(&pred_view, pred_host, 0);
+    hipHostGetDevicePointer(&succ_view, succ_host, 0);
     float *g_d = dev(g_h), *tail_d = dev(tail_h);
     int32_t *cand_d = dev(cand_h), *meta_d = dev(meta_h), *col_d = dev(col);
     int32_t* ids_a = zeros<int32_t>((size_t) count * kDf2Block);
@@ -898,9 +899,9 @@ void test_select_shortlist() {
     const bool ok = ia == ib && std::memcmp(ca.data(), cb.data(), ca.size() * 4) == 0 && listed_unlisted;
     std::printf("  %-44s %s\n", "select shortlist: ids + conf vs whole tables", ok ? "bitwise PASS" : "FAIL");
     if (!ok) ++failures;
-    cudaFree(pred_d); cudaFree(succ_d); cudaFree(pred_sd); cudaFree(succ_sd); cudaFree(g_d); cudaFree(tail_d);
-    cudaFree(cand_d); cudaFree(meta_d); cudaFree(col_d); cudaFree(ids_a); cudaFree(ids_b); cudaFree(conf_a); cudaFree(conf_b);
-    cudaFreeHost(pred_host); cudaFreeHost(succ_host);
+    hipFree(pred_d); hipFree(succ_d); hipFree(pred_sd); hipFree(succ_sd); hipFree(g_d); hipFree(tail_d);
+    hipFree(cand_d); hipFree(meta_d); hipFree(col_d); hipFree(ids_a); hipFree(ids_b); hipFree(conf_a); hipFree(conf_b);
+    hipHostFree(pred_host); hipHostFree(succ_host);
 }
 
 // The selection's cutoffs, exact against the CPU. A 200,064-row head: in row 0 the 64th and 65th candidates tie on their
@@ -918,7 +919,7 @@ void test_top16_cutoffs() {
         float* tail_d = zeros<float>((size_t) R * 2);
         dflash2_top16(logits_d, head_d, planes, hq_d, R, h.V, h.V, cap, scr_d, cand_d, tail_d, nullptr);
         auto cand = host(cand_d, (size_t) R * 2 * kDf2TopK);
-        cudaFree(logits_d); cudaFree(hq_d); cudaFree(scr_d); cudaFree(cand_d); cudaFree(tail_d);
+        hipFree(logits_d); hipFree(hq_d); hipFree(scr_d); hipFree(cand_d); hipFree(tail_d);
         return cand;
     };
     {
@@ -937,7 +938,7 @@ void test_top16_cutoffs() {
         for (int i = 0; i < 200; ++i) logits[(size_t) V + (size_t) i * 997] = -INFINITY;
         uint8_t* planes_d = dev(h.planes);
         const auto cand = run(h, planes_d, true, logits, R);
-        cudaFree(planes_d);
+        hipFree(planes_d);
         std::printf("  %-44s %s\n", "top16 cutoffs: the fixture's ties in place", fixed ? "PASS" : "FAIL");
         if (!fixed) ++failures;
         check_top16_exact("top16 cutoffs: ties at ranks 64 and 16", h, logits, R, cand);
@@ -952,8 +953,8 @@ void test_top16_cutoffs() {
         uint8_t* q80_d = dev(packed_q8_0(h));
         const auto cp = run(h, planes_d, true, logits, R);
         const auto c0 = run(h, q80_d, false, logits, R);
-        cudaFree(planes_d);
-        cudaFree(q80_d);
+        hipFree(planes_d);
+        hipFree(q80_d);
         check_top16_exact("top16 short chunk + -inf, planes", h, logits, R, cp);
         check_top16_exact("top16 short chunk + -inf, Q8_0 blocks", h, logits, R, c0);
     }
@@ -969,8 +970,8 @@ void test_top16_cutoffs() {
         uint8_t* q80_d = dev(packed_q8_0(h));
         const auto cp = run(h, planes_d, true, logits, R);
         const auto c0 = run(h, q80_d, false, logits, R);
-        cudaFree(planes_d);
-        cudaFree(q80_d);
+        hipFree(planes_d);
+        hipFree(q80_d);
         check_top16_exact("top16 NaN logits, 10 left in a row, planes", h, logits, R, cp);
         check_top16_exact("top16 NaN logits, 10 left in a row, Q8_0", h, logits, R, c0);
     }
@@ -1038,19 +1039,19 @@ void test_head_screen(bool bench) {
     if (bench) {
         const int VB = 200064;
         void* pb = zeros<uint8_t>(basalt::kernels::nvfp4p::bytes(VB, kE));
-        cudaMemset(pb, 0x22, basalt::kernels::nvfp4p::bytes(VB, kE));   // finite codes and scales
+        hipMemset(pb, 0x22, basalt::kernels::nvfp4p::bytes(VB, kE));   // finite codes and scales
         float* lb = zeros<float>((size_t) D * VB);
         for (const int n : {4, 64, 256, 320}) {
-            cudaEvent_t e0, e1;
-            cudaEventCreate(&e0);
-            cudaEventCreate(&e1);
+            hipEvent_t e0, e1;
+            hipEventCreate(&e0);
+            hipEventCreate(&e1);
             fd::product(pb, scale, VB, kE, act, gs, n, lb, VB, false, nullptr);
-            cudaEventRecord(e0);
+            hipEventRecord(e0);
             for (int i = 0; i < 20; ++i) fd::product(pb, scale, VB, kE, act, gs, n, lb, VB, false, nullptr);
-            cudaEventRecord(e1);
-            cudaEventSynchronize(e1);
+            hipEventRecord(e1);
+            hipEventSynchronize(e1);
             float ms = 0;
-            cudaEventElapsedTime(&ms, e0, e1);
+            hipEventElapsedTime(&ms, e0, e1);
             const double us = 1e3 * ms / 20;
             std::printf("  bench head screen %d x %d: %.1f us, %.0f TFLOP/s, %.0f GB/s of planes\n", VB, n, us,
                         2.0 * VB * kE * n / (us * 1e6), (double) basalt::kernels::nvfp4p::bytes(VB, kE) / (us * 1e3));
@@ -1060,7 +1061,7 @@ void test_head_screen(bool bench) {
 
 int main(int argc, char** argv) {
     int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+    if (hipGetDeviceCount(&count) != hipSuccess || count == 0) {
         std::printf("inkling2_dflash2_parity: no CUDA device, skipping\n");
         return 77;
     }

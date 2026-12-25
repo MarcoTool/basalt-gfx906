@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/glm5next/forward.cpp - see forward.hpp. The layer composition follows the sibling DeepSeek 4.1 session,
 // which runs the same shared mHC kernels: a sublayer's mixes run beside its collapse, the attention sublayer's `pre`
 // collapses the streams for the FFN, and the previous layer's FFN `pre` feeds this layer's attention.
@@ -41,7 +42,7 @@
 #include "models/glm5next/prompt_moe.hpp"
 #include "models/glm5next/session.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -59,9 +60,9 @@ constexpr int kHcCoef = kernels::kHcCoef;   // 24: pre(4) + post(4) + comb(16)
 constexpr int kHcMult = kernels::kHcMult;   // the stream count
 constexpr int32_t kNoCell = INT32_MIN;      // cell_expand's sentinel for a missing cell
 
-bool ck(cudaError_t e, const char* what, std::string& err) {
-    if (e == cudaSuccess) return true;
-    err = std::string("glm5next forward: ") + what + ": " + cudaGetErrorString(e);
+bool ck(hipError_t e, const char* what, std::string& err) {
+    if (e == hipSuccess) return true;
+    err = std::string("glm5next forward: ") + what + ": " + hipGetErrorString(e);
     return false;
 }
 
@@ -216,9 +217,9 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     // this is not the window's worth, so it is not what grow() allocates and prefillp::window_units bounds.
     if (err.empty() && kqmax_ > 0) {
         const size_t qbytes = kernels::native_q8_1_bytes(kqmax_, kMmvqCols) + kQ8Slack;
-        if (!ck(cudaMalloc(&dq8_, qbytes), "quantized projection activations", err) ||
-            !ck(cudaMemset(dq8_, 0, qbytes), "quantized projection activations", err)) {
-            if (dq8_) cudaFree(dq8_);
+        if (!ck(hipMalloc(&dq8_, qbytes), "quantized projection activations", err) ||
+            !ck(hipMemset(dq8_, 0, qbytes), "quantized projection activations", err)) {
+            if (dq8_) hipFree(dq8_);
             dq8_ = nullptr;
         } else {
             held_bytes_ += qbytes;
@@ -240,21 +241,21 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     // its link is still copying in). A block is the tier's window, not the prompt chunk's, so these do not grow with
     // the window: they are not part of what grow() allocates and prefillp::window_units bounds.
     if (model_.tier()) {
-        if (!ck(cudaMalloc(&x_q8_, kernels::native_q8_1_bytes(E, kExpertRows)), "expert activations", err) ||
-            !ck(cudaMalloc(&ex_scr_, kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp)),
+        if (!ck(hipMalloc(&x_q8_, kernels::native_q8_1_bytes(E, kExpertRows)), "expert activations", err) ||
+            !ck(hipMalloc(&ex_scr_, kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp)),
                 "expert scratch", err) ||
-            !ck(cudaMalloc(reinterpret_cast<void**>(&ex_rows_), (size_t) kMaxSumRows * E * sizeof(float)),
+            !ck(hipMalloc(reinterpret_cast<void**>(&ex_rows_), (size_t) kMaxSumRows * E * sizeof(float)),
                 "expert rows", err) ||
-            !ck(cudaMalloc(reinterpret_cast<void**>(&plan_dev_[0]), sizeof(ExpertPlan)), "expert plan", err) ||
-            !ck(cudaMalloc(reinterpret_cast<void**>(&plan_dev_[1]), sizeof(ExpertPlan)), "expert plan 2", err))
+            !ck(hipMalloc(reinterpret_cast<void**>(&plan_dev_[0]), sizeof(ExpertPlan)), "expert plan", err) ||
+            !ck(hipMalloc(reinterpret_cast<void**>(&plan_dev_[1]), sizeof(ExpertPlan)), "expert plan 2", err))
             return;
         held_bytes_ += kernels::native_q8_1_bytes(E, kExpertRows) +
                        kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp) +
                        (uint64_t) kMaxSumRows * E * sizeof(float) + 2 * sizeof(ExpertPlan);
         // The word the sums of blocks whose rows the CPU pool or a second card fill queue behind. The card spins on
         // it in host memory, mapped like the rows those writers land.
-        if (!ck(cudaHostAlloc(&h_join_, 64, cudaHostAllocMapped | cudaHostAllocPortable), "join word", err) ||
-            !ck(cudaHostGetDevicePointer(&d_join_, h_join_, 0), "join word mapping", err))
+        if (!ck(hipHostAlloc(&h_join_, 64, hipHostMallocMapped | hipHostMallocPortable), "join word", err) ||
+            !ck(hipHostGetDevicePointer(&d_join_, h_join_, 0), "join word mapping", err))
             return;
         // A prompt chunk's experts batched per expert, when the MMQ products cover every layer's formats; otherwise a
         // chunk runs through the blocks a decode window does.
@@ -270,7 +271,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     int n_kda = 0;
     for (int l = 0; l < geo_.n_model_layers(); ++l) if (!geo_.is_mla(l)) ++n_kda;
     if (n_kda == 0) { ok_ = true; return; }
-    if (!ck(cudaMalloc(reinterpret_cast<void**>(&conv_pack_),
+    if (!ck(hipMalloc(reinterpret_cast<void**>(&conv_pack_),
                        (size_t) n_kda * 3 * geo_.conv * D * sizeof(float)), "packed KDA conv", err)) return;
     held_bytes_ += (uint64_t) n_kda * 3 * geo_.conv * D * sizeof(float);
     std::vector<float> host, trans;
@@ -293,7 +294,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
                 break;
             }
             host.resize((size_t) geo_.conv * D);
-            if (!ck(cudaMemcpy(host.data(), c->ptr, host.size() * sizeof(float), cudaMemcpyDeviceToHost),
+            if (!ck(hipMemcpy(host.data(), c->ptr, host.size() * sizeof(float), hipMemcpyDeviceToHost),
                     "KDA conv tap", err)) break;
             // The pack's dim 0 (the taps) is contiguous: element (tap, chan) sits at chan*conv + tap. kda_front wants
             // conv[s][tap][chan] with chan contiguous, so the two axes swap here, on the host, once per layer.
@@ -306,8 +307,8 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
             for (int d = 0; d < D; ++d)
                 for (int tap = 0; tap < geo_.conv; ++tap)
                     trans[(size_t) tap * D + d] = host[(size_t) d * geo_.conv + tap];
-            if (!ck(cudaMemcpy(conv_pack_ + ((size_t) kl * 3 + s) * geo_.conv * D, trans.data(),
-                              trans.size() * sizeof(float), cudaMemcpyHostToDevice), "packed KDA conv", err)) break;
+            if (!ck(hipMemcpy(conv_pack_ + ((size_t) kl * 3 + s) * geo_.conv * D, trans.data(),
+                              trans.size() * sizeof(float), hipMemcpyHostToDevice), "packed KDA conv", err)) break;
         }
         if (!err.empty()) break;
         ++kl;
@@ -320,9 +321,9 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     // a grouped kernel and a tier of their own. Short of any of that every token stays a full forward, which is what
     // the line below says in so many words.
     if (ok_ && geo_.nextn > 0 && geo_.index_share_mtp && model_.has_draft_experts() && model_.draft_tier()) {
-        if (ck(cudaMalloc(reinterpret_cast<void**>(&mtp_prev_h_), (size_t) kMtpKeep * E * sizeof(float)),
+        if (ck(hipMalloc(reinterpret_cast<void**>(&mtp_prev_h_), (size_t) kMtpKeep * E * sizeof(float)),
                "drafter hidden", err) &&
-            ck(cudaMalloc(reinterpret_cast<void**>(&mtp_logits_), (size_t) geo_.n_vocab * sizeof(float)),
+            ck(hipMalloc(reinterpret_cast<void**>(&mtp_logits_), (size_t) geo_.n_vocab * sizeof(float)),
                "drafter logits", err))
             drafts_ = true;
     } else if (ok_ && geo_.nextn > 0 && model_.drafting_asked()) {
@@ -337,17 +338,17 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     }
     if (ok_ && model_.wide_windows_asked()) {
         const uint64_t b = (uint64_t) n_kda * kda_first_floats(geo_) * sizeof(float);
-        if (ck(cudaMalloc(reinterpret_cast<void**>(&kda_first_), b), "drafted window's KDA state", err))
+        if (ck(hipMalloc(reinterpret_cast<void**>(&kda_first_), b), "drafted window's KDA state", err))
             held_bytes_ += b;
     }
     ok_ = ok_ && err.empty();
     if (!ok_) {
-        cudaFree(kda_first_);
+        hipFree(kda_first_);
         kda_first_ = nullptr;
-        cudaFree(conv_pack_);
+        hipFree(conv_pack_);
         conv_pack_ = nullptr;
-        cudaFree(mtp_prev_h_);
-        cudaFree(mtp_logits_);
+        hipFree(mtp_prev_h_);
+        hipFree(mtp_logits_);
         mtp_prev_h_ = mtp_logits_ = nullptr;
         drafts_ = false;
         if (err.empty()) err = "glm5next forward: the pack has fewer KDA layers than its geometry describes";
@@ -361,37 +362,37 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
 
 GlmForward::~GlmForward() {
     free_scratch();
-    cudaFree(big_val_);
+    hipFree(big_val_);
     for (float* p : fp32_val_)
-        if (p) cudaFree(p);
-    if (conv_pack_) cudaFree(conv_pack_);
-    if (x_q8_) cudaFree(x_q8_);
-    if (dq8_) cudaFree(dq8_);
-    if (hq8_) cudaFree(hq8_);
-    if (mmq_xq_) cudaFree(mmq_xq_);
-    if (mmq_ids_) cudaFree(mmq_ids_);
-    if (mmq_bounds_) cudaFree(mmq_bounds_);
-    if (row_rows_) cudaFree(row_rows_);
-    if (kda_first_) cudaFree(kda_first_);
-    if (mtp_prev_h_) cudaFree(mtp_prev_h_);
-    if (mtp_prev_ids_) cudaFree(mtp_prev_ids_);
-    if (mtp_logits_) cudaFree(mtp_logits_);
+        if (p) hipFree(p);
+    if (conv_pack_) hipFree(conv_pack_);
+    if (x_q8_) hipFree(x_q8_);
+    if (dq8_) hipFree(dq8_);
+    if (hq8_) hipFree(hq8_);
+    if (mmq_xq_) hipFree(mmq_xq_);
+    if (mmq_ids_) hipFree(mmq_ids_);
+    if (mmq_bounds_) hipFree(mmq_bounds_);
+    if (row_rows_) hipFree(row_rows_);
+    if (kda_first_) hipFree(kda_first_);
+    if (mtp_prev_h_) hipFree(mtp_prev_h_);
+    if (mtp_prev_ids_) hipFree(mtp_prev_ids_);
+    if (mtp_logits_) hipFree(mtp_logits_);
     for (void* p : mmq_pad_)
-        if (p) cudaFree(p);
+        if (p) hipFree(p);
     delete mmq_;
-    if (ex_scr_) cudaFree(ex_scr_);
-    if (ex_rows_) cudaFree(ex_rows_);
+    if (ex_scr_) hipFree(ex_scr_);
+    if (ex_rows_) hipFree(ex_rows_);
     for (void* p : plan_dev_)
-        if (p) cudaFree(p);
-    if (h_join_) cudaFreeHost(h_join_);
+        if (p) hipFree(p);
+    if (h_join_) hipHostFree(h_join_);
     delete prompt_;
-    if (h_ids_) cudaFreeHost(h_ids_);
-    if (h_x_) cudaFreeHost(h_x_);
+    if (h_ids_) hipHostFree(h_ids_);
+    if (h_x_) hipHostFree(h_x_);
     delete s_;
 }
 
 void GlmForward::free_scratch() {
-    for (void* b : scratch_blocks_) cudaFree(b);
+    for (void* b : scratch_blocks_) hipFree(b);
     scratch_blocks_.clear();
     scratch_units_ = 0;
     cap_ = 0;
@@ -405,15 +406,15 @@ void GlmForward::free_scratch() {
 
 bool GlmForward::pin_rows(int T, std::string& err) {
     if (T <= pin_cap_) return true;
-    if (h_ids_) cudaFreeHost(h_ids_);
-    if (h_x_) cudaFreeHost(h_x_);
+    if (h_ids_) hipHostFree(h_ids_);
+    if (h_x_) hipHostFree(h_x_);
     h_ids_ = nullptr;
     h_x_ = nullptr;
     pin_cap_ = 0;
-    if (!ck(cudaHostAlloc(reinterpret_cast<void**>(&h_ids_), (size_t) T * geo_.n_used * sizeof(int32_t),
-                          cudaHostAllocDefault), "pinned expert ids", err) ||
-        !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_x_), (size_t) T * geo_.n_embd * sizeof(float),
-                          cudaHostAllocDefault), "pinned expert activations", err))
+    if (!ck(hipHostAlloc(reinterpret_cast<void**>(&h_ids_), (size_t) T * geo_.n_used * sizeof(int32_t),
+                          hipHostMallocDefault), "pinned expert ids", err) ||
+        !ck(hipHostAlloc(reinterpret_cast<void**>(&h_x_), (size_t) T * geo_.n_embd * sizeof(float),
+                          hipHostMallocDefault), "pinned expert activations", err))
         return false;
     pin_cap_ = T;
     return true;
@@ -421,7 +422,7 @@ bool GlmForward::pin_rows(int T, std::string& err) {
 
 void GlmForward::release_wide_window() {
     if (cap_ <= kExpertRows) return;
-    cudaStreamSynchronize(session_.stream());
+    hipStreamSynchronize(session_.stream());
     free_scratch();
 }
 
@@ -442,14 +443,14 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     Scratch* s = s_;
     auto alloc = [&](float** p, size_t n, const char* what) {
         if (!n) return true;
-        if (!ck(cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(float)), what, err)) return false;
+        if (!ck(hipMalloc(reinterpret_cast<void**>(p), n * sizeof(float)), what, err)) return false;
         scratch_blocks_.push_back(*p);
         scratch_units_ += n;
         return true;
     };
     auto alloc_i = [&](int32_t** p, size_t n, const char* what) {
         if (!n) return true;
-        if (!ck(cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(int32_t)), what, err)) return false;
+        if (!ck(hipMalloc(reinterpret_cast<void**>(p), n * sizeof(int32_t)), what, err)) return false;
         scratch_blocks_.push_back(*p);
         scratch_units_ += n;
         return true;
@@ -504,12 +505,12 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
         good &= alloc(&s->mtp_cat, TE * 2, "drafter merge rows");
         // The cells of the window's last row outlive the window in `mtp_prev_ids_`, at the same row stride.
         if (mtp_sel_stride_ != n_sel_max) {
-            cudaFree(mtp_prev_ids_);
+            hipFree(mtp_prev_ids_);
             mtp_prev_ids_ = nullptr;
             mtp_sel_stride_ = 0;
             mtp_prev_pos_ = -1;
             mtp_keep_ = 0;
-            if (ck(cudaMalloc(reinterpret_cast<void**>(&mtp_prev_ids_),
+            if (ck(hipMalloc(reinterpret_cast<void**>(&mtp_prev_ids_),
                               (size_t) kMtpKeep * n_sel_max * sizeof(int32_t)), "drafter cells", err))
                 mtp_sel_stride_ = n_sel_max;
             else
@@ -543,7 +544,7 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     // collapses with learned pre weights (feeding it the last block's FFN pre instead summed the streams at ~2, not 1,
     // and mixed them by the FFN's idea of which stream matters).
     std::vector<float> h((size_t) T * kHcMult, 1.0f / kHcMult);
-    if (!ck(cudaMemcpy(s->hc_head, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice), "the head collapse",
+    if (!ck(hipMemcpy(s->hc_head, h.data(), h.size() * sizeof(float), hipMemcpyHostToDevice), "the head collapse",
             err)) { free_scratch(); return false; }
     if (mmq_ && !grow_mmq(T, err)) { free_scratch(); return false; }
     cap_ = T;
@@ -660,10 +661,10 @@ bool GlmForward::proj_heads(const DevTensor* w, const float* x, float* y, int T,
         head_bytes == kernels::native_mmvq_weight_bytes(kQ8_0, K, N)) {
         const size_t need = kernels::native_q8_1_bytes(K, H);
         if (need > hq8_bytes_) {
-            cudaFree(hq8_);
+            hipFree(hq8_);
             hq8_ = nullptr;
             hq8_bytes_ = 0;
-            if (!ck(cudaMalloc(&hq8_, need), "per-head activations", err)) return false;
+            if (!ck(hipMalloc(&hq8_, need), "per-head activations", err)) return false;
             hq8_bytes_ = need;
         }
         kernels::native_quantize_q8_1(x, hq8_, K, H, session_.stream());
@@ -678,7 +679,7 @@ bool GlmForward::proj_heads(const DevTensor* w, const float* x, float* y, int T,
         return true;
     }
     head_major(x, s_->head_t, T, H, K, session_.stream());
-    if (!ck(cudaGetLastError(), "head-major activations", err)) return false;
+    if (!ck(hipGetLastError(), "head-major activations", err)) return false;
     // A product writes its rows one after another, so one head's [T][N] block needs a home of its own; `y`'s rows are
     // token-major, with the heads inside them, so each block goes back into its head's slice of every token's row.
     for (int h = 0; h < H; ++h) {
@@ -704,20 +705,20 @@ bool GlmForward::grow_mmq(int rows, std::string& err) {
     if (rows <= mmq_cap_) return true;
     void* xq = nullptr;
     int32_t* ids = nullptr;
-    if (!ck(cudaMalloc(&xq, prefill::mmq::q8_bytes(rows, kqmax_)), "wide-window activations", err) ||
-        !ck(cudaMalloc(reinterpret_cast<void**>(&ids), (size_t) rows * sizeof(int32_t)), "wide-window row map", err)) {
-        if (xq) cudaFree(xq);
-        if (ids) cudaFree(ids);
+    if (!ck(hipMalloc(&xq, prefill::mmq::q8_bytes(rows, kqmax_)), "wide-window activations", err) ||
+        !ck(hipMalloc(reinterpret_cast<void**>(&ids), (size_t) rows * sizeof(int32_t)), "wide-window row map", err)) {
+        if (xq) hipFree(xq);
+        if (ids) hipFree(ids);
         return false;
     }
     if (!mmq_bounds_ &&
-        !ck(cudaMalloc(reinterpret_cast<void**>(&mmq_bounds_), 2 * sizeof(int32_t)), "wide-window bounds", err)) {
-        cudaFree(xq);
-        cudaFree(ids);
+        !ck(hipMalloc(reinterpret_cast<void**>(&mmq_bounds_), 2 * sizeof(int32_t)), "wide-window bounds", err)) {
+        hipFree(xq);
+        hipFree(ids);
         return false;
     }
-    if (mmq_xq_) cudaFree(mmq_xq_);
-    if (mmq_ids_) cudaFree(mmq_ids_);
+    if (mmq_xq_) hipFree(mmq_xq_);
+    if (mmq_ids_) hipFree(mmq_ids_);
     mmq_xq_ = xq;
     mmq_ids_ = ids;
     mmq_cap_ = rows;
@@ -734,10 +735,10 @@ const void* GlmForward::mmq_weight(const DevTensor& w, int K, std::string& err) 
     for (size_t i = 0; i < mmq_src_.size(); ++i)
         if (mmq_src_[i] == w.ptr) return mmq_pad_[i];
     void* pad = nullptr;
-    if (!ck(cudaMalloc(&pad, w.bytes + past), w.name.c_str(), err)) return nullptr;
-    if (!ck(cudaMemcpy(pad, w.ptr, w.bytes, cudaMemcpyDeviceToDevice), w.name.c_str(), err) ||
-        !ck(cudaMemset((uint8_t*) pad + w.bytes, 0, past), w.name.c_str(), err)) {
-        cudaFree(pad);
+    if (!ck(hipMalloc(&pad, w.bytes + past), w.name.c_str(), err)) return nullptr;
+    if (!ck(hipMemcpy(pad, w.ptr, w.bytes, hipMemcpyDeviceToDevice), w.name.c_str(), err) ||
+        !ck(hipMemset((uint8_t*) pad + w.bytes, 0, past), w.name.c_str(), err)) {
+        hipFree(pad);
         return nullptr;
     }
     mmq_src_.push_back(w.ptr);
@@ -770,8 +771,8 @@ bool GlmForward::proj_mmq(const DevTensor& w, const float* x, float* y, int T, i
     }
     mmq::quantize(x, nullptr, mmq_xq_, w.type, K, K, T, session_.stream());
     host_bounds_ = {0, T};  // one matrix, so one expert's rows are all of them
-    if (!ck(cudaMemcpyAsync(mmq_bounds_, host_bounds_.data(), host_bounds_.size() * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, session_.stream()), "wide-window bounds", err))
+    if (!ck(hipMemcpyAsync(mmq_bounds_, host_bounds_.data(), host_bounds_.size() * sizeof(int32_t),
+                            hipMemcpyHostToDevice, session_.stream()), "wide-window bounds", err))
         return false;
     mmq::Product p;
     p.w = wdev;
@@ -817,7 +818,7 @@ const float* GlmForward::weight(int layer, const char* name, std::string& err) {
         float* up = dequantized(*t, err, big_values_ >= values ? big_val_ : nullptr, big_values_);
         if (!up) return nullptr;
         if (up != big_val_) {
-            cudaFree(big_val_);
+            hipFree(big_val_);
             big_val_ = up;
             big_values_ = values;
         }
@@ -851,7 +852,7 @@ float* GlmForward::dequantized(const DevTensor& t, std::string& err, float* reus
         return nullptr;
     }
     std::vector<uint8_t> raw(t.bytes);
-    if (!ck(cudaMemcpy(raw.data(), t.ptr, raw.size(), cudaMemcpyDeviceToHost), t.name.c_str(), err)) return nullptr;
+    if (!ck(hipMemcpy(raw.data(), t.ptr, raw.size(), hipMemcpyDeviceToHost), t.name.c_str(), err)) return nullptr;
     std::vector<float> vals(values);
     for (uint64_t b = 0, nb = values / blck; b < nb; ++b) {
         const uint8_t* p = raw.data() + b * bytes_per_block;
@@ -864,15 +865,15 @@ float* GlmForward::dequantized(const DevTensor& t, std::string& err, float* reus
         }
     }
     if (reuse && reuse_values >= values) {
-        if (!ck(cudaMemcpy(reuse, vals.data(), vals.size() * sizeof(float), cudaMemcpyHostToDevice), t.name.c_str(),
+        if (!ck(hipMemcpy(reuse, vals.data(), vals.size() * sizeof(float), hipMemcpyHostToDevice), t.name.c_str(),
                   err))
             return nullptr;
         return reuse;
     }
     float* out = nullptr;
-    if (!ck(cudaMalloc(reinterpret_cast<void**>(&out), values * sizeof(float)), t.name.c_str(), err)) return nullptr;
-    if (!ck(cudaMemcpy(out, vals.data(), vals.size() * sizeof(float), cudaMemcpyHostToDevice), t.name.c_str(), err)) {
-        cudaFree(out);
+    if (!ck(hipMalloc(reinterpret_cast<void**>(&out), values * sizeof(float)), t.name.c_str(), err)) return nullptr;
+    if (!ck(hipMemcpy(out, vals.data(), vals.size() * sizeof(float), hipMemcpyHostToDevice), t.name.c_str(), err)) {
+        hipFree(out);
         return nullptr;
     }
     return out;
@@ -936,7 +937,7 @@ bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& er
         else if (te->type == kQ6_K)
             for (int b = 0; b < E / 256; ++b) dequantize_q6_K(p + b * 210, dst + b * 256);
     }
-    return ck(cudaMemcpyAsync(out, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice,
+    return ck(hipMemcpyAsync(out, host.data(), host.size() * sizeof(float), hipMemcpyHostToDevice,
                               session_.stream()), "embedding", err);
 }
 
@@ -946,7 +947,7 @@ bool GlmForward::layernorm_rows(const float* x, const float* w, const float* b, 
     // one rounding to fp32 (row_norm_parity compares the bits at this width). It used to be three stream drains a layer
     // and a host loop between them.
     kernels::layernorm_affine_rows(x, w, b, T, n, eps, y, session_.stream());
-    return ck(cudaGetLastError(), "indexer key norm", err);
+    return ck(hipGetLastError(), "indexer key norm", err);
 }
 
 /// The KDA (linear-attention) attention of one layer over a window. The recurrence is one token at a time, so the conv
@@ -996,29 +997,29 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
     // the recurrence in one more, each token's the same bits as its own launches.
     for (int r0 = 0; T > 1 && r0 < T; r0 += prefillp::kKdaRows) {
         const int R = std::min(prefillp::kKdaRows, T - r0);
-        if (!ck(cudaMemcpyAsync(s->kda_ext, hist, win * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
+        if (!ck(hipMemcpyAsync(s->kda_ext, hist, win * sizeof(float), hipMemcpyDeviceToDevice, session_.stream()),
                 "conv window", err) ||
-            !ck(cudaMemcpy2DAsync(s->kda_ext + win, 3 * D * sizeof(float), s->qkv + (size_t) r0 * D, D * sizeof(float),
-                                  D * sizeof(float), R, cudaMemcpyDeviceToDevice, session_.stream()), "conv rows", err) ||
-            !ck(cudaMemcpy2DAsync(s->kda_ext + win + D, 3 * D * sizeof(float), s->qkv + TD + (size_t) r0 * D,
-                                  D * sizeof(float), D * sizeof(float), R, cudaMemcpyDeviceToDevice, session_.stream()),
+            !ck(hipMemcpy2DAsync(s->kda_ext + win, 3 * D * sizeof(float), s->qkv + (size_t) r0 * D, D * sizeof(float),
+                                  D * sizeof(float), R, hipMemcpyDeviceToDevice, session_.stream()), "conv rows", err) ||
+            !ck(hipMemcpy2DAsync(s->kda_ext + win + D, 3 * D * sizeof(float), s->qkv + TD + (size_t) r0 * D,
+                                  D * sizeof(float), D * sizeof(float), R, hipMemcpyDeviceToDevice, session_.stream()),
                 "conv rows", err) ||
-            !ck(cudaMemcpy2DAsync(s->kda_ext + win + 2 * D, 3 * D * sizeof(float), s->qkv + 2 * TD + (size_t) r0 * D,
-                                  D * sizeof(float), D * sizeof(float), R, cudaMemcpyDeviceToDevice, session_.stream()),
+            !ck(hipMemcpy2DAsync(s->kda_ext + win + 2 * D, 3 * D * sizeof(float), s->qkv + 2 * TD + (size_t) r0 * D,
+                                  D * sizeof(float), D * sizeof(float), R, hipMemcpyDeviceToDevice, session_.stream()),
                 "conv rows", err))
             return false;
         kda_front_rows(s->kda_ext, convp, s->a + (size_t) r0 * D, dt, ssm_a, s->b_raw + (size_t) r0 * nH, s->kda_fr, R, nH,
                        HD, session_.stream());
         float* first_state = r0 == 0 ? first : nullptr;
         if (first_state && CONV > 1 &&
-            !ck(cudaMemcpyAsync(first_state + (size_t) D * HD, s->kda_ext + (size_t) 3 * D, win * sizeof(float),
-                                cudaMemcpyDeviceToDevice, session_.stream()), "first row's conv window", err))
+            !ck(hipMemcpyAsync(first_state + (size_t) D * HD, s->kda_ext + (size_t) 3 * D, win * sizeof(float),
+                                hipMemcpyDeviceToDevice, session_.stream()), "first row's conv window", err))
             return false;
         if (!kda_scan(state, s->kda_fr, s->kda_o + (size_t) r0 * D, R, nH, HD, HD, session_.stream(), first_state)) {
             err = "glm5next forward: the KDA scan has no kernel for this head width";
             return false;
         }
-        if (!ck(cudaMemcpyAsync(hist, s->kda_ext + (size_t) R * 3 * D, win * sizeof(float), cudaMemcpyDeviceToDevice,
+        if (!ck(hipMemcpyAsync(hist, s->kda_ext + (size_t) R * 3 * D, win * sizeof(float), hipMemcpyDeviceToDevice,
                                 session_.stream()), "conv window", err))
             return false;
     }
@@ -1029,13 +1030,13 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
         // The window moves on a row: one copy per row, oldest first, so no copy reads bytes another writes (a single
         // copy of the overlapping rows is undefined and moved them in an order that changed from run to run).
         for (int r = 0; r + 2 < CONV; ++r)
-            if (!ck(cudaMemcpyAsync(hist + (size_t) r * 3 * D, hist + (size_t) (r + 1) * 3 * D,
-                                    (size_t) 3 * D * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
+            if (!ck(hipMemcpyAsync(hist + (size_t) r * 3 * D, hist + (size_t) (r + 1) * 3 * D,
+                                    (size_t) 3 * D * sizeof(float), hipMemcpyDeviceToDevice, session_.stream()),
                     "conv shift", err)) return false;
         // The arriving position enters the window as one contiguous q|k|v row, gathered from the three slabs.
         float* row = hist + win - (size_t) 3 * D;
-        if (!ck(cudaMemcpy2DAsync(row, (size_t) D * sizeof(float), s->qkv + (size_t) t * D, TD * sizeof(float),
-                                  (size_t) D * sizeof(float), 3, cudaMemcpyDeviceToDevice, session_.stream()),
+        if (!ck(hipMemcpy2DAsync(row, (size_t) D * sizeof(float), s->qkv + (size_t) t * D, TD * sizeof(float),
+                                  (size_t) D * sizeof(float), 3, hipMemcpyDeviceToDevice, session_.stream()),
                 "conv append", err)) return false;
     }
     // the gated norm: z is the raw out gate (ssm_g_b's output), the weights are per head channel
@@ -1086,7 +1087,7 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
                 tail[(size_t) sl * T + t] = cell >= start ? (int32_t) cell : kNoCell;
             }
         }
-        if (!ck(cudaMemcpyAsync(s->tail_idxs, tail.data(), tail.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
+        if (!ck(hipMemcpyAsync(s->tail_idxs, tail.data(), tail.size() * sizeof(int32_t), hipMemcpyHostToDevice,
                                 session_.stream()), "tail cells", err)) return false;
         tail_pos_ = pos;
         tail_T_ = T;
@@ -1106,7 +1107,7 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
             std::vector<int32_t> host((size_t) KP * n_pool);
             for (int p = 0; p < n_pool; ++p)
                 for (int sl = 0; sl < KP; ++sl) host[(size_t) sl * n_pool + p] = (int32_t) ((int64_t) p * KP + sl);
-            if (!ck(cudaMemcpyAsync(s->pool_idxs, host.data(), host.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
+            if (!ck(hipMemcpyAsync(s->pool_idxs, host.data(), host.size() * sizeof(int32_t), hipMemcpyHostToDevice,
                                     session_.stream()), "pool members", err)) return false;
             pool_table_n_ = n_pool;
         }
@@ -1138,8 +1139,8 @@ bool GlmForward::mla_latents(int layer, float* normed, int T, int64_t first_pos,
     kernels::rms_norm_rows(s->latent_row, weight(layer, "attn_kv_a_norm.weight", err), T, KV, geo_.rms_eps,
                            s->lat_norm, session_.stream());
     if (err.size()) return false;
-    return ck(cudaMemcpyAsync(latent + (size_t) first_pos * KV, s->lat_norm, (size_t) T * KV * sizeof(float),
-                              cudaMemcpyDeviceToDevice, session_.stream()), "latent cache", err);
+    return ck(hipMemcpyAsync(latent + (size_t) first_pos * KV, s->lat_norm, (size_t) T * KV * sizeof(float),
+                              hipMemcpyDeviceToDevice, session_.stream()), "latent cache", err);
 }
 
 bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, int n_sel, const int32_t* host_len,
@@ -1151,7 +1152,7 @@ bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, i
     if (!proj_heads(model_.tensor(layer, "attn_k_b.weight"), s->q, s->q_abs, T, nH, KV, QK, err)) return false;
     // run() uploads the window's lengths once; the drafter's own window still brings its own.
     if (host_len != host_len_.data() &&
-        !ck(cudaMemcpyAsync(s->cache_len, host_len, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice,
+        !ck(hipMemcpyAsync(s->cache_len, host_len, (size_t) T * sizeof(int32_t), hipMemcpyHostToDevice,
                             session_.stream()), "cache lengths", err))
         return false;
     // kMlaRows rows a read: a row's attention is its own (its split partials are combined per row), so the rows come
@@ -1162,7 +1163,7 @@ bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, i
                    s->attn_h + (size_t) t0 * nH * KV, 1.0f / std::sqrt((float) QK), nt, nH, n_sel, s->mla_ws,
                    session_.stream());
     }
-    if (!ck(cudaGetLastError(), "mla_sparse", err)) return false;
+    if (!ck(hipGetLastError(), "mla_sparse", err)) return false;
     // The attention's per-head latents, each through its own [kv_lora][v_dim] matrix, into the [n_head*v_dim] row
     // the output projection reads. `attn_h` is [T][n_head][kv_lora], so this is the same per-head product as the key
     // absorb above; multiplying it as one [n_head*kv_lora] row would give every head but the first the wrong slice.
@@ -1192,7 +1193,7 @@ bool GlmForward::mla_attention(int layer, int mla_layer, float* normed, int T, i
         if (!kw || !kb) return false;
         if (!layernorm_rows(s->ik, kw, kb, s->ln_key, T, geo_.idx_dim, geo_.ln_eps, err)) return false;
     }
-    if (!ck(cudaMemcpyAsync(s->ik, s->ln_key, (size_t) T * geo_.idx_dim * sizeof(float), cudaMemcpyDeviceToDevice,
+    if (!ck(hipMemcpyAsync(s->ik, s->ln_key, (size_t) T * geo_.idx_dim * sizeof(float), hipMemcpyDeviceToDevice,
                             session_.stream()), "indexer key", err)) return false;
     if (!proj(model_.tensor(layer, "indexer.proj.weight"), normed, s->iw, T, geo_.idx_heads, E, err, q8)) return false;
 
@@ -1227,8 +1228,8 @@ bool GlmForward::mtp_block(const float* h, const float* emb_next, int T, int64_t
     kernels::rms_norm_rows(h, hw, T, E, geo_.rms_eps, s->ffn_out, session_.stream());
     if (err.size()) return false;
     auto cat = [&](const float* src, size_t off, const char* what) {
-        return ck(cudaMemcpy2DAsync(s->mtp_cat + off, 2 * E * sizeof(float), src, E * sizeof(float), E * sizeof(float),
-                                    T, cudaMemcpyDeviceToDevice, session_.stream()),
+        return ck(hipMemcpy2DAsync(s->mtp_cat + off, 2 * E * sizeof(float), src, E * sizeof(float), E * sizeof(float),
+                                    T, hipMemcpyDeviceToDevice, session_.stream()),
                   what, err);
     };
     if (!cat(s->attn_out, 0, "drafter merge") || !cat(s->ffn_out, (size_t) E, "drafter merge")) return false;
@@ -1250,7 +1251,7 @@ bool GlmForward::mtp_block(const float* h, const float* emb_next, int T, int64_t
     if (core::ExpertTier* dt = model_.draft_tier()) dt->begin_token(T);
     if (!mlp(layer, s->normed, T, err)) return false;
     kernels::add_inplace(s->cur, s->ffn_out, (int64_t) T * E, session_.stream());
-    return ck(cudaGetLastError(), "the drafter's block", err);
+    return ck(hipGetLastError(), "the drafter's block", err);
 }
 
 /// The cache rows a window lets the block complete. Its attention reads its own latents at every position the model's
@@ -1275,11 +1276,11 @@ bool GlmForward::mtp_rows(const int32_t* tokens, int T, int64_t pos, std::string
     // Keep this window's last rows for the one after it - and for a draft that follows a rejected draft, whose anchor
     // is the row before the last one the pass ran.
     const int n = T < kMtpKeep ? T : kMtpKeep;
-    if (!ck(cudaMemcpyAsync(mtp_prev_h_, s->hsum + (size_t) (T - n) * E, (size_t) n * E * sizeof(float),
-                            cudaMemcpyDeviceToDevice, session_.stream()), "drafter hidden", err))
+    if (!ck(hipMemcpyAsync(mtp_prev_h_, s->hsum + (size_t) (T - n) * E, (size_t) n * E * sizeof(float),
+                            hipMemcpyDeviceToDevice, session_.stream()), "drafter hidden", err))
         return false;
-    if (!ck(cudaMemcpyAsync(mtp_prev_ids_, s->ids + (size_t) (T - n) * mtp_sel_stride_,
-                            (size_t) n * mtp_sel_stride_ * sizeof(int32_t), cudaMemcpyDeviceToDevice,
+    if (!ck(hipMemcpyAsync(mtp_prev_ids_, s->ids + (size_t) (T - n) * mtp_sel_stride_,
+                            (size_t) n * mtp_sel_stride_ * sizeof(int32_t), hipMemcpyDeviceToDevice,
                             session_.stream()),
                     "drafter cells", err))
         return false;
@@ -1319,7 +1320,7 @@ bool GlmForward::draft(int32_t anchor, int64_t pos, int32_t& id, float& conf, st
     if (err.size()) return false;
     if (!proj(model_.tensor("output.weight"), s->normed, mtp_logits_, 1, geo_.n_vocab, E, err)) return false;
     mtp_host_.resize((size_t) geo_.n_vocab);
-    if (!ck(cudaMemcpy(mtp_host_.data(), mtp_logits_, (size_t) geo_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost),
+    if (!ck(hipMemcpy(mtp_host_.data(), mtp_logits_, (size_t) geo_.n_vocab * sizeof(float), hipMemcpyDeviceToHost),
             "drafter logits", err))
         return false;
     const int V = geo_.n_vocab;
@@ -1334,7 +1335,7 @@ bool GlmForward::draft(int32_t anchor, int64_t pos, int32_t& id, float& conf, st
     for (int v = 0; v < V; ++v) sum += std::exp((double) mtp_host_[v] - (double) best_v);
     id = best;
     conf = sum > 0.0 ? (float) (1.0 / sum) : 0.0f;
-    return ck(cudaGetLastError(), "the drafter", err);
+    return ck(hipGetLastError(), "the drafter", err);
 }
 
 // A second-card share armed for a block that never reached its plan still has to be released: its kernels wait on the
@@ -1412,9 +1413,9 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     // Both into pinned rows on the stream, and one wait for the two: the weights stay on the card, where the sum reads
     // them, and every row of the sum is written by its block, so nothing is cleared first.
     if (!pin_rows(T, err) ||
-        !ck(cudaMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost,
+        !ck(hipMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), hipMemcpyDeviceToHost,
                             session_.stream()), "expert ids", err) ||
-        !ck(cudaMemcpyAsync(h_x_, normed, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToHost, session_.stream()),
+        !ck(hipMemcpyAsync(h_x_, normed, (size_t) T * E * sizeof(float), hipMemcpyDeviceToHost, session_.stream()),
             "expert activation", err) ||
         !ck(core::window_sync::host_sync(session_.stream()), "expert ids", err))
         return false;
@@ -1599,10 +1600,10 @@ bool GlmForward::first_row_back(std::string& err) {
     for (int l = 0; l < geo_.n_model_layers(); ++l) {
         if (geo_.is_mla(l)) continue;
         const float* src = kda_first_ + (size_t) kl * lf;
-        if (!ck(cudaMemcpyAsync(session_.caches().kda_state(0, kl), src, sf * sizeof(float), cudaMemcpyDeviceToDevice,
+        if (!ck(hipMemcpyAsync(session_.caches().kda_state(0, kl), src, sf * sizeof(float), hipMemcpyDeviceToDevice,
                                 session_.stream()), "KDA state back", err) ||
-            (lf > sf && !ck(cudaMemcpyAsync(session_.caches().kda_conv(0, kl), src + sf, (lf - sf) * sizeof(float),
-                                            cudaMemcpyDeviceToDevice, session_.stream()), "KDA conv back", err)))
+            (lf > sf && !ck(hipMemcpyAsync(session_.caches().kda_conv(0, kl), src + sf, (lf - sf) * sizeof(float),
+                                            hipMemcpyDeviceToDevice, session_.stream()), "KDA conv back", err)))
             return false;
         ++kl;
     }
@@ -1666,18 +1667,18 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
         host_len_[t] = (int32_t) (pos + t + 1);
     }
     // The window's positions and cache lengths, once for every sparse layer that reads them.
-    if (!ck(cudaMemcpyAsync(s->pos_i32, host_pos_.data(), (size_t) n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice,
+    if (!ck(hipMemcpyAsync(s->pos_i32, host_pos_.data(), (size_t) n_tokens * sizeof(int32_t), hipMemcpyHostToDevice,
                             session_.stream()), "positions", err) ||
-        !ck(cudaMemcpyAsync(s->cache_len, host_len_.data(), (size_t) n_tokens * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, session_.stream()), "cache lengths", err))
+        !ck(hipMemcpyAsync(s->cache_len, host_len_.data(), (size_t) n_tokens * sizeof(int32_t),
+                            hipMemcpyHostToDevice, session_.stream()), "cache lengths", err))
         return false;
 
     if (!embed(tokens, n_tokens, s->normed, err)) return false;
     // The embedding seeds every stream, so the head of layer 0 (stream 0 of the row) sees the embedding itself. The
     // streams are [T][4][E], so each stream i is one strided copy of the [T][E] embedding.
     for (int i = 0; i < kHcMult; ++i) {
-        if (!ck(cudaMemcpy2DAsync(s->streams[0] + (size_t) i * E, kHcMult * E * sizeof(float), s->normed,
-                                  E * sizeof(float), E * sizeof(float), n_tokens, cudaMemcpyDeviceToDevice,
+        if (!ck(hipMemcpy2DAsync(s->streams[0] + (size_t) i * E, kHcMult * E * sizeof(float), s->normed,
+                                  E * sizeof(float), E * sizeof(float), n_tokens, hipMemcpyDeviceToDevice,
                                   session_.stream()), "streams", err)) return false;
     }
 
@@ -1741,10 +1742,10 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     } else {
         const uint64_t bytes = (uint64_t) rows * geo_.n_vocab * sizeof(float);
         if (bytes > row_bytes_) {
-            cudaFree(row_rows_);
+            hipFree(row_rows_);
             row_rows_ = nullptr;
             row_bytes_ = 0;
-            if (cudaMalloc(reinterpret_cast<void**>(&row_rows_), bytes) != cudaSuccess) {
+            if (hipMalloc(reinterpret_cast<void**>(&row_rows_), bytes) != hipSuccess) {
                 err = "glm5next forward: the row logits of a " + std::to_string(rows) + "-row window: out of memory";
                 return false;
             }
@@ -1752,7 +1753,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
         }
         if (!proj(model_.tensor("output.weight"), s->normed + (size_t) (n_tokens - rows) * E, row_rows_, rows,
                   geo_.n_vocab, E, err)) {
-            cudaFree(row_rows_);
+            hipFree(row_rows_);
             row_rows_ = nullptr;
             row_bytes_ = 0;
             return false;
@@ -1766,7 +1767,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
 }
 
 bool GlmForward::copy_logits(float* out, std::string& err) {
-    return ck(cudaMemcpy(out, session_.logits(), (size_t) geo_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost),
+    return ck(hipMemcpy(out, session_.logits(), (size_t) geo_.n_vocab * sizeof(float), hipMemcpyDeviceToHost),
               "logits", err);
 }
 
@@ -1775,7 +1776,7 @@ bool GlmForward::copy_row_logits(float* out, std::string& err) {
         err = "glm5next forward: this window kept no row logits";
         return false;
     }
-    return ck(cudaMemcpy(out, row_rows_, (size_t) logit_rows_ * geo_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost),
+    return ck(hipMemcpy(out, row_rows_, (size_t) logit_rows_ * geo_.n_vocab * sizeof(float), hipMemcpyDeviceToHost),
               "row logits", err);
 }
 

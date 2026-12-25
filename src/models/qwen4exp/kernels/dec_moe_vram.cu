@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/dec_moe_vram.cu - the VRAM share's pair kernels and their launch (see dec_moe_vram.hpp), on dec_moe.cuh's device code.
 #include "dec_moe_prelude.cuh"
 #include "dec_moe_vram.hpp"
@@ -8,18 +9,18 @@ namespace basalt::kernels {
 template<typename F>
 void dm_vram_launch(F kernel, int blocks, void* stream, const DmPlan* plan, const block_q8_1* xq, NativeExpertLayout L,
                     float* gate, float* up, float* out, unsigned int* sync) {
-    cudaLaunchConfig_t cfg = {};
+    hipLaunchConfig_t cfg = {};
     cfg.gridDim = dim3((unsigned) blocks);
     cfg.blockDim = dim3(kDmThreads);
-    cfg.stream = (cudaStream_t) stream;
-    cudaLaunchAttribute at[1];
-    at[0].id = cudaLaunchAttributeCooperative;
+    cfg.stream = (hipStream_t) stream;
+    hipLaunchAttribute at[1];
+    at[0].id = hipLaunchAttributeCooperative;
     at[0].val.cooperative = 1;
     cfg.attrs = at;
     cfg.numAttrs = 1;
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, plan, xq, L, gate, up, out, sync);
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "dec_moe_vram: %s", cudaGetErrorString(e));
+    const hipError_t e = cudaLaunchKernelEx(&cfg, kernel, plan, xq, L, gate, up, out, sync);
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "dec_moe_vram: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }

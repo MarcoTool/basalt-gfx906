@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // Router: adapted from the gating and top-k selection of build_moe_ffn in llama.cpp (src/llama-graph.cpp): sqrt-softplus or
 // sigmoid scores, a bias for the choice, the unbiased scores of the chosen normalised.
 // MIT License
@@ -24,7 +26,7 @@
 
 #include "basalt/kernels/pdl.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cmath>
 #include <stdexcept>
@@ -42,7 +44,7 @@ constexpr int kWideTok = 32;        // tokens from which a 2304-wide launch take
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
@@ -220,7 +222,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     if (isnan(b)) { b = -INFINITY; s = 0.f; }
     float m = b;
 #pragma unroll
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, o));
     if (lane == 0) sh.wmax[warp] = m;
     if (e == 0) sh.n = 0;
     __syncthreads();
@@ -398,9 +400,9 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            const float os = __shfl_xor_sync(0xffffffffu, bs, o);
+            const float ov = w32_shfl_xor(0xffffffffu, bv, o);
+            const int oi = w32_shfl_xor(0xffffffffu, bi, o);
+            const float os = w32_shfl_xor(0xffffffffu, bs, o);
             if (ov > bv || (ov == bv && oi < bi)) {
                 bv = ov;
                 bi = oi;
@@ -414,9 +416,9 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
         if ((bi & 31) == lane) used |= 1u << (bi >> 5);
     }
     if (gate == 2) {   // softmax over the chosen logits, the largest first
-        const float x = expf(sel_s - __shfl_sync(0xffffffffu, sel_s, 0));
+        const float x = expf(sel_s - w32_shfl(0xffffffffu, sel_s, 0));
         float sum = 0.f;
-        for (int r = 0; r < k; ++r) sum += __shfl_sync(0xffffffffu, x, r);
+        for (int r = 0; r < k; ++r) sum += w32_shfl(0xffffffffu, x, r);
         if (lane < k) {
             ids[(size_t) t * k + lane] = sel_id;
             weights[(size_t) t * k + lane] = x / sum * scale;
@@ -424,17 +426,17 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
         return;
     }
     float sum = 0.f;
-    for (int r = 0; r < k; ++r) sum += __shfl_sync(0xffffffffu, sel_s, r);
+    for (int r = 0; r < k; ++r) sum += w32_shfl(0xffffffffu, sel_s, r);
     float w = 0.f;
     if (isfinite(sum)) {
         w = sel_s / (sum + 1e-20f) * scale;
     } else {
-        const int n_inf = __popc(__ballot_sync(0xffffffffu, lane < k && isinf(sel_s)));
+        const int n_inf = __popc(w32_ballot(0xffffffffu, lane < k && isinf(sel_s)));
         if (n_inf > 0) {
             w = isinf(sel_s) ? (scale / (float) n_inf) : 0.f;
         } else {
             double dsum = 0.0;
-            for (int r = 0; r < k; ++r) dsum += (double) __shfl_sync(0xffffffffu, sel_s, r);
+            for (int r = 0; r < k; ++r) dsum += (double) w32_shfl(0xffffffffu, sel_s, r);
             w = (float) ((double) sel_s / (dsum + 1e-20)) * scale;
         }
     }
@@ -449,7 +451,7 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
     if (n_tokens <= 0) return;
     if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.n_embd % 128 || a.n_embd > 4 * kMaxVec * kLogitThreads || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router: unsupported geometry");
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     constexpr int kLaunchTok = kMaxTok * 65535;   // grid.y limit
     // a prompt's many tokens: cache kXregTok token vectors in registers and sweep experts from L2
     constexpr int kXregTok = 4;
@@ -490,7 +492,148 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
     }
 }
 
+
+// ---- gfx906 port, round 7: a decode token's router in one launch -------------------------------------------------------
+// Block r < n_expert computes logit r with router_logits_row's code for one token (threads past kLogitThreads idle); the
+// last block to finish (a device counter it resets) runs router_select_token's code over the logits (one thread an
+// expert, threads past n_expert idle) and also writes the ids to `ids_host` (the session's mapped ids: stage_ids' copy).
+// The same arithmetic in the same order as router_logits_kernel + router_select_kernel<false>: bit-identical.
+constexpr int kFuseThreads = 512;   // >= kMaxExpert and >= kLogitThreads
+__global__ void __launch_bounds__(kFuseThreads)
+router_decode_fused_kernel(const float* __restrict__ x, const float* __restrict__ gate, int n_embd, int n_expert,
+                           const float* __restrict__ bias, int k, float scale, int gmode, float* logits,
+                           int32_t* __restrict__ ids, float* __restrict__ weights, int32_t* ids_host, unsigned* counter) {
+    __shared__ float red[kLogitThreads / 32];
+    __shared__ SelectScratch sh;
+    __shared__ int last;
+    const int row = blockIdx.x;
+    const bool lact = threadIdx.x < kLogitThreads;
+    {
+        const float* gate_row = gate + (size_t) row * n_embd;
+        const int n4 = n_embd >> 2;
+        float4 w[kMaxVec];
+#pragma unroll
+        for (int c = 0; c < kMaxVec; ++c) {
+            const int i = threadIdx.x + c * kLogitThreads;
+            if (lact && i < n4) w[c] = load_w4(gate_row, i);
+        }
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        const float4* xv = reinterpret_cast<const float4*>(x);
+        float acc = 0.f;
+#pragma unroll
+        for (int c = 0; c < kMaxVec; ++c) {
+            const int i = threadIdx.x + c * kLogitThreads;
+            if (lact && i < n4) {
+                const float4 v = xv[i];
+                acc = fmaf(w[c].x, v.x, acc);
+                acc = fmaf(w[c].y, v.y, acc);
+                acc = fmaf(w[c].z, v.z, acc);
+                acc = fmaf(w[c].w, v.w, acc);
+            }
+        }
+        acc = warp_sum(acc);
+        if (lact && lane == 0) red[warp] = acc;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float s = 0.f;
+#pragma unroll
+            for (int i = 0; i < kLogitThreads / 32; ++i) s += red[i];
+            logits[row] = s;
+            __threadfence();   // the logit before its count
+            last = atomicAdd(counter, 1u) == (unsigned) (n_expert - 1);
+        }
+        __syncthreads();
+    }
+    if (!last) return;
+    __threadfence();
+    // router_select_token<false>, threads e < n_expert
+    const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = n_expert >> 5;
+    const bool act = e < n_expert;
+    float s = 0.f, b = -INFINITY;
+    if (act) {
+        s = score(__builtin_nontemporal_load(logits + e), gmode);
+        b = bias ? s + bias[e] : s;
+        if (isnan(b)) { b = -INFINITY; s = 0.f; }
+    }
+    float m = b;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, o));
+    if (act && lane == 0) sh.wmax[warp] = m;
+    if (e == 0) sh.n = 0;
+    __syncthreads();
+    if (warp == 0) {
+        if (nw < k) {
+            if (lane == 0) sh.thr = -INFINITY;
+        } else if (lane < nw) {
+            const float v = sh.wmax[lane];
+            int r = 0;
+            for (int j = 0; j < nw; ++j) r += (sh.wmax[j] > v) | ((sh.wmax[j] == v) & (j < lane));
+            if (r == k - 1) sh.thr = v;
+        }
+    }
+    __syncthreads();
+    const bool cand = act && (nw < k || b >= sh.thr);
+    if (nw < k) {
+        if (act) {
+            sh.lb[e] = b;
+            sh.le[e] = e;
+        }
+        if (e == 0) sh.n = n_expert;
+    } else if (cand) {
+        const int i = atomicAdd(&sh.n, 1);
+        sh.lb[i] = b;
+        sh.le[i] = e;
+    }
+    __syncthreads();
+    if (cand) {
+        int rank = 0;
+        for (int j = 0; j < sh.n; ++j) rank += (sh.lb[j] > b) | ((sh.lb[j] == b) & (sh.le[j] < e));
+        if (rank < k) {
+            sh.sel[rank] = s;
+            ids[rank] = e;
+        }
+    }
+    __syncthreads();
+    if (e == 0 && gmode == 2) {   // softmax over the chosen logits, the largest first
+        float sum = 0.f;
+        for (int r = 0; r < k; ++r) sum += expf(sh.sel[r] - sh.sel[0]);
+        for (int r = 0; r < k; ++r) weights[r] = expf(sh.sel[r] - sh.sel[0]) / sum * scale;
+    } else if (e == 0) {
+        float sum = 0.f;
+        for (int r = 0; r < k; ++r) sum += sh.sel[r];
+        if (isfinite(sum)) {
+            const float denom = sum + 1e-20f;
+            for (int r = 0; r < k; ++r) weights[r] = sh.sel[r] / denom * scale;
+        } else {
+            int n_inf = 0;
+            for (int r = 0; r < k; ++r) n_inf += isinf(sh.sel[r]);
+            if (n_inf > 0) {
+                const float w_inf = scale / (float) n_inf;
+                for (int r = 0; r < k; ++r) weights[r] = isinf(sh.sel[r]) ? w_inf : 0.f;
+            } else {
+                double dsum = 0.0;
+                for (int r = 0; r < k; ++r) dsum += (double) sh.sel[r];
+                const double denom = dsum + 1e-20;
+                for (int r = 0; r < k; ++r) weights[r] = (float) ((double) sh.sel[r] / denom) * scale;
+            }
+        }
+    }
+    __syncthreads();
+    // the ids to the host last: it reads the rows staged before them once all k landed
+    if (e < k && ids_host) ids_host[e] = __builtin_nontemporal_load(ids + e);
+    if (e == 0) *counter = 0u;
+}
 }  // namespace
+
+bool router_decode_fused(const float* x, const float* gate, const float* bias, const RouterArgs& a, float* logits,
+                         int32_t* ids, float* weights, int32_t* ids_host, unsigned* counter, void* stream) {
+    if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.n_expert > kFuseThreads || a.n_embd % 128 ||
+        a.n_embd > 4 * kMaxVec * kLogitThreads || a.k < 1 || a.k > 16 || a.k > a.n_expert || (a.prior > 0.0f && a.held.n > 0))
+        return false;
+    router_decode_fused_kernel<<<a.n_expert, kFuseThreads, 0, (hipStream_t) stream>>>(
+        x, gate, a.n_embd, a.n_expert, bias, a.k, a.weight_scale, (int) a.gate, logits, ids, weights, ids_host, counter);
+    return true;
+}
 
 void router_logits(const float* x, const float* gate, int n_tokens, const RouterArgs& a, float* logits, void* stream) {
     router_logits_impl(x, gate, n_tokens, a, logits, stream);
@@ -517,7 +660,7 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     if (n_tokens <= 0) return;
     if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router_select: unsupported geometry");
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     if (a.prior > 0.0f && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, a.prior);
@@ -530,7 +673,7 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     else
         launch_pdl(router_select_kernel<false>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, 0.0f);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 }  // namespace basalt::kernels

@@ -1,7 +1,7 @@
 // src/models/inkling2/cpu_experts.hpp - the RAM experts of a window computed on the CPU, beside the card's experts.
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <memory>
@@ -31,20 +31,20 @@ public:
     static std::unique_ptr<CpuExperts> make(const InklingModel& model, std::string& err);
     /// Once layer l's MLP input [rows][n_embd] is written, before its router: the rows to RAM, where the host quantizes
     /// them.
-    void rows(int l, int rows, const float* input, cudaStream_t stream);
+    void rows(int l, int rows, const float* input, hipStream_t stream);
     /// After layer l's router, after rows: their choices [rows][n_used] to RAM, then the pool computes the pairs whose
     /// expert is in RAM.
-    void start(int l, int rows, const int32_t* ids, cudaStream_t stream);
+    void start(int l, int rows, const int32_t* ids, hipStream_t stream);
     /// After the card's experts: once the pool is done, each RAM pair's row into `out` (row r * n_used + slot) and its lookup
     /// into `tally`.
-    void finish(int l, int rows, const int32_t* ids, float* out, uint32_t* tally, cudaStream_t stream);
+    void finish(int l, int rows, const int32_t* ids, float* out, uint32_t* tally, hipStream_t stream);
     /// Before a window that calls start: the doorbell's thread spins from here instead of napping.
     void wake();
     /// Before a call's first window that calls start: false once the abort hook ran (the call submits nothing).
     bool enter();
     /// After the call's closing sync (`synced`: its status; `joined`: no start of the call is left without its finish):
     /// false once the abort hook ran, and the call's results are discarded.
-    bool leave(cudaError_t synced, bool joined);
+    bool leave(hipError_t synced, bool joined);
     /// Whether the abort hook ran: a call in flight starts no further window.
     bool stopped();
 

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/peer_prefill_arena.hpp - the arena decision as pure functions: no CUDA, no InklingModel.
 //
 // The peer prefill arena holds host copies of the second card's experts in the spill arena's slots once

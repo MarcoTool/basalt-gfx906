@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/ernie55/kernels/hca.cu - ERNIE-5.5 Heavily Compressed Attention (HCA) CUDA kernels:
 //   - Q interleaved RoPE (last 64 dims of head_dim=512)
 //   - KV RMSNorm + interleaved RoPE + sliding-window ring store (FP8 or FP16)
@@ -11,10 +13,10 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/ernie55/cache_layout.hpp"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -32,13 +34,13 @@ constexpr int kHcaFp8Stride = layout::kHcaFp8RowBytes;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    for (int m = 16; m; m >>= 1) v = fmaxf(v, w32_shfl_xor(0xffffffffu, v, m));
     return v;
 }
 
@@ -79,8 +81,8 @@ __device__ __forceinline__ void store_hca_row(uint8_t* cache, size_t slot, const
         const float sc = exp2f(ceilf(log2f(fmaxf(am / 448.0f, 1e-4f))));
         if (lane == 0) scales[g] = sc;
         const float inv = 1.0f / sc;
-        row[c0] = __nv_cvt_float_to_fp8(v0 * inv, __NV_SATFINITE, __NV_E4M3);
-        row[c1] = __nv_cvt_float_to_fp8(v1 * inv, __NV_SATFINITE, __NV_E4M3);
+        row[c0] = __hip_cvt_float_to_fp8(v0 * inv, __HIP_SATFINITE, __HIP_E4M3);
+        row[c1] = __hip_cvt_float_to_fp8(v1 * inv, __HIP_SATFINITE, __HIP_E4M3);
     }
     for (int i = threadIdx.x; i < kRopeDim; i += blockDim.x) {
         rope_out[i] = __bfloat16_as_ushort(__float2bfloat16_rn(val[nope + i]));
@@ -98,7 +100,7 @@ __device__ __forceinline__ float load_hca_elem(const uint8_t* cache, size_t slot
     if (c < nope) {
         const float* scales = reinterpret_cast<const float*>(row + nope);
         const float sc = scales[c >> 6];
-        const __nv_fp8_e4m3 q = *reinterpret_cast<const __nv_fp8_e4m3*>(row + c);
+        const __hip_fp8_e4m3_fnuz q = *reinterpret_cast<const __hip_fp8_e4m3_fnuz*>(row + c);
         return (float) q * sc;
     }
     const int ngrp = nope / 64;
@@ -118,7 +120,7 @@ __device__ __forceinline__ void hca_q_norm_rope_warp(float* head_ptr, int head_d
     ss = warp_sum(ss);
     const float inv = rsqrtf(ss / (float) head_dim + rms_eps);
     for (int c = lane; c < head_dim; c += 32) head_ptr[c] *= inv;
-    __syncwarp();
+    w32_syncwarp();
     float* base = head_ptr + (head_dim - kRopeDim) + 2 * lane;
     float x0 = base[0], x1 = base[1];
     rotate_pair(x0, x1, pos_t, rt.step[lane], rt.mscale, false);
@@ -779,21 +781,21 @@ __global__ void __launch_bounds__(256) hca_attention_mma512_kernel(const float* 
 void hca_q_rope(float* q, const int32_t* pos, int n_tokens, int n_heads, int head_dim, float rms_eps,
                 const RopeTable& rt, void* stream) {
     if (n_tokens <= 0) return;
-    hca_q_norm_rope_kernel<<<dim3(n_heads, n_tokens), 32, 0, (cudaStream_t) stream>>>(q, pos, n_heads, head_dim,
+    hca_q_norm_rope_kernel<<<dim3(n_heads, n_tokens), 32, 0, (hipStream_t) stream>>>(q, pos, n_heads, head_dim,
                                                                                       rms_eps, rt);
 }
 
 void hca_inv_rope(float* o, const int32_t* pos, int n_tokens, int n_heads, int head_dim, const RopeTable& rt,
                   void* stream) {
     if (n_tokens <= 0) return;
-    hca_inv_rope_kernel<<<dim3(n_heads, n_tokens), 32, 0, (cudaStream_t) stream>>>(o, pos, n_heads, head_dim, rt);
+    hca_inv_rope_kernel<<<dim3(n_heads, n_tokens), 32, 0, (hipStream_t) stream>>>(o, pos, n_heads, head_dim, rt);
 }
 
 void hca_kv_norm_rope(const float* kv_in, const float* kv_norm_w, const int32_t* pos, int n_tokens, int head_dim,
                       float rms_eps, const RopeTable& rt, float* kv_rot, void* stream) {
     if (n_tokens <= 0) return;
     const size_t smem = (size_t) (head_dim + 16) * sizeof(float);
-    hca_kv_norm_rope_kernel<<<n_tokens, 256, smem, (cudaStream_t) stream>>>(kv_in, kv_norm_w, pos, head_dim, rms_eps,
+    hca_kv_norm_rope_kernel<<<n_tokens, 256, smem, (hipStream_t) stream>>>(kv_in, kv_norm_w, pos, head_dim, rms_eps,
                                                                             rt, kv_rot);
 }
 
@@ -804,7 +806,7 @@ void hca_win_commit(const float* kv_rot, const int32_t* pos, int n_tokens, int h
     const int n_write = n_tokens < cap ? n_tokens : cap;
     const int start_t = n_tokens - n_write;
     const size_t smem = (size_t) (head_dim + 16) * sizeof(float);
-    hca_win_commit_kernel<<<n_write, 256, smem, (cudaStream_t) stream>>>(kv_rot, pos, start_t, head_dim, cap,
+    hca_win_commit_kernel<<<n_write, 256, smem, (hipStream_t) stream>>>(kv_rot, pos, start_t, head_dim, cap,
                                                                          win_cache, fp8);
 }
 
@@ -814,7 +816,7 @@ void hca_kv_store_window(const float* kv_in, const float* kv_norm_w, const int32
     const int n_write = n_tokens < win_size ? n_tokens : win_size;
     const int start_t = n_tokens - n_write;
     const size_t smem = (size_t) (head_dim + 16) * sizeof(float);
-    hca_kv_store_kernel<<<n_write, 256, smem, (cudaStream_t) stream>>>(kv_in, kv_norm_w, pos, start_t, head_dim,
+    hca_kv_store_kernel<<<n_write, 256, smem, (hipStream_t) stream>>>(kv_in, kv_norm_w, pos, start_t, head_dim,
                                                                        win_size, rms_eps, rt, win_cache, fp8);
 }
 
@@ -823,7 +825,7 @@ void hca_compress(const float* ckv, const float* cscore, const float* ape, const
                   float* state_kv, float* state_score, uint8_t* comp_cache, bool fp8, void* stream,
                   int64_t pos0_hint) {
     if (n_tokens <= 0) return;
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     const size_t smem = (size_t) (head_dim + 16) * sizeof(float);
     if (pos0_hint >= 0 && n_tokens >= ratio) {
         const int rem0 = (int) (pos0_hint % ratio);
@@ -870,21 +872,21 @@ void hca_attention(const float* q, const uint8_t* comp_cache, const uint8_t* win
             if (mma_usable) {
                 const dim3 grid((n_heads + 16 * kMmaG - 1) / (16 * kMmaG), n_tokens);
                 if (fp8)
-                    hca_attention_mma512_kernel<true><<<grid, 256, mma512_smem(), (cudaStream_t) stream>>>(
+                    hca_attention_mma512_kernel<true><<<grid, 256, mma512_smem(), (hipStream_t) stream>>>(
                         q, comp_cache, win_cache, kv_rot, attn_sink, pos, n_heads, win_size, cap, ratio, out);
                 else
-                    hca_attention_mma512_kernel<false><<<grid, 256, mma512_smem(), (cudaStream_t) stream>>>(
+                    hca_attention_mma512_kernel<false><<<grid, 256, mma512_smem(), (hipStream_t) stream>>>(
                         q, comp_cache, win_cache, kv_rot, attn_sink, pos, n_heads, win_size, cap, ratio, out);
                 return;
             }
         }
 #endif
-        hca_attention_gqa512_kernel<<<dim3((n_heads + 7) / 8, n_tokens), 256, 0, (cudaStream_t) stream>>>(
+        hca_attention_gqa512_kernel<<<dim3((n_heads + 7) / 8, n_tokens), 256, 0, (hipStream_t) stream>>>(
             q, comp_cache, win_cache, kv_rot, attn_sink, pos, n_heads, win_size, cap, ratio, fp8, out);
         return;
     }
     const size_t smem = (size_t) (2 * head_dim + 16) * sizeof(float);
-    hca_attention_kernel<<<dim3(n_heads, n_tokens), 256, smem, (cudaStream_t) stream>>>(
+    hca_attention_kernel<<<dim3(n_heads, n_tokens), 256, smem, (hipStream_t) stream>>>(
         q, comp_cache, win_cache, kv_rot, attn_sink, pos, n_heads, head_dim, win_size, cap, ratio, fp8, out);
 }
 
@@ -1042,7 +1044,7 @@ __global__ void __launch_bounds__(256) hca_attention_split_fp8_kernel(const floa
                     const uint32_t w4[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
                     for (int k = 0; k < 4; ++k) {
-                        const __nv_fp8x4_e4m3 f = *reinterpret_cast<const __nv_fp8x4_e4m3*>(&w4[k]);
+                        const __hip_fp8x4_e4m3_fnuz f = *reinterpret_cast<const __hip_fp8x4_e4m3_fnuz*>(&w4[k]);
                         const float4 x = static_cast<float4>(f);
                         dst[4 * lane + k] = make_float4(x.x * sc, x.y * sc, x.z * sc, x.w * sc);
                     }
@@ -1381,19 +1383,19 @@ void hca_attention_split(const float* q, const uint8_t* comp_cache, const uint8_
     if (n_tokens <= 0) return;
     const int cap = win_cap > 0 ? win_cap : win_size;
     const int ns = attn_splits(n_tokens);
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     bool mma_usable = false;
     {
         int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < bk::mma_f16::MmaSmemCache::kMaxDevs) {
+        if (hipGetDevice(&dev) == hipSuccess && dev >= 0 && dev < bk::mma_f16::MmaSmemCache::kMaxDevs) {
             auto& sc = g_split_mma_smem[fp8 ? 1 : 0];
             const int8_t cached = sc.state[dev].load(std::memory_order_acquire);
             if (cached != 0) {
                 mma_usable = cached > 0;
             } else {
-                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-                if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+                hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+                if (hipStreamIsCapturing(st, &cap_st) == hipSuccess && cap_st == hipStreamCaptureStatusNone) {
                     mma_usable = fp8 ? bk::mma_f16::mma_smem_ready(sc, hca_attention_split_mma512_kernel<true>,
                                                                    split_mma512_smem())
                                      : bk::mma_f16::mma_smem_ready(sc, hca_attention_split_mma512_kernel<false>,
@@ -1505,7 +1507,7 @@ __global__ void __launch_bounds__(128) hca_post_rope_q8_kernel(const float* in, 
     for (int g = 0; g < n_heads; ++g) acc = fmaf(mrow[g], base[(size_t) g * head_dim], acc);
     const int r0 = head_dim - kRopeDim;
     if ((int) (blockIdx.x * blockDim.x + blockDim.x) > r0) {   // the block holds rotated columns (whole warps)
-        const float other = __shfl_xor_sync(0xffffffffu, acc, 1);
+        const float other = w32_shfl_xor(0xffffffffu, acc, 1);
         if (d >= r0) {
             float x0 = (lane & 1) ? other : acc, x1 = (lane & 1) ? acc : other;
             rotate_pair(x0, x1, (float) pos[t], rt.step[(d - r0) >> 1], rt.mscale, true);
@@ -1530,7 +1532,7 @@ void hca_qkv_rope_commit(float* q, const float* kv_in, const float* kv_norm_w, c
     if (n_tokens > win_cap) throw std::invalid_argument("ernie55 hca_qkv_rope_commit: rows");
     const int n_qb = (n_heads + 7) / 8;
     const size_t smem = (size_t) (head_dim + 16) * sizeof(float);
-    bk::launch_pdl(hca_qkv_rope_commit_kernel, dim3(n_qb + 1, n_tokens), dim3(256), smem, (cudaStream_t) stream, q, kv_in,
+    bk::launch_pdl(hca_qkv_rope_commit_kernel, dim3(n_qb + 1, n_tokens), dim3(256), smem, (hipStream_t) stream, q, kv_in,
                    kv_norm_w, pos, n_heads, head_dim, rms_eps, rt, kv_rot, win_cap, win_cache, fp8, n_qb);
 }
 
@@ -1538,7 +1540,7 @@ void hca_post_rope_q8(const float* in, const float* mix, const int32_t* pos, int
                       int heads_per_group, const RopeTable& rt, void* xq, void* stream) {
     if (n_tokens <= 0) return;
     if (head_dim % 128 || n_heads % heads_per_group) throw std::invalid_argument("ernie55 hca_post_rope_q8: geometry");
-    bk::launch_pdl(hca_post_rope_q8_kernel, dim3(head_dim / 128, n_heads, n_tokens), dim3(128), 0, (cudaStream_t) stream, in,
+    bk::launch_pdl(hca_post_rope_q8_kernel, dim3(head_dim / 128, n_heads, n_tokens), dim3(128), 0, (hipStream_t) stream, in,
                    mix, pos, n_heads, head_dim, heads_per_group, n_tokens, rt, (Q81*) xq);
 }
 

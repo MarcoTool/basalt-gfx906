@@ -15,7 +15,7 @@
 
 #include "models/glm5next/cache.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <string>
@@ -40,7 +40,7 @@ public:
     /// window reads was written by that window's own tokens. A session lives across conversations, so a request that
     /// starts at position 0 has to ask for this: without it the new conversation's first tokens run on the state the
     /// previous one left behind.
-    void reset(int seq, cudaStream_t stream);
+    void reset(int seq, hipStream_t stream);
 
     bool empty() const { return state_ == nullptr; }
     uint64_t bytes() const { return bytes_; }

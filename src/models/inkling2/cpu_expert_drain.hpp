@@ -1,9 +1,10 @@
+#include "hip/hip_runtime.h"
 #pragma once
 
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -27,10 +28,10 @@ public:
     }
     // `synced`: the call's closing sync status; `joined`: every fork of its windows was joined to the synced stream.
     // False once closed: the call's results are discarded.
-    bool leave(cudaError_t synced, bool joined) {
+    bool leave(hipError_t synced, bool joined) {
         std::lock_guard<std::mutex> lk(mu_);
         --held_;
-        if (synced != cudaSuccess && failed_ == cudaSuccess) failed_ = synced;
+        if (synced != hipSuccess && failed_ == hipSuccess) failed_ = synced;
         unjoined_ |= !joined;
         cv_.notify_all();
         return !closed_;
@@ -57,13 +58,13 @@ public:
         const bool idle = cv_.wait_for(lk, std::chrono::milliseconds(bound_ms), [&] { return held_ == 0; });
         const long long ms = (long long) std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start).count();
-        if (idle && failed_ == cudaSuccess && !unjoined_) {
+        if (idle && failed_ == hipSuccess && !unjoined_) {
             basalt::log::info("basalt inkling2", "the CPU experts' doorbell was aborted: the GPU finished in %lld ms", ms);
             return;
         }
         char why[96];
         if (!idle) std::snprintf(why, sizeof why, "%d calls still in flight", held_);
-        else if (failed_ != cudaSuccess) std::snprintf(why, sizeof why, "%s on a call's closing sync", cudaGetErrorString(failed_));
+        else if (failed_ != hipSuccess) std::snprintf(why, sizeof why, "%s on a call's closing sync", hipGetErrorString(failed_));
         else std::snprintf(why, sizeof why, "a call left a fork of its windows unjoined");
         basalt::core::gpu_left_running().store(true);
         basalt::log::error("basalt inkling2", "the CPU experts' doorbell was aborted: GPU completion unconfirmed after %lld ms (%s)", ms, why);
@@ -74,7 +75,7 @@ private:
     std::condition_variable cv_;
     bool closed_ = false, draining_ = false;
     int held_ = 0;
-    cudaError_t failed_ = cudaSuccess;   // the first failed closing sync of a call that left
+    hipError_t failed_ = hipSuccess;   // the first failed closing sync of a call that left
     bool unjoined_ = false;              // a call left with a fork of its windows outside its sync
 };
 

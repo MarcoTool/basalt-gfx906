@@ -1,8 +1,10 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // The FWHT-256 butterflies as one device function, shared by the rotation kernel and by the prompt attention that
 // rotates q in its prologue and its output in its epilogue. Device code only: no kernel, no host entry point.
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 namespace basalt::kernels {
 
@@ -23,7 +25,7 @@ __device__ __forceinline__ void fwht256_regs(float (&reg)[8], int lane, float sc
 #pragma unroll
         for (int j = 0; j < el_w; ++j) {
             const float val = reg[j];
-            const float val2 = __shfl_xor_sync(0xffffffffu, val, h, warp_size);
+            const float val2 = w32_shfl_xor(0xffffffffu, val, h, warp_size);
             reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
         }
     }

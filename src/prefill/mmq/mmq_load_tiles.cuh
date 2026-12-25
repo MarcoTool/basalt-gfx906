@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // SPDX-License-Identifier: MIT
 // Loads of the quantized weight tiles into shared memory, per format.
 // llama.cpp commit 3cf03257f219afbe7334045ff7c6a06ac68c627d (https://github.com/ggml-org/llama.cpp),

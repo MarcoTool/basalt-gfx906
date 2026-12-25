@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/resident_plan.cuh - one group's plan when every routed expert is resident, as one block
 // of kResidentPlanMax threads (resident_plan in verify_kernels.hpp describes the layout); shared by resident_plan's own
 // kernel and the router that plans its rows itself (native_router_plan).
@@ -50,20 +52,20 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
         for (int c = 0; c < n; c += 32) {
             const int j = c + tid;
             const int x = j < n ? s_ids[j] : -1;
-            unsigned same = __ballot_sync(0xffffffffu, j < n);   // the lanes of x: ten ballots (match.any is slow)
+            unsigned same = w32_ballot(0xffffffffu, j < n);   // the lanes of x: ten ballots (match.any is slow)
 #pragma unroll
             for (int bit = 0; bit < 10; ++bit) {
-                const unsigned set = __ballot_sync(0xffffffffu, (x >> bit) & 1);
+                const unsigned set = w32_ballot(0xffffffffu, (x >> bit) & 1);
                 same &= (x >> bit) & 1 ? set : ~set;
             }
             if (j < n) {
                 const int base = s_cnt[x], r = base + __popc(same & ((1u << tid) - 1u));
                 s_rank[j] = (uint16_t) r;
                 if (r == 0) s_first[x] = j;
-                __syncwarp(same);
+                w32_syncwarp(same);
                 if (tid == __ffs(same) - 1) s_cnt[x] = base + __popc(same);
             }
-            __syncwarp();
+            w32_syncwarp();
         }
     }
     __syncthreads();
@@ -98,7 +100,7 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
         int ig = wg[0] + wg[1], ie = we[0] + we[1];
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int vg = __shfl_up_sync(0xffffffffu, ig, o), ve = __shfl_up_sync(0xffffffffu, ie, o);
+            const int vg = w32_shfl_up(0xffffffffu, ig, o), ve = w32_shfl_up(0xffffffffu, ie, o);
             if (lane >= o) { ig += vg; ie += ve; }
         }
         if (lane == 31) { s_wg[warp] = ig; s_we[warp] = ie; }
@@ -108,7 +110,7 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
             const int g_in = g, e_in = en;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int vg = __shfl_up_sync(0xffffffffu, g, o), ve = __shfl_up_sync(0xffffffffu, en, o);
+                const int vg = w32_shfl_up(0xffffffffu, g, o), ve = w32_shfl_up(0xffffffffu, en, o);
                 if (lane >= o) { g += vg; en += ve; }
             }
             s_wg[lane] = g - g_in;   // the warps before: exclusive

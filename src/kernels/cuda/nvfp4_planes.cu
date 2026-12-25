@@ -1,9 +1,11 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/nvfp4_planes.cu - see include/basalt/kernels/nvfp4_planes.hpp.
 #include "basalt/kernels/nvfp4_planes.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdlib>
 
@@ -78,7 +80,7 @@ struct F8Values {   // E4M3 codes [rows][K] times a scale per row
     const uint8_t* codes;
     const float* row_scales;
     __device__ __forceinline__ float operator()(int64_t i, int64_t K) const {
-        const float v = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) codes[i], __NV_E4M3)));
+        const float v = __half2float(__half(__hip_cvt_fp8_to_halfraw((__hip_fp8_storage_t) codes[i], __HIP_E4M3)));
         return v * row_scales[i / K];
     }
 };
@@ -87,7 +89,7 @@ __global__ void amax_kernel(V val, int64_t n, int64_t K, unsigned* __restrict__ 
     float m = 0.0f;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         m = fmaxf(m, fabsf(val(i, K)));
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, o));
     if ((threadIdx.x & 31) == 0) atomicMax(amax, __float_as_uint(m));
 }
 __global__ void gs_kernel(const unsigned* __restrict__ amax, float* __restrict__ scale) {
@@ -107,8 +109,8 @@ __global__ void to_planes_kernel(V val, int64_t rows, int64_t K, const float* __
         v[j] = val(r * K + g * 16 + j, K);
         m = fmaxf(m, fabsf(v[j]));
     }
-    const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m / (6.0f * gs), __NV_SATFINITE, __NV_E4M3);
-    const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+    const __hip_fp8_storage_t sb = __hip_cvt_float_to_fp8(m / (6.0f * gs), __HIP_SATFINITE, __HIP_E4M3);
+    const float sd = __half2float(__half(__hip_cvt_fp8_to_halfraw(sb, __HIP_E4M3)));
     const float inv = sd > 0.0f ? 1.0f / (sd * gs) : 0.0f;
     // E2M1 to nearest, ties to the even code, saturating (this file builds for sm_120, without the FP4 converts)
     auto e2m1 = [](float x) -> uint32_t {
@@ -126,9 +128,9 @@ __global__ void to_planes_kernel(V val, int64_t rows, int64_t K, const float* __
     dst[scale_offset(rows, K) + scale_index(r, g, K)] = (uint8_t) sb;
 }
 template <class V>
-void round_planes(V val, int64_t rows, int64_t K, void* planes, float* scale, cudaStream_t s) {
+void round_planes(V val, int64_t rows, int64_t K, void* planes, float* scale, hipStream_t s) {
     unsigned* amax = reinterpret_cast<unsigned*>(scale);   // the scale's word holds the maximum first
-    cudaMemsetAsync(amax, 0, sizeof(unsigned), s);
+    hipMemsetAsync(amax, 0, sizeof(unsigned), s);
     amax_kernel<<<1024, 256, 0, s>>>(val, rows * K, K, amax);
     gs_kernel<<<1, 1, 0, s>>>(amax, scale);
     const int64_t n = rows * (K / 16);
@@ -142,11 +144,11 @@ void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* 
         std::exit(1);
     }
     const int64_t n = rows * (K / 64);
-    to_blocks_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) planes, rows, K,
+    to_blocks_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (hipStream_t) stream>>>((const uint8_t*) planes, rows, K,
                                                                                       (uint8_t*) blocks);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "nvfp4 planes: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "nvfp4 planes: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -157,11 +159,11 @@ void from_blocks(const void* blocks, int64_t rows, int64_t K, void* planes, void
         std::exit(1);
     }
     const int64_t n = rows * (K / 64);
-    from_blocks_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) blocks, rows, K,
+    from_blocks_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (hipStream_t) stream>>>((const uint8_t*) blocks, rows, K,
                                                                                         (uint8_t*) planes);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "nvfp4 planes: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "nvfp4 planes: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -171,7 +173,7 @@ void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float
         basalt::log::error("basalt", "nvfp4p::from_q8: %lld x %lld", (long long) rows, (long long) K);
         std::exit(1);
     }
-    round_planes(Q8Values{(const uint8_t*) q8_blocks}, rows, K, planes, scale, (cudaStream_t) stream);
+    round_planes(Q8Values{(const uint8_t*) q8_blocks}, rows, K, planes, scale, (hipStream_t) stream);
 }
 
 void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
@@ -179,7 +181,7 @@ void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K
         basalt::log::error("basalt", "nvfp4p::from_f8: %lld x %lld", (long long) rows, (long long) K);
         std::exit(1);
     }
-    round_planes(F8Values{(const uint8_t*) codes, row_scales}, rows, K, planes, scale, (cudaStream_t) stream);
+    round_planes(F8Values{(const uint8_t*) codes, row_scales}, rows, K, planes, scale, (hipStream_t) stream);
 }
 
 }  // namespace basalt::kernels::nvfp4p

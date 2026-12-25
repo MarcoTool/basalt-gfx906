@@ -31,9 +31,9 @@ int Prefill::Run::Chunk::finish() {
         }
         // The current hand-off slot was used two chunks ago.
         float* h = m.hand[owner.hand_buf_];
-        if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
-            cudaStreamSynchronize(m.cs) != cudaSuccess) {
-            err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
+        if (hipMemcpyAsync(h, m.R, (size_t) T * D * 4, hipMemcpyDeviceToHost, m.cs) != hipSuccess ||
+            hipStreamSynchronize(m.cs) != hipSuccess) {
+            err = std::string("prefill: the layer split's hand-off: ") + hipGetErrorString(hipGetLastError());
             return -1;
         }
         // Wait only for the DIRECT successor's previous chunk. That successor
@@ -50,8 +50,8 @@ int Prefill::Run::Chunk::finish() {
         return 0;   // the last stage reports the chunk (on_chunk)
     }
     if (owner.on_chunk || owner.on_stage_chunk) {
-        if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
-            err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+        if (hipStreamSynchronize(m.cs) != hipSuccess) {
+            err = std::string("prefill: ") + hipGetErrorString(hipGetLastError());
             return -1;
         }
         if (owner.on_stage_chunk && !owner.on_stage_chunk(p0 + T, err)) return -1;

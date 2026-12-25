@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/glm5next/kernels/kda_norm.cu - see kda_norm.hpp: the KDA gated output norm.
 //
 // One warp per row, lane owns channels q*32 + lane for q in [0, hd/32) - a fixed q-major layout so the sum of squares
@@ -6,7 +8,7 @@
 // reference.
 #include "models/glm5next/kernels/kda_norm.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 namespace basalt::models::glm5next {
 namespace {
@@ -31,8 +33,8 @@ __global__ void kda_norm_kernel(const float* __restrict__ o, const float* __rest
         ss = fmaf(ov[q], ov[q], ss);
     }
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
-    ss = __shfl_sync(0xffffffffu, ss, 0);  // shfl_down leaves the full sum in lane 0 only
+    for (int off = 16; off > 0; off >>= 1) ss += w32_shfl_down(0xffffffffu, ss, off);
+    ss = w32_shfl(0xffffffffu, ss, 0);  // shfl_down leaves the full sum in lane 0 only
     const float scale = rsqrtf(ss / (float) hd + eps);
 
     float* orow_out = out + (size_t) row * hd;
@@ -45,7 +47,7 @@ __global__ void kda_norm_kernel(const float* __restrict__ o, const float* __rest
 }  // namespace
 
 void kda_norm(const float* o, const float* z, const float* w, float* out, int n_rows, int hd, float eps,
-              cudaStream_t stream) {
+              hipStream_t stream) {
     if (n_rows <= 0 || hd <= 0 || hd > kMaxQ * 32) return;  // the widths this kernel's quarters can hold
     const int warps = 8;
     kda_norm_kernel<<<(n_rows + warps - 1) / warps, warps * 32, 0, stream>>>(o, z, w, out, n_rows, hd, eps);

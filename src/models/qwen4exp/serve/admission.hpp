@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/admission.hpp - how far a request's KV may take the expert cache down.
 //
 // The cache never goes below the slots a 256-token prompt chunk needs, so any prompt can be read.  A read admitted

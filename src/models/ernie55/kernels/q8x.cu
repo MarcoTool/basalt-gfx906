@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/ernie55/kernels/q8x.cu - a decode window's Q8_0 products, several matrices of one width per launch, with
 // the bits of kernels::native_q8_0_mmvq: each (row, column) sum is the one-row exact layout's (thread tid of 128 adds
 // d_w * d_x * float(sumi) of the blocks kbx = tid / 4 (mod 32) at ints 2 (tid % 4) and 2 (tid % 4) + 1, ascending
@@ -9,8 +11,8 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/ernie55/kernels.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <stdexcept>
 #include <string>
@@ -57,7 +59,7 @@ __device__ __forceinline__ void load_q80_pair(const Q80B* __restrict__ b, int kq
 
 __device__ __forceinline__ float bfly(float x) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o, 32);
+    for (int o = 16; o > 0; o >>= 1) x += w32_shfl_xor(0xffffffffu, x, o, 32);
     return x;
 }
 
@@ -138,12 +140,12 @@ constexpr int q8x_rows(int nc, int it) {
 }
 
 template <int NC, int IT>
-void launch_it(const Q8xArgs& a, int blocks, cudaStream_t s) {
+void launch_it(const Q8xArgs& a, int blocks, hipStream_t s) {
     bk::launch_pdl(q8x_kernel<NC, q8x_rows(NC, IT), IT>, dim3((unsigned) blocks), dim3(32, 4), 0, s, a);
 }
 
 template <int IT>
-void launch_nc(Q8xArgs a, const Q8xMat* mats, int n, int ncols, cudaStream_t s) {
+void launch_nc(Q8xArgs a, const Q8xMat* mats, int n, int ncols, hipStream_t s) {
     const int R = q8x_rows(ncols, IT);
     int end = 0;
     for (int i = 0; i < n; ++i) {
@@ -176,7 +178,7 @@ void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream) {
         a.y[i] = mats[i].y;
         a.n_out[i] = mats[i].n_out;
     }
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     switch (n_in / 1024) {
     case 1: launch_nc<1>(a, mats, n, ncols, s); break;
     case 2: launch_nc<2>(a, mats, n, ncols, s); break;
@@ -185,8 +187,8 @@ void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream) {
     case 16: launch_nc<16>(a, mats, n, ncols, s); break;
     default: throw std::runtime_error("ernie55 q8x_mmvq: width " + std::to_string(n_in));
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("ernie55 q8x_mmvq: ") + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("ernie55 q8x_mmvq: ") + hipGetErrorString(e));
 }
 
 void q8_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream) {

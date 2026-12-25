@@ -1,17 +1,19 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/q80p_dot.cuh - the exact logit of a bit-plane Q8_0 head row against q8_1 columns.
 #pragma once
 
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/q80p.cuh"
 
-#include <cuda_fp16.h>
+#include <hip/hip_fp16.h>
 #include <cstdint>
 
 namespace basalt::kernels::q80p {
 
 __device__ __forceinline__ float chain_warp_sum(float x) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffff, x, o, 32);
+    for (int o = 16; o > 0; o >>= 1) x += w32_shfl_xor(0xffffffff, x, o, 32);
     return x;
 }
 

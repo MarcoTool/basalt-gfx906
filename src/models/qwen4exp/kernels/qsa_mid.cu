@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/qsa_mid.cu - see include/basalt/models/qwen4exp/kernels/qsa_mid.hpp.
 //
 // Its own translation unit: dense_tc.cu's device code without its host side.  Built WITHOUT fast math, like it.
@@ -55,7 +57,7 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
                 asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
         }
-        __syncwarp();
+        w32_syncwarp();
         for (int i = 0; i < NS && i < mine; ++i) issue(i);
     }
     __syncthreads();
@@ -153,19 +155,19 @@ int sb_of(int type) {
 
 int sms_now() {
     int dev = 0, sms = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    hipGetDevice(&dev);
+    hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
     return sms > 0 ? sms : 1;
 }
 
 template<int TYPE>
 void launch_half(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, int half, int blocks,
-                 cudaStream_t s) {
+                 hipStream_t s) {
     const int smem = 128 + 8 * 16 * kMaxCols * 4 + 2 * 16 * ((n_in / 256) * Fmt<TYPE>::SB);
     static std::atomic<bool> attr[64];
     const int dev = opt_in_device("qsa_qproj_half");
     if (!attr[dev].load(std::memory_order_acquire)) {
-        opt_in_check(cudaFuncSetAttribute(qproj_half_kernel<TYPE>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024),
+        opt_in_check(hipFuncSetAttribute(reinterpret_cast<const void*>(qproj_half_kernel<TYPE>), hipFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024),
                      "qsa_qproj_half");
         attr[dev].store(true, std::memory_order_release);
     }
@@ -197,7 +199,7 @@ void qsa_qproj_half(int type, const void* w, const void* x, float* y, int n_in, 
                            ncols);
         std::exit(1);
     }
-    const auto s = (cudaStream_t) stream;
+    const auto s = (hipStream_t) stream;
     switch (type) {
         case 8: launch_half<8>(w, x, y, n_in, n_out, ncols, half, blocks, s); break;
         case 12: launch_half<12>(w, x, y, n_in, n_out, ncols, half, blocks, s); break;
@@ -208,9 +210,9 @@ void qsa_qproj_half(int type, const void* w, const void* x, float* y, int n_in, 
         case kNativeI8Row: launch_half<kNativeI8Row>(w, x, y, n_in, n_out, ncols, half, blocks, s); break;
         default: launch_half<42>(w, x, y, n_in, n_out, ncols, half, blocks, s); break;
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "qsa_qproj_half: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "qsa_qproj_half: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }

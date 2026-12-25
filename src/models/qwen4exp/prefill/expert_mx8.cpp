@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // The prompt path's MXFP8 experts (type 46 at N x FF, gate, up and down) on the FP8 block-scaled tensor cores
 // (prefill/moe_mxfp8.hpp), the weights read in place from the blobs: the tokens' activations as MXFP8 once per layer,
 // gate/up with the SwiGLU into FP32 H rows, H to MXFP8, down into Dm's FP32 rows. Every chunk size takes it: the
@@ -18,7 +19,7 @@ namespace {
 // the products of n experts whose blob addresses `t` holds: rows bounds[0] .. bounds[n] (device, absolute rows of the
 // layer; at most max_rows of them), gate/up reading token src[row] of the activation planes
 void mx8_products(const Mx8Ptrs& p, const mxfp8::BlobTable& t, const int32_t* bounds, int64_t max_rows, const int32_t* src,
-                  int64_t tokens, int64_t rows_total, size_t down_off, float* dm, cudaStream_t cs) {
+                  int64_t tokens, int64_t rows_total, size_t down_off, float* dm, hipStream_t cs) {
     const int n = t.n;
     mxfp8::write_table(t, p.blobs, cs);
     mxfp8::plan_blocks(bounds, n, p.blk_off, cs);
@@ -96,13 +97,13 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
         t.n = e - e0;
         if (k > k0) {   // one copy stream, in order: the batch's last blob covers the others
             wait_issued(k - 1);
-            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+            hipStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
         }
         core::progress_beat();
         mx8_products(p, t, off_dev + e0, T * K, m.src_dev, T, T * K, f.down_off, m.Dm, m.cs);
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
-            cudaEventRecord(m.used[rel], m.cs);
+            hipEventRecord(m.used[rel], m.cs);
             for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
             consumed = k;
             give_back(consumed);
@@ -113,7 +114,7 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
 
 void Prefill::Run::Chunk::Experts::Group::mx8_flush() {
     if (fp4_n == 0) return;
-    if (gg_nslots > 0) cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
+    if (gg_nslots > 0) hipStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
     const Mx8Ptrs p = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T);
     mxfp8::BlobTable t;
     t.n = fp4_n;
@@ -123,7 +124,7 @@ void Prefill::Run::Chunk::Experts::Group::mx8_flush() {
     mx8_products(p, t, m.bounds_dev + fp4_j0, rows, m.src_dev, T, T * K, lay.fmt[(size_t) l].down_off, m.Dm, m.cs);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
-        cudaEventRecord(m.used[rel_slot], m.cs);
+        hipEventRecord(m.used[rel_slot], m.cs);
         for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel_slot;
         gg_nslots = 0;
     }

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/router_top10.cu - the MoE router.
 //
 // Softmax / top-k / renormalize per the model definition; emits (expert_id, weight) x 10
@@ -41,7 +43,7 @@
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
 #include "smem_opt_in.cuh"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cmath>
@@ -78,13 +80,13 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     // so this is bit-identical to the serial scan.
     float mx = -INFINITY;
     for (int e = tid; e < n_expert; e += nt) mx = fmaxf(mx, l[e]);
-    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, w32_shfl_down(0xffffffffu, mx, off));
     if ((tid & 31) == 0) s_red[tid >> 5] = mx;
     __syncthreads();
     if (tid < 32) {
         const int nw = (nt + 31) >> 5;
         float v = (tid < nw) ? s_red[tid] : -INFINITY;
-        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, w32_shfl_down(0xffffffffu, v, off));
         if (tid == 0) s_red[0] = v;
     }
     __syncthreads();
@@ -140,8 +142,8 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
             if (pe > bv) { bv = pe; bi = e; }
         }
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            const float ov = w32_shfl_down(0xffffffffu, bv, off);
+            const int oi = w32_shfl_down(0xffffffffu, bi, off);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
         if ((tid & 31) == 0) { s_red[tid >> 5] = bv; s_rid[tid >> 5] = bi; }
@@ -151,8 +153,8 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
             float v = (tid < nw) ? s_red[tid] : -INFINITY;
             int ix = (tid < nw) ? s_rid[tid] : n_expert;
             for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(0xffffffffu, v, off);
-                const int oi = __shfl_down_sync(0xffffffffu, ix, off);
+                const float ov = w32_shfl_down(0xffffffffu, v, off);
+                const int oi = w32_shfl_down(0xffffffffu, ix, off);
                 if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
             }
             if (tid == 0) {
@@ -212,24 +214,24 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         if (smem > smem_set[dev].load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(opt_in_mutex());
             if (smem > smem_set[dev].load(std::memory_order_relaxed)) {
-                opt_in_check(cudaFuncSetAttribute(router_top10_kernel,
-                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem),
+                opt_in_check(hipFuncSetAttribute(reinterpret_cast<const void*>(router_top10_kernel),
+                                                  hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem),
                              "router_top10");
                 smem_set[dev].store(smem, std::memory_order_release);
             }
         }
     }
-    router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
+    router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (hipStream_t) stream>>>(
         logits, n_tokens, n_expert, k, ids, weights, renorm);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "router_top10 launch: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "router_top10 launch: %s", hipGetErrorString(e));
         std::exit(1);
     }
     if (stream == nullptr) {
-        const cudaError_t s = cudaDeviceSynchronize();
-        if (s != cudaSuccess) {
-            basalt::log::error("basalt", "router_top10: %s", cudaGetErrorString(s));
+        const hipError_t s = hipDeviceSynchronize();
+        if (s != hipSuccess) {
+            basalt::log::error("basalt", "router_top10: %s", hipGetErrorString(s));
             std::exit(1);
         }
     }

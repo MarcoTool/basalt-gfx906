@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "common.hpp"
 
 namespace basalt::core {
@@ -25,25 +26,25 @@ bool MtpDrafter::prewarm(std::string& err) {
 }
 
 bool MtpDrafter::capture_cond(int T, int steps) {
-    cudaGraphExec_t& exec = cond_exec_[tier_][T];
+    hipGraphExec_t& exec = cond_exec_[tier_][T];
     if (exec && cond_steps_[tier_][T] == steps) return true;
     if (exec) {
-        cudaGraphExecDestroy(exec);
+        hipGraphExecDestroy(exec);
         exec = nullptr;
     }
     using namespace basalt::kernels;
     std::string err;
-    cudaGraph_t top = nullptr;
+    hipGraph_t top = nullptr;
     cudaGraphConditionalHandle h[kMtpChainMax] = {};
     unsigned long long hv[kMtpChainMax] = {};
-    bool ok = steps >= 2 && steps <= kMtpChainMax - 1 && cudaGraphCreate(&top, 0) == cudaSuccess;
+    bool ok = steps >= 2 && steps <= kMtpChainMax - 1 && hipGraphCreate(&top, 0) == hipSuccess;
     for (int j = 1; ok && j < steps; ++j) {
         // reset to 0 at every launch: a skipped step leaves the next one's handle at 0
-        ok = cudaGraphConditionalHandleCreate(&h[j], top, 0, cudaGraphCondAssignDefault) == cudaSuccess;
+        ok = cudaGraphConditionalHandleCreate(&h[j], top, 0, cudaGraphCondAssignDefault) == hipSuccess;
         hv[j] = (unsigned long long) h[j];
     }
-    cudaGraphNode_t prev = nullptr;
-    if (ok) ok = cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+    hipGraphNode_t prev = nullptr;
+    if (ok) ok = hipStreamBeginCapture(cs_, hipStreamCaptureModeThreadLocal) == hipSuccess;
     if (ok) {
         CondTail ct{};
         for (int k = 0; k + 1 < steps; ++k) ct.h[k] = hv[k + 1];
@@ -54,23 +55,23 @@ bool MtpDrafter::capture_cond(int T, int steps) {
         ctail_ = nullptr;
         if (rec && !ctail_done_)
             rec = mtp_draft_cond(hv + 1, steps - 1, probs_, row_ + 1, row_ + 3, cs_, m_prob_, 0);
-        cudaGraph_t g0 = nullptr;
-        const bool ended = cudaStreamEndCapture(cs_, &g0) == cudaSuccess;
-        ok = rec && ended && g0 != nullptr && cudaGraphAddChildGraphNode(&prev, top, nullptr, 0, g0) == cudaSuccess;
-        if (g0) cudaGraphDestroy(g0);
+        hipGraph_t g0 = nullptr;
+        const bool ended = hipStreamEndCapture(cs_, &g0) == hipSuccess;
+        ok = rec && ended && g0 != nullptr && hipGraphAddChildGraphNode(&prev, top, nullptr, 0, g0) == hipSuccess;
+        if (g0) hipGraphDestroy(g0);
     }
     for (int j = 1; ok && j < steps; ++j) {
-        cudaGraphNodeParams np{};
-        np.type = cudaGraphNodeTypeConditional;
+        hipGraphNodeParams np{};
+        np.type = hipGraphNodeTypeConditional;
         np.conditional.handle = h[j];
         np.conditional.type = cudaGraphCondTypeIf;
         np.conditional.size = 1;
-        cudaGraphNode_t node = nullptr;
-        ok = cudaGraphAddNode(&node, top, &prev, nullptr, 1, &np) == cudaSuccess;
+        hipGraphNode_t node = nullptr;
+        ok = hipGraphAddNode(&node, top, &prev, nullptr, 1, &np) == hipSuccess;
         if (!ok) break;
-        cudaGraph_t body = np.conditional.phGraph_out[0];
-        ok = cudaStreamBeginCaptureToGraph(cs_, body, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal) ==
-             cudaSuccess;
+        hipGraph_t body = np.conditional.phGraph_out[0];
+        ok = hipStreamBeginCaptureToGraph(cs_, body, nullptr, nullptr, 0, hipStreamCaptureModeThreadLocal) ==
+             hipSuccess;
         if (!ok) break;
         CondTail ct{};
         ct.h[0] = hv[j + 1];
@@ -81,22 +82,22 @@ bool MtpDrafter::capture_cond(int T, int steps) {
         ctail_ = nullptr;
         if (rec && j + 1 < steps && !ctail_done_)
             rec = mtp_draft_cond(hv + j + 1, 1, probs_, row_ + 1, row_ + 3, cs_, m_prob_, j);
-        cudaGraph_t captured = nullptr;   // the body itself, owned by the node
-        ok = cudaStreamEndCapture(cs_, &captured) == cudaSuccess && rec;
+        hipGraph_t captured = nullptr;   // the body itself, owned by the node
+        ok = hipStreamEndCapture(cs_, &captured) == hipSuccess && rec;
         prev = node;
     }
-    if (ok) ok = cudaGraphInstantiate(&exec, top, 0) == cudaSuccess;
-    if (top) cudaGraphDestroy(top);
+    if (ok) ok = hipGraphInstantiate(&exec, top, 0) == hipSuccess;
+    if (top) hipGraphDestroy(top);
     if (ok) {
-        cudaGraphUpload(exec, cs_);
-        ok = cudaStreamSynchronize(cs_) == cudaSuccess;
+        hipGraphUpload(exec, cs_);
+        ok = hipStreamSynchronize(cs_) == hipSuccess;
     }
     if (!ok) {
-        const cudaError_t e = cudaGetLastError();
+        const hipError_t e = hipGetLastError();
         basalt::log::warn("basalt mtp", "the conditional draft graph failed (%s%s%s); one graph per "
                              "step from now on",
-                     cudaGetErrorString(e), err.empty() ? "" : ", ", err.c_str());
-        if (exec) cudaGraphExecDestroy(exec);
+                     hipGetErrorString(e), err.empty() ? "" : ", ", err.c_str());
+        if (exec) hipGraphExecDestroy(exec);
         exec = nullptr;
         cond_off_ = true;
         return false;

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // qsa_dec_attn_body.inc - the code of qsa_dec_attn.cu, included once per shape: Q4_NS names the namespace of the copy and Q4_SHAPE the
 // shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
 namespace Q4_NS {
@@ -28,12 +30,12 @@ int max_draft_chunks(int64_t cap) {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += w32_shfl_xor(0xffffffffu, v, o);
     return v;
 }
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, w32_shfl_xor(0xffffffffu, v, o));
     return v;
 }
 
@@ -45,23 +47,23 @@ __device__ __forceinline__ float reduce12(const float (&part)[16], int lane) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const bool hi = (lane & 16) != 0;
-        r8[i] = (hi ? part[i + 8] : part[i]) + __shfl_xor_sync(0xffffffffu, hi ? part[i] : part[i + 8], 16);
+        r8[i] = (hi ? part[i + 8] : part[i]) + w32_shfl_xor(0xffffffffu, hi ? part[i] : part[i + 8], 16);
     }
     float r4[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const bool hi = (lane & 8) != 0;
-        r4[i] = (hi ? r8[i + 4] : r8[i]) + __shfl_xor_sync(0xffffffffu, hi ? r8[i] : r8[i + 4], 8);
+        r4[i] = (hi ? r8[i + 4] : r8[i]) + w32_shfl_xor(0xffffffffu, hi ? r8[i] : r8[i + 4], 8);
     }
     float r2[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const bool hi = (lane & 4) != 0;
-        r2[i] = (hi ? r4[i + 2] : r4[i]) + __shfl_xor_sync(0xffffffffu, hi ? r4[i] : r4[i + 2], 4);
+        r2[i] = (hi ? r4[i + 2] : r4[i]) + w32_shfl_xor(0xffffffffu, hi ? r4[i] : r4[i + 2], 4);
     }
     const bool hi2 = (lane & 2) != 0;
-    const float r1 = (hi2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi2 ? r2[0] : r2[1], 2);
-    return r1 + __shfl_xor_sync(0xffffffffu, r1, 1);
+    const float r1 = (hi2 ? r2[1] : r2[0]) + w32_shfl_xor(0xffffffffu, hi2 ? r2[0] : r2[1], 2);
+    return r1 + w32_shfl_xor(0xffffffffu, r1, 1);
 }
 __device__ __forceinline__ int head_of_lane(int lane) {
     return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
@@ -972,8 +974,8 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 float mx0 = fmaxf(x0, x2), mx1 = fmaxf(x1, x3);
 #pragma unroll
                 for (int o = 4; o <= 16; o <<= 1) {
-                    mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, o));
-                    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, o));
+                    mx0 = fmaxf(mx0, w32_shfl_xor(0xffffffffu, mx0, o));
+                    mx1 = fmaxf(mx1, w32_shfl_xor(0xffffffffu, mx1, o));
                 }
                 const float mn0 = fmaxf(m_run[0], mx0), mn1 = fmaxf(m_run[1], mx1);
                 // a head with no valid entry yet keeps -inf: zero probabilities, scale one
@@ -989,8 +991,8 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 const uint32_t pk0 = pack_h2(p0, p1), pk1 = pack_h2(p2, p3);
                 const int src = lid * 8 + gid / 2;
                 const unsigned sel = (gid & 1) ? 0x7632 : 0x5410;
-                pb[0] = __byte_perm(__shfl_sync(0xffffffffu, pk0, src), __shfl_sync(0xffffffffu, pk0, src + 4), sel);
-                pb[1] = __byte_perm(__shfl_sync(0xffffffffu, pk1, src), __shfl_sync(0xffffffffu, pk1, src + 4), sel);
+                pb[0] = __byte_perm(w32_shfl(0xffffffffu, pk0, src), w32_shfl(0xffffffffu, pk0, src + 4), sel);
+                pb[1] = __byte_perm(w32_shfl(0xffffffffu, pk1, src), w32_shfl(0xffffffffu, pk1, src + 4), sel);
             }
             v_wait(issued + (more ? 1 : 0) - (2 * i + 2));
             __syncthreads();   // the K tile read, V's codes here
@@ -1015,8 +1017,8 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         }
 #pragma unroll
         for (int o = 4; o <= 16; o <<= 1) {
-            l_run[0] += __shfl_xor_sync(0xffffffffu, l_run[0], o);
-            l_run[1] += __shfl_xor_sync(0xffffffffu, l_run[1], o);
+            l_run[0] += w32_shfl_xor(0xffffffffu, l_run[0], o);
+            l_run[1] += w32_shfl_xor(0xffffffffu, l_run[1], o);
         }
         // warp 1's partial into warp 0's: weights from the larger maximum, acc0 * w0 + acc1 * w1
         VCombine<RP>& cb = *reinterpret_cast<VCombine<RP>*>(smem_raw);
@@ -1146,8 +1148,8 @@ template <int MODE> void opt_in(void (*kernel)(AttnArgs), size_t bytes) {
     static std::atomic<bool> done[64];
     const int dev = opt_in_device("qsa_dec_attn");
     if (!done[dev].load(std::memory_order_acquire)) {
-        opt_in_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes), "qsa_dec_attn");
-        cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);   // a hint
+        opt_in_check(hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, (int) bytes), "qsa_dec_attn");
+        hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), hipFuncAttributePreferredSharedMemoryCarveout, 100);   // a hint
         done[dev].store(true, std::memory_order_release);
     }
 }
@@ -1158,7 +1160,7 @@ template <int KIND> void opt_in_merge(void (*kernel)(AttnArgs), size_t bytes) {
     if (bytes > cap_set[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
         if (bytes > cap_set[dev].load(std::memory_order_relaxed)) {
-            opt_in_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes),
+            opt_in_check(hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, (int) bytes),
                          "qsa_dec_attn");
             cap_set[dev].store(bytes, std::memory_order_release);
         }
@@ -1170,7 +1172,7 @@ template <int KIND> void opt_in_merge(void (*kernel)(AttnArgs), size_t bytes) {
 // the tiles), one tile staged ahead.
 constexpr int VNW_ONE = 8, VSTG_ONE = 4;
 constexpr int VRP_WIDE = 2, VNW_WIDE = 2 * VRP_WIDE, VSTG_WIDE = 1;
-template <bool SEG> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
+template <bool SEG> void verify_attn_launch(AttnArgs a, int n_rows, hipStream_t st, void* merge_after) {
     a.n_chunks = v_spans(a.cap);
     const dim3 grid((unsigned) v_spans(a.cap), (unsigned) a.n_kv_heads, (unsigned) n_rows);
     if (n_rows == 1) {
@@ -1184,7 +1186,7 @@ template <bool SEG> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t
         opt_in_merge<6 + SEG>(k, bytes);
         launch_pdl(k, grid, dim3(32 * VNW_WIDE), bytes, st, a);
     }
-    if (merge_after != nullptr) cudaStreamWaitEvent(st, (cudaEvent_t) merge_after, 0);
+    if (merge_after != nullptr) hipStreamWaitEvent(st, (hipEvent_t) merge_after, 0);
     const size_t mbytes = (size_t) 2 * a.n_chunks * sizeof(float);
     launch_pdl(verify_attn_merge, dim3((unsigned) (a.n_kv_heads * G), (unsigned) n_rows), dim3(THREADS), mbytes, st, a);
 }
@@ -1214,7 +1216,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     a.scratch = scratch; a.attn = attn;
     a.q_full = attn_gated != nullptr ? q_full : nullptr;
     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     a.rot = rotate_out;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
@@ -1233,18 +1235,18 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
         static std::atomic<bool> done[64];
         const int dev = opt_in_device("draft_attn");
         if (!done[dev].load(std::memory_order_acquire)) {
-            opt_in_check(cudaFuncSetAttribute(draft_attn_chunk, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes),
+            opt_in_check(hipFuncSetAttribute(reinterpret_cast<const void*>(draft_attn_chunk), hipFuncAttributeMaxDynamicSharedMemorySize, (int) bytes),
                          "draft_attn");
-            cudaFuncSetAttribute(draft_attn_chunk, cudaFuncAttributePreferredSharedMemoryCarveout, 100);   // a hint
+            hipFuncSetAttribute(reinterpret_cast<const void*>(draft_attn_chunk), hipFuncAttributePreferredSharedMemoryCarveout, 100);   // a hint
             done[dev].store(true, std::memory_order_release);
         }
         launch_pdl(draft_attn_chunk, dim3((unsigned) a.n_chunks, (unsigned) s.n_head_kv, 1u), dim3(DTHREADS), bytes, st, a);
     } else if (mode == 1 && G == 8) {
         a.n_rows = (int) n_q;
         verify_attn_launch<false>(a, (int) n_q, st, merge_after);
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) {
-            basalt::log::error("basalt", "qsa_dec_attn: %s", cudaGetErrorString(e));
+        const hipError_t e = hipGetLastError();
+        if (e != hipSuccess) {
+            basalt::log::error("basalt", "qsa_dec_attn: %s", hipGetErrorString(e));
             std::exit(1);
         }
         return;
@@ -1258,7 +1260,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
         launch_pdl(attn_chunk_v2<0, false>, grid, dim3(THREADS), bytes, st, a);
     }
     const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS + HD) * sizeof(float);
-    if (merge_after != nullptr) cudaStreamWaitEvent(st, (cudaEvent_t) merge_after, 0);
+    if (merge_after != nullptr) hipStreamWaitEvent(st, (hipEvent_t) merge_after, 0);
     if (a.chunk == 0) {
         opt_in_merge<0>(draft_merge, mbytes);
         launch_pdl(draft_merge, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
@@ -1266,9 +1268,9 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
         opt_in_merge<1>(attn_merge_v2, mbytes);
         launch_pdl(attn_merge_v2, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "qsa_dec_attn: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "qsa_dec_attn: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -1304,15 +1306,15 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int3
     a.scratch = scratch; a.attn = attn;
     a.q_full = attn_gated != nullptr ? q_full : nullptr;
     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     a.rot = rotate_out;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     if (mode == 1 && G == 8) {
         verify_attn_launch<true>(a, (int) n_q, st, nullptr);
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) {
-            basalt::log::error("basalt", "qsa_dec_attn_seg: %s", cudaGetErrorString(e));
+        const hipError_t e = hipGetLastError();
+        if (e != hipSuccess) {
+            basalt::log::error("basalt", "qsa_dec_attn_seg: %s", hipGetErrorString(e));
             std::exit(1);
         }
         return;
@@ -1336,9 +1338,9 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int3
     const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS + HD) * sizeof(float);
     opt_in_merge<1>(attn_merge_v2, mbytes);
     launch_pdl(attn_merge_v2, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "qsa_dec_attn_seg: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "qsa_dec_attn_seg: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }

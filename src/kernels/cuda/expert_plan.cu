@@ -1,9 +1,11 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/expert_plan.cu - moe_plan and moe_sort (basalt/kernels/expert_plan.hpp).
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_plan.cuh"
 #include "basalt/kernels/pdl.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <stdexcept>
 #include <string>
@@ -12,8 +14,8 @@ namespace basalt::kernels {
 namespace {
 
 void check(const char* what) {
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (const hipError_t e = hipGetLastError(); e != hipSuccess)
+        throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
 }
 
 // One block of kPlanThreads, a thread an expert: the (row, slot) pairs counted by expert (the experts on the card); every
@@ -55,7 +57,7 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
     int s = c, used = c > 0;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int t = __shfl_up_sync(0xffffffffu, s, o), u = __shfl_up_sync(0xffffffffu, used, o);
+        const int t = w32_shfl_up(0xffffffffu, s, o), u = w32_shfl_up(0xffffffffu, used, o);
         if (lane >= o) {
             s += t;
             used += u;
@@ -152,12 +154,12 @@ __global__ void __launch_bounds__(32) sort_scatter_kernel(const int32_t* __restr
     __shared__ int32_t next[kMaxExpert];
     const int lane = threadIdx.x;
     for (int e = lane; e < n_expert; e += 32) next[e] = counts[(size_t) blockIdx.x * n_expert + e];
-    __syncwarp();
+    w32_syncwarp();
     const int lo = blockIdx.x * kSortPairs, hi = min(pairs, lo + kSortPairs);
     for (int i0 = lo; i0 < hi; i0 += 32) {
         const int i = i0 + lane;
         const int e = i < hi ? ids[i] : -1;
-        const unsigned same = __match_any_sync(0xffffffffu, e);
+        const unsigned same = w32_match_any(0xffffffffu, e);
         const int rank = __popc(same & ((1u << lane) - 1u));
         if (e >= 0) {
             const int at = next[e] + rank;
@@ -165,9 +167,9 @@ __global__ void __launch_bounds__(32) sort_scatter_kernel(const int32_t* __restr
             dst[at] = i;
             exp[at] = e;
         }
-        __syncwarp();
+        w32_syncwarp();
         if (e >= 0 && rank == 0) next[e] += __popc(same);
-        __syncwarp();
+        w32_syncwarp();
     }
 }
 
@@ -182,7 +184,7 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
     if (n_expert > kPlanThreads) throw std::runtime_error("moe_plan: more experts than a block's threads");
     launch_pdl(moe_plan_kernel, dim3(1), dim3(kPlanThreads),
                (size_t) n_expert * (2 * sizeof(unsigned long long) + (2 + kPlanThreads / 32) * sizeof(int32_t)) + (size_t) n * sizeof(int32_t),
-               (cudaStream_t) stream, ids, n, n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
+               (hipStream_t) stream, ids, n, n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
     check("moe_plan");
 }
 
@@ -193,7 +195,7 @@ void moe_sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, 
     const int pairs = rows * k;
     if (pairs <= 0) return;
     if (n_expert > kMaxExpert) throw std::runtime_error("moe_sort: more than 512 experts");
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     int32_t* counts = static_cast<int32_t*>(scratch);
     const int nb = sort_blocks(pairs);
     sort_count_kernel<<<nb, 256, 0, s>>>(ids, pairs, n_expert, counts);

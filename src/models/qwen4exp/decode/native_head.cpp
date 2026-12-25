@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -11,7 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/platform/memory.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -21,10 +22,10 @@
 namespace basalt::core {
 
 NativeHead::~NativeHead() {
-    if (i8_) cudaFree(i8_);
-    if (vproxy_) cudaFree(vproxy_);
-    if (scratch_) cudaFree(scratch_);
-    if (weights_) cudaFree(weights_);
+    if (i8_) hipFree(i8_);
+    if (vproxy_) hipFree(vproxy_);
+    if (scratch_) hipFree(scratch_);
+    if (weights_) hipFree(weights_);
 }
 
 bool NativeHead::plan_bytes(const std::vector<std::string>& shards, const ModelFile& mf, uint64_t& out,
@@ -85,16 +86,16 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
             return false;
         }
         int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess) dev = 0;
         void* weights = nullptr;
         void* scratch = nullptr;
-        cudaError_t status = cudaMalloc(&weights, bytes);
-        if (status == cudaSuccess)
-            status = cudaMalloc(&scratch, basalt::kernels::native_q8_1_bytes((int) n_in, 1));
-        if (status != cudaSuccess) {
-            if (scratch) cudaFree(scratch);
-            if (weights) cudaFree(weights);
-            err = std::string("native head upload: ") + cudaGetErrorString(status);
+        hipError_t status = hipMalloc(&weights, bytes);
+        if (status == hipSuccess)
+            status = hipMalloc(&scratch, basalt::kernels::native_q8_1_bytes((int) n_in, 1));
+        if (status != hipSuccess) {
+            if (scratch) hipFree(scratch);
+            if (weights) hipFree(weights);
+            err = std::string("native head upload: ") + hipGetErrorString(status);
             return false;
         }
         LoadItem it;   // read in the caller's pass; finish() rewrites the rows once they have landed
@@ -112,8 +113,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
         type_ = (int) tensor->type;
         // the verify head's 2-bit copy (packed by finish(); without it the exact head runs), held now with the rows
         if (type_ == 14 && basalt::kernels::q6k_vhead_supported((int) n_in, (int) n_out, 1)) {
-            if (cudaMalloc(&vproxy_, basalt::kernels::q6k_vproxy_bytes((int) n_in, n_out)) != cudaSuccess) vproxy_ = nullptr;
-            cudaGetLastError();
+            if (hipMalloc(&vproxy_, basalt::kernels::q6k_vproxy_bytes((int) n_in, n_out)) != hipSuccess) vproxy_ = nullptr;
+            hipGetLastError();
         }
         return true;
     } catch (const std::exception& error) {
@@ -137,15 +138,15 @@ bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadP
     n_out_ = (int) n_out;
     bytes_ = basalt::kernels::w8a8_plane_bytes(n_out_, n_in_);
     void* p = nullptr;
-    if (cudaMalloc(&p, bytes_) != cudaSuccess ||
-        cudaMalloc(&scratch_, basalt::kernels::native_q8_1_bytes((int) n_in, 1)) != cudaSuccess) {
-        if (p != nullptr) cudaFree(p);
-        cudaGetLastError();
+    if (hipMalloc(&p, bytes_) != hipSuccess ||
+        hipMalloc(&scratch_, basalt::kernels::native_q8_1_bytes((int) n_in, 1)) != hipSuccess) {
+        if (p != nullptr) hipFree(p);
+        hipGetLastError();
         err = "native head: no room for the int8 head";
         return false;
     }
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) dev = 0;
     const int file = reads.file(r.path);
     const uint64_t codes = (uint64_t) n_in_ * (uint64_t) n_out_;
     LoadItem c;
@@ -169,7 +170,7 @@ bool NativeHead::finish(std::string& err) {
     // a Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head
     if (planes_planned()) {
         basalt::kernels::q80p_pack(weights_, n_in_, n_out_, nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess) {
+        if (hipDeviceSynchronize() != hipSuccess) {
             err = "native head: the bit planes failed";
             return false;
         }
@@ -177,11 +178,11 @@ bool NativeHead::finish(std::string& err) {
     }
     if (vproxy_ != nullptr) {   // packed once from the landed rows
         basalt::kernels::q6k_vproxy_pack(weights_, n_in_, n_out_, vproxy_, nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            cudaFree(vproxy_);
+        if (hipDeviceSynchronize() != hipSuccess) {
+            hipFree(vproxy_);
             vproxy_ = nullptr;
         }
-        cudaGetLastError();
+        hipGetLastError();
     }
     return true;
 }
@@ -208,9 +209,9 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         err = std::string("native head launch: ") + error.what();
         return false;
     }
-    const cudaError_t status = cudaPeekAtLastError();
-    if (status != cudaSuccess) {
-        err = std::string("native head launch: ") + cudaGetErrorString(status);
+    const hipError_t status = hipPeekAtLastError();
+    if (status != hipSuccess) {
+        err = std::string("native head launch: ") + hipGetErrorString(status);
         return false;
     }
     return true;
@@ -225,9 +226,9 @@ void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
-    if (hot_) cudaFree(hot_);
-    if (host_) cudaFreeHost(host_);
-    else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
+    if (hot_) hipFree(hot_);
+    if (host_) hipHostFree(host_);
+    else if (dev_) hipFree(const_cast<void*>(dev_));   // the VRAM fallback below
 }
 
 bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err) {
@@ -257,20 +258,20 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         it.file = reads.file(gguf.path());
         it.off = gguf.data_start() + t->offset;
         it.bytes = bytes_;
-        if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        if (hipHostAlloc(&host_, bytes_, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) {
             // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
             // themselves (three cards). The table is only gathered from, so keep it in the current device's VRAM
             // instead: it costs its size there and reads faster than over PCIe.
-            cudaGetLastError();
+            hipGetLastError();
             host_ = nullptr;
             void* d = nullptr;
-            if (cudaMalloc(&d, bytes_) != cudaSuccess) {
-                cudaGetLastError();
+            if (hipMalloc(&d, bytes_) != hipSuccess) {
+                hipGetLastError();
                 err = "native embedding: cannot pin " + std::to_string(bytes_ >> 20) + " MiB, nor place it in VRAM";
                 return false;
             }
             it.dev = d;
-            cudaGetDevice(&it.device);
+            hipGetDevice(&it.device);
             reads.add(it);
             basalt::log::warn("basalt", "native embedding: cannot pin %llu MiB, kept in VRAM instead",
                          (unsigned long long) (bytes_ >> 20));
@@ -279,16 +280,16 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             it.host = (uint8_t*) host_;
             reads.add(it);
             void* d = nullptr;
-            if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess) {
+            if (hipHostGetDevicePointer(&d, host_, 0) != hipSuccess) {
                 err = "native embedding: no device alias for the mapped table";
                 return false;
             }
             dev_ = d;
             // the hot rows: without the VRAM for them every row stays on the mapped path
             const int64_t n_hot = kHotRows < n_vocab ? kHotRows : n_vocab;
-            if (cudaMalloc(&hot_, (size_t) n_hot * row_) == cudaSuccess) {
+            if (hipMalloc(&hot_, (size_t) n_hot * row_) == hipSuccess) {
                 n_hot_ = n_hot;
-                cudaGetDevice(&hot_device_);
+                hipGetDevice(&hot_device_);
                 LoadItem hot;   // copied from the table once it has landed
                 hot.from = (const uint8_t*) host_;
                 hot.bytes = (uint64_t) n_hot * row_;
@@ -297,9 +298,9 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                 hot.count = 0;
                 reads.add(hot);
             } else {
-                if (hot_) cudaFree(hot_);
+                if (hot_) hipFree(hot_);
                 hot_ = nullptr;
-                cudaGetLastError();
+                hipGetLastError();
             }
         }
         type_ = (int) t->type;
@@ -314,7 +315,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     const bool hot = dev == hot_device_;
     basalt::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream, hot ? hot_ : nullptr,
                                    hot ? n_hot_ : 0);
@@ -322,7 +323,7 @@ void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, v
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     const uint8_t* table = (const uint8_t*) (token < n_hot_ && dev == hot_device_ ? hot_ : dev_);
     basalt::kernels::iq_dequant_f32(type_, table + (size_t) token * row_, n_embd_, out, stream);
 }

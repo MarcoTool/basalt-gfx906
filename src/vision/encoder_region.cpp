@@ -1,7 +1,7 @@
 // src/vision/encoder_region.cpp - see basalt/vision/encoder_region.hpp.
 #include "basalt/vision/encoder_region.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 namespace basalt::vision {
 
@@ -13,8 +13,8 @@ bool EncoderRegion::open(CudaEncoder& enc, int tokens, std::string& err) {
         lent_ = true;
         if (!lender_.room(bytes, err)) return false;
     }
-    if (cudaMalloc(&region_, bytes) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipMalloc(&region_, bytes) != hipSuccess) {
+        hipGetLastError();
         region_ = nullptr;
         err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
         return false;
@@ -30,7 +30,7 @@ bool EncoderRegion::open(CudaEncoder& enc, int tokens, std::string& err) {
 void EncoderRegion::drop() {
     if (!region_) return;
     enc_->detach();
-    cudaFree(region_);
+    hipFree(region_);
     region_ = nullptr;
     tokens_ = 0;
 }

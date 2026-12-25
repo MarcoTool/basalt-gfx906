@@ -34,10 +34,10 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                 // before still reading their half of the ring run beside it instead of ahead of it.
                 const auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
                 if (!m.dq_live) {
-                    if (cudaStreamCreateWithFlags(&m.dq_s, cudaStreamNonBlocking) != cudaSuccess) return false;
+                    if (hipStreamCreateWithFlags(&m.dq_s, hipStreamNonBlocking) != hipSuccess) return false;
                     for (int i = 0; i < DQ; ++i)
-                        if (cudaEventCreateWithFlags(&m.dq_done[i], cudaEventDisableTiming) != cudaSuccess ||
-                            cudaEventCreateWithFlags(&m.dq_free[i], cudaEventDisableTiming) != cudaSuccess)
+                        if (hipEventCreateWithFlags(&m.dq_done[i], hipEventDisableTiming) != hipSuccess ||
+                            hipEventCreateWithFlags(&m.dq_free[i], hipEventDisableTiming) != hipSuccess)
                             return false;
                     m.dq_live = true;
                 }
@@ -54,17 +54,17 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                     const int qi = (int) ((j + (size_t) i) % DQ);
                     gu[i] = m.dq_gu[qi];
                     dn[i] = m.dq_d[qi];
-                    cudaStreamWaitEvent(m.dq_s, m.dq_free[qi], 0);   // an unrecorded event is no wait
+                    hipStreamWaitEvent(m.dq_s, m.dq_free[qi], 0);   // an unrecorded event is no wait
                 }
-                if (slot >= 0) cudaStreamWaitEvent(m.dq_s, m.copied[slot], 0);   // wait for the staged blob's H2D copy
+                if (slot >= 0) hipStreamWaitEvent(m.dq_s, m.copied[slot], 0);   // wait for the staged blob's H2D copy
                 basalt::kernels::exl3_dequant_gu_f16_multi(L, bd, gu, run, m.dq_s);
                 basalt::kernels::exl3_dequant_down_f16_multi(L, bd, dn, run, m.dq_s);
                 for (int i = 0; i < run; ++i) {
                     const int qi = (int) ((j + (size_t) i) % DQ);
-                    cudaEventRecord(m.dq_done[qi], m.dq_s);
+                    hipEventRecord(m.dq_done[qi], m.dq_s);
                     m.dq_of[qi] = (int) (j + (size_t) i);
                 }
-                if (slot >= 0) { cudaEventRecord(m.used[slot], m.dq_s); m.used_of[slot] = slot; }
+                if (slot >= 0) { hipEventRecord(m.used[slot], m.dq_s); m.used_of[slot] = slot; }
                 slot = -1;   // the blob is released by the dequantizer's stream, above
             } else {
                 // NVFP4: the tail's FP32 scales {s_gate, s_up, s_down} go into the fp16 weights
@@ -79,13 +79,13 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
         }
         m.dq_of[q] = (int) j;
     }
-    if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
-    if (m.dq_live) cudaStreamWaitEvent(m.cs, m.dq_done[q], 0);   // this slot's fp16 weights are made
+    if (slot >= 0) { hipEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+    if (m.dq_live) hipStreamWaitEvent(m.cs, m.dq_done[q], 0);   // this slot's fp16 weights are made
     const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
     m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 2 * FF, ne, 2 * FF, N);
     swiglu_interleaved(m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne, m.cs);
     m.gemm.f16(m.Hh + o0 * FF, m.dq_d[q], m.Dm + o0 * N, ne, N, FF);
-    if (m.dq_live) cudaEventRecord(m.dq_free[q], m.cs);   // both of this slot's weights are read
+    if (m.dq_live) hipEventRecord(m.dq_free[q], m.cs);   // both of this slot's weights are read
     return true;
 }
 

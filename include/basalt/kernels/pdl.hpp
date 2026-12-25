@@ -50,8 +50,8 @@ private:
 
 }  // namespace basalt::kernels
 
-#if defined(__CUDACC__)
-#include <cuda_runtime.h>
+#if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
 #define PDL_LAUNCH 1
@@ -64,7 +64,7 @@ namespace basalt::kernels {
 
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 #endif
 }
 
@@ -72,7 +72,7 @@ __device__ __forceinline__ void pdl_wait() {
 /// called it or exited.  Scheduling only: the dependent still reads this grid's results after its pdl_wait().
 __device__ __forceinline__ void pdl_launch_dependents() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 #endif
 }
 
@@ -80,8 +80,8 @@ __device__ __forceinline__ void pdl_launch_dependents() {
 /// The current device and the kernel's build both have griddepcontrol (compute capability 9.0+), per device.
 inline bool pdl_kernel_ok(const void* func) {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (hipGetDevice(&dev) != hipSuccess) {
+        (void) hipGetLastError();
         return false;
     }
     static std::mutex mu;
@@ -91,11 +91,11 @@ inline bool pdl_kernel_ok(const void* func) {
     const auto it = known.find(key);
     if (it != known.end()) return it->second;
     int major = 0;
-    cudaFuncAttributes fa{};
-    bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 9;
+    hipFuncAttributes fa{};
+    bool ok = hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, dev) == hipSuccess && major >= 9;
     if (ok) {
-        if (cudaFuncGetAttributes(&fa, func) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (hipFuncGetAttributes(&fa,reinterpret_cast<const void*>(func)) != hipSuccess) {
+            (void) hipGetLastError();
             ok = false;
         } else {
             ok = fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
@@ -126,7 +126,7 @@ inline bool pdl_launch_wanted() {
 /// `kernel<<<grid, block, smem, stream>>>(args...)`, or the same launch with programmatic stream serialization
 /// inside a PdlScope (see above).  The kernel must call pdl_wait() first.
 template <typename... KArgs, typename... Args>
-inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
+inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, hipStream_t stream,
                        Args... args) {
 #if defined(PDL_LAUNCH)
     PdlState& ps = pdl_state();
@@ -134,10 +134,10 @@ inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t s
         if (ps.plain > 0) {
             --ps.plain;
         } else if (pdl_kernel_ok((const void*) kernel)) {
-            cudaLaunchAttribute at[1];
+            hipLaunchAttribute at[1];
             at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
             at[0].val.programmaticStreamSerializationAllowed = 1;
-            cudaLaunchConfig_t cfg{};
+            hipLaunchConfig_t cfg{};
             cfg.gridDim = grid;
             cfg.blockDim = block;
             cfg.dynamicSmemBytes = smem;
@@ -145,7 +145,7 @@ inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t s
             cfg.attrs = at;
             cfg.numAttrs = 1;
             // an error stays for the caller's launch check
-            if (cudaLaunchKernelEx(&cfg, kernel, args...) == cudaSuccess) ++pdl_count();
+            if (cudaLaunchKernelEx(&cfg, kernel, args...) == hipSuccess) ++pdl_count();
             return;
         }
     }

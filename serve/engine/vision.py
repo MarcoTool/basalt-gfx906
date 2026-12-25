@@ -25,6 +25,18 @@ from serve.util.console import tagged
 VISION_READY_S = 300.0
 VISION_ENCODE_S = 300.0
 VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
+
+# 2026-12-14 lazy pictures (SVL1). BASALT_VISION_STORE=<dir> keeps every picture's encoder answer (.sve) on disk under
+# its content key, with an index (key -> tokens, grid). A request then hands the engine a manifest naming each picture
+# by key and file instead of one combined embeddings file: the engine reads the rows only for pictures past the prefix
+# its cache already holds, so a long chat with hundreds of screenshots costs nothing per step for the old ones. A source
+# under /mnt/nvme/imgstore/<sha256>.<ext> (written by imgstore) is not even read: its name is its content key.
+# BASALT_VISION_STORE_GB caps the store (default 40); the least recently used answers leave first.
+import re as _re
+import struct as _struct
+LAZY_STORE = os.environ.get("BASALT_VISION_STORE") or None
+LAZY_STORE_BYTES = int(float(os.environ.get("BASALT_VISION_STORE_GB", "40")) * (1 << 30))
+_IMGSTORE = _re.compile(r"^(?:file://)?/mnt/nvme/imgstore/([0-9a-f]{64})\.(?:png|jpg|jpeg|webp|gif)$")
 IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImagePixels
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
@@ -425,6 +437,94 @@ class Vision:
         out = io.BytesIO()
         im.save(out, format="PNG", compress_level=1)
         return out.getvalue()
+
+    @property
+    def lazy(self) -> bool:
+        return LAZY_STORE is not None
+
+    def _lazy_index(self) -> dict:
+        idx = getattr(self, "_lazy_idx", None)
+        if idx is None:
+            os.makedirs(LAZY_STORE, exist_ok=True)
+            try:
+                idx = json.loads((Path(LAZY_STORE) / "index.json").read_text())
+            except (OSError, ValueError):
+                idx = {}
+            self._lazy_idx = idx
+        return idx
+
+    def _lazy_save(self) -> None:
+        tmp = Path(LAZY_STORE) / f"index.json.{uuid.uuid4().hex[:8]}"
+        tmp.write_text(json.dumps(self._lazy_idx))
+        os.replace(tmp, Path(LAZY_STORE) / "index.json")
+
+    def _lazy_trim(self) -> None:
+        files = []
+        for f in Path(LAZY_STORE).glob("*.sve"):
+            try:
+                st = f.stat()
+                files.append((st.st_mtime, st.st_size, f))
+            except OSError:
+                pass
+        total = sum(sz for _, sz, _ in files)
+        for _, sz, f in sorted(files):
+            if total <= LAZY_STORE_BYTES:
+                break
+            f.unlink(missing_ok=True)
+            self._lazy_idx.pop(f.stem, None)
+            total -= sz
+
+    def encode_lazy(self, sources: list, allowed: ImageSources | None = None) -> tuple[Path, list[int]]:
+        """An SVL1 manifest for the request's pictures (see LAZY_STORE) and each picture's token count. Pictures the
+        store has are named, not read; the others are read, encoded once, and stored."""
+        store = Path(LAZY_STORE)
+        with self.lock:
+            idx = self._lazy_index()
+        recs, need = [None] * len(sources), []
+        for i, src in enumerate(sources):
+            m = _IMGSTORE.match(src) if isinstance(src, str) else None
+            data = None
+            if m:
+                key = m.group(1)[:32]
+            else:
+                data = self.read([src], allowed)[0]
+                key = hashlib.sha256(data).hexdigest()[:32]
+            e = idx.get(key)
+            f = store / f"{key}.sve"
+            if e is not None and f.exists():
+                recs[i] = (key, *e)
+                try:
+                    os.utime(f)
+                except OSError:
+                    pass
+            else:
+                if data is None:
+                    data = self.read([src], allowed)[0]
+                need.append((i, key, data))
+        if need:
+            pins = []
+            try:
+                encoded = self._encode_pinned([d for _, _, d in need], pins)
+            finally:
+                with self.lock:
+                    for k in pins:
+                        self.pinned[k] -= 1
+                        if not self.pinned[k]:
+                            del self.pinned[k]
+                    self._evict()
+            with self.lock:
+                for (i, key, _), (blob, n) in zip(need, encoded):
+                    _, rows, gw, gh, _ = _struct.unpack("<5i", blob[:20])
+                    tmp = store / f"{key}.sve.{uuid.uuid4().hex[:8]}"
+                    tmp.write_bytes(blob)
+                    os.replace(tmp, store / f"{key}.sve")
+                    idx[key] = [int(n), int(gw), int(gh)]
+                    recs[i] = (key, int(n), int(gw), int(gh))
+                self._lazy_trim()
+                self._lazy_save()
+        out = self.dir / f"req-{uuid.uuid4().hex[:12]}.svl"
+        out.write_text("SVL1\n" + "".join(f"{k} {n} {gw} {gh} {store / (k + '.sve')}\n" for k, n, gw, gh in recs))
+        return out, [r[1] for r in recs]
 
     def encode(self, images: list[bytes]) -> tuple[Path, list[int]]:
         """Encode a request's images (from read) into one embeddings file; return it and each image's token count."""

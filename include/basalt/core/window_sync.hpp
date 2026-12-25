@@ -6,22 +6,22 @@
 // read_until, the pool's finish/run, and the batch driver's syncs).
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include "basalt/core/window_clock.hpp"
 
 namespace basalt::core::window_sync {
 
 /// a stream synchronize, timed as gpu_wait
-inline cudaError_t host_sync(cudaStream_t s) {
+inline hipError_t host_sync(hipStream_t s) {
     window_clock::Timer t(window_clock::Part::gpu_wait);
-    return cudaStreamSynchronize(s);
+    return hipStreamSynchronize(s);
 }
 
 /// an event synchronize, timed as gpu_wait
-inline cudaError_t host_sync(cudaEvent_t e) {
+inline hipError_t host_sync(hipEvent_t e) {
     window_clock::Timer t(window_clock::Part::gpu_wait);
-    return cudaEventSynchronize(e);
+    return hipEventSynchronize(e);
 }
 
 /// a host loop spinning on mapped memory for the GPU: its whole span is gpu_wait
@@ -36,9 +36,9 @@ private:
 };
 
 /// a graph replay, timed as launch
-inline cudaError_t timed_graph_launch(cudaGraphExec_t g, cudaStream_t s) {
+inline hipError_t timed_graph_launch(hipGraphExec_t g, hipStream_t s) {
     window_clock::Timer t(window_clock::Part::launch);
-    return cudaGraphLaunch(g, s);
+    return hipGraphLaunch(g, s);
 }
 
 }  // namespace basalt::core::window_sync

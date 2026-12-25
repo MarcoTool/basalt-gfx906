@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // Sparse MQA with an attention sink, the inverse RoPE of its output, and the RoPE tables: adapted from the
 // DeepSeek-V4.1 attention graph (build_attention41) and ggml's rope_ext / rope_ext_back in the llama.cpp
 // DeepSeek-V4.1 support.
@@ -27,9 +29,9 @@
 #include "cache_rows.cuh"
 #include "mqa_tc_helpers.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <atomic>
@@ -147,6 +149,383 @@ struct RowF16 {
         k[0] = f.x; k[1] = f.y;
     }
 };
+// HIP port: the packed cache rows for the portable split-K kernels (the fp8 KV default; upstream read them only through
+// the tensor-core kernels). Values exactly as cache_rows.cuh decodes them.
+// Window row (528 B): 512 E4M3 codes, then 16 UE8M0 scales, one a 32 values.
+struct RowFp8 {
+    using Raw4 = uint32_t;
+    struct Raw2 { uint32_t codes, scale; };
+    struct Scales { uint32_t s[4]; };
+    // a lane reads values 4i..4i+3 at i = lane + 32 j (score_keys): group (lane + 32 j) / 8 = lane / 8 + 4 j
+    static __device__ __forceinline__ Scales scales(const uint8_t* r) {
+        const int g = (threadIdx.x & 31) >> 3;
+        return Scales{{r[kAttnHeadDim + g], r[kAttnHeadDim + g + 4], r[kAttnHeadDim + g + 8], r[kAttnHeadDim + g + 12]}};
+    }
+    static constexpr int kRowBytes = kAttnHeadDim + kAttnHeadDim / 32;
+    static __device__ __forceinline__ Raw4 load4(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r)[i]; }
+    static __device__ __forceinline__ Raw2 load2(const uint8_t* r, int i) {
+        return Raw2{reinterpret_cast<const uint16_t*>(r)[i], r[kAttnHeadDim + i / 16]};
+    }
+    static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales& s, int j, float k[4]) { rows::fp8_values<4>(v, s.s[j], k); }
+    static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) { rows::fp8_values<2>(v.codes, v.scale, k); }
+};
+// Compressed row (288 B): 256 bytes of E2M1 codes (two a byte, low nibble first), then 32 E4M3 scales, one a 16 values.
+struct RowFp4 {
+    using Raw4 = uint32_t;
+    struct Raw2 { uint32_t codes, scale; };
+    struct Scales { uint32_t s[4]; };
+    // values 4i..4i+3 at i = lane + 32 j: group 4 i / 16 = lane / 4 + 8 j
+    static __device__ __forceinline__ Scales scales(const uint8_t* r) {
+        const int g = (threadIdx.x & 31) >> 2;
+        const uint8_t* sc = r + kAttnHeadDim / 2;
+        return Scales{{sc[g], sc[g + 8], sc[g + 16], sc[g + 24]}};
+    }
+    static constexpr int kRowBytes = kAttnHeadDim / 2 + kAttnHeadDim / 16;
+    static __device__ __forceinline__ Raw4 load4(const uint8_t* r, int i) { return reinterpret_cast<const uint16_t*>(r)[i]; }
+    static __device__ __forceinline__ Raw2 load2(const uint8_t* r, int i) { return Raw2{r[i], r[kAttnHeadDim / 2 + i / 8]}; }
+    static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales& s, int j, float k[4]) { rows::fp4_values<4>(v, s.s[j], k); }
+    static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) { rows::fp4_values<2>(v.codes, v.scale, k); }
+};
+// ---- HIP port (gfx906): the packed rows' chunk on fp16 tiles and v_dot2_f32_f16 -------------------------------
+// One block of 256 threads per (chunk of 64 keys, HB heads, token), the same partial layout as mqa_partial_kernel (so
+// mqa_merge_kernel is unchanged). The chunk runs as two tiles of 32 rows: each row is decoded once into an fp16 tile in
+// LDS (cache_rows.cuh fp8x8_h2 / fp4x8_h2: the values in fp16), then S = Q K^T with the queries times the scale in
+// fp16 and fp32 sums (v_dot2_f32_f16), an online softmax over the two tiles, and O += P V with the weights in fp16
+// (v_dot2 over row pairs), fp32 sums. The upstream tensor-core chunk (mqa_tc_chunk) rounds the queries and the
+// weights to fp16 the same way and adds in fp16; the generic chunk (mqa::chunk on RowFp8 / RowFp4) decoded every value
+// once per use and spilled registers at 16 heads.
+namespace pk {
+
+using rows::hf2;
+__device__ __forceinline__ float dot2(uint32_t a, uint32_t b, float c) {
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(hf2, a), __builtin_bit_cast(hf2, b), c, false);
+}
+__device__ __forceinline__ uint32_t h2_rn(float x, float y) {
+    const hf2 h = {(_Float16) x, (_Float16) y};
+    return __builtin_bit_cast(uint32_t, h);
+}
+
+constexpr int kTile = 32;                    // rows of a tile
+constexpr int kLdw = kAttnHeadDim / 2 + 4;   // a tile row in LDS: 256 half2 words + 16 B, so rows shift by 4 banks
+constexpr int kTiles = kAttnChunk / kTile;
+
+// A tile row's bytes as one of its 8 threads loads them (dims 8 (s + 8 i) .. + 7 for i < 8): window rows 8 bytes of
+// E4M3 codes each and the row's 16 UE8M0 scales (s0), compressed rows 4 bytes of E2M1 codes each (c[i].x) and the 32
+// E4M3 scales (s0, s1). All of a block's tiles are loaded before the first is decoded, so their reads overlap.
+struct RawRow {
+    uint4 s0, s1;
+    uint2 c[8];
+};
+__device__ __forceinline__ RawRow load_row(bool window, const uint8_t* row, int s) {
+    RawRow w;
+    if (window) {
+        w.s0 = *reinterpret_cast<const uint4*>(row + kAttnHeadDim);
+        w.s1 = make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) w.c[i] = *reinterpret_cast<const uint2*>(row + 8 * (s + 8 * i));
+    } else {
+        w.s0 = *reinterpret_cast<const uint4*>(row + kAttnHeadDim / 2);
+        w.s1 = *reinterpret_cast<const uint4*>(row + kAttnHeadDim / 2 + 16);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) w.c[i] = make_uint2(*reinterpret_cast<const uint32_t*>(row + 4 * (s + 8 * i)), 0u);
+    }
+    return w;
+}
+// ... decoded to fp16 (cache_rows.cuh fp8x8_h2 / fp4x8_h2) into the row's LDS words; consecutive threads write
+// consecutive 16-byte blocks (no bank conflicts). A masked row (`ok` false) is stored as zeros.
+__device__ __forceinline__ void store_row(bool window, bool ok, const RawRow& w, int s, uint32_t* dst) {
+    uint4 out[8];
+    if (window) {
+        const uint32_t sw[4] = {w.s0.x, w.s0.y, w.s0.z, w.s0.w};   // one scale a 32
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int g = (s + 8 * i) >> 2;
+            out[i] = rows::fp8x8_h2(w.c[i], (sw[g >> 2] >> (8 * (g & 3))) & 0xffu);
+        }
+    } else {
+        const uint32_t sw[8] = {w.s0.x, w.s0.y, w.s0.z, w.s0.w, w.s1.x, w.s1.y, w.s1.z, w.s1.w};   // one a 16
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int g = (s + 8 * i) >> 1;
+            out[i] = rows::fp4x8_h2(w.c[i].x, (sw[g >> 2] >> (8 * (g & 3))) & 0xffu);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) *reinterpret_cast<uint4*>(dst + 4 * (s + 8 * i)) = ok ? out[i] : make_uint4(0, 0, 0, 0);
+}
+
+// One step of the halving reduction of per-lane sums across the lanes whose bit `off` differs: a lane keeps the half
+// of its 2N sums its lane bit names (the upper where set) and adds the partner's copy of it.
+template <int N>
+__device__ __forceinline__ void halve(float* v, int lane, int off) {
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const float send = (lane & off) ? v[i] : v[i + N];
+        const float keep = (lane & off) ? v[i + N] : v[i];
+        v[i] = keep + __shfl_xor(send, off, 64);
+    }
+}
+
+template <int HB>
+__device__ __forceinline__ void chunk(bool window, const uint8_t* base, const float* q, float scale, const int* rowid,
+                                      float* mlp0, size_t ml_head, float* o0, size_t o_head) {
+    constexpr int HG = HB / 4;              // QK: groups of 4 heads
+    constexpr int DS = 256 / (HG * 8);      // QK: dim slices (lanes summed at the end): 8 or 16
+    constexpr int STEPS = kAttnHeadDim / (8 * DS);
+    constexpr int KPT = HB * kTile / 256;   // softmax: keys a thread, 2 or 1
+    constexpr int LPH = kTile / KPT;        // softmax: lanes a head, 16 or 32
+    constexpr int PH = HB / 8;              // PV: groups of 8 heads
+    constexpr int DPT = HB / 4;             // PV: dims a thread, 4 or 2
+    static_assert(HB == 8 || HB == 16, "8 or 16 heads a block");
+
+    __shared__ alignas(16) uint32_t qs[HB * kLdw];
+    __shared__ alignas(16) uint32_t ks[kTile * kLdw];
+    __shared__ alignas(16) float sc[HB][kTile];
+    __shared__ alignas(16) uint16_t ph[kTile / 2][HB][2];   // weight pairs of rows 2 kp, 2 kp + 1
+    __shared__ float alpha_s[HB];
+
+    const int tid = (int) threadIdx.x, lane = tid & 63;
+
+    const int dr = tid >> 3, dsg = tid & 7;
+    RawRow raw[kTiles];
+#pragma unroll
+    for (int tile = 0; tile < kTiles; ++tile) {
+        const int row = rowid[tile * kTile + dr];
+        raw[tile] = load_row(window, base + (size_t) max(row, 0) * (window ? kWinRowBytes : kCompRowBytes), dsg);
+    }
+    // the queries times the score scale -> fp16 (as the tensor-core chunk does)
+    const float4* q4 = reinterpret_cast<const float4*>(q);
+    for (int i = tid; i < HB * kAttnHeadDim / 4; i += 256) {
+        const float4 v = q4[i];
+        *reinterpret_cast<uint2*>(&qs[(i >> 7) * kLdw + 2 * (i & 127)]) =
+            make_uint2(h2_rn(v.x * scale, v.y * scale), h2_rn(v.z * scale, v.w * scale));
+    }
+
+    // QK roles: dim slice ds, key group kg (4 rows of the tile), head group hg (4 heads)
+    const int ds = tid % DS, kg = (tid / DS) % 8, hg = tid / (DS * 8);
+    // softmax roles: head sh, keys KPT * sk ..
+    const int sh = tid / LPH, sk = tid % LPH;
+    float m_run = -INFINITY, l_run = 0.f;
+    // PV roles: head group pg (8 heads), dims DPT * dg ..
+    const int pg = tid / (256 / PH), dg = tid % (256 / PH);
+    float acc[8][DPT];
+#pragma unroll
+    for (int h = 0; h < 8; ++h)
+#pragma unroll
+        for (int d = 0; d < DPT; ++d) acc[h][d] = 0.f;
+
+#pragma unroll
+    for (int tile = 0; tile < kTiles; ++tile) {
+        const int* rid = rowid + tile * kTile;
+        if (!__syncthreads_or(tid < kTile && rid[tid] >= 0)) continue;   // also orders the previous tile's PV reads
+        store_row(window, rid[dr] >= 0, raw[tile], dsg, ks + dr * kLdw);   // decode
+        __syncthreads();
+
+        {   // S = Q K^T: 4 heads x 4 rows a thread over its dim slice, then summed over the DS slices
+            float v[16];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) v[i] = 0.f;
+#pragma unroll
+            for (int st = 0; st < STEPS; ++st) {
+                const int w = 4 * (ds + DS * st);
+                uint4 qv[4], kv[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) qv[i] = *reinterpret_cast<const uint4*>(&qs[(4 * hg + i) * kLdw + w]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) kv[i] = *reinterpret_cast<const uint4*>(&ks[(4 * kg + i) * kLdw + w]);
+#pragma unroll
+                for (int a = 0; a < 4; ++a)
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        float t = v[4 * a + b];
+                        t = dot2(qv[a].x, kv[b].x, t);
+                        t = dot2(qv[a].y, kv[b].y, t);
+                        t = dot2(qv[a].z, kv[b].z, t);
+                        t = dot2(qv[a].w, kv[b].w, t);
+                        v[4 * a + b] = t;
+                    }
+            }
+            // v[4 a + b] (head 4 hg + a, row 4 kg + b): halve over the slice bits, high to low
+            if constexpr (DS == 16) {
+                halve<8>(v, lane, 8); halve<4>(v, lane, 4); halve<2>(v, lane, 2); halve<1>(v, lane, 1);
+                // index bits 3..0 = lane bits 3..0
+                const int a = (lane >> 2) & 3, b = lane & 3;
+                const int r = 4 * kg + b;
+                sc[4 * hg + a][r] = rid[r] >= 0 ? v[0] : -INFINITY;
+            } else {
+                halve<8>(v, lane, 4); halve<4>(v, lane, 2); halve<2>(v, lane, 1);
+                // index bits 3..1 = lane bits 2..0, bit 0 the value
+                const int a = (lane >> 1) & 3, b0 = 2 * (lane & 1);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int r = 4 * kg + b0 + j;
+                    sc[4 * hg + a][r] = rid[r] >= 0 ? v[j] : -INFINITY;
+                }
+            }
+        }
+        __syncthreads();
+
+        {   // online softmax: head sh, keys KPT sk ..
+            float s[KPT], mx = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < KPT; ++j) { s[j] = sc[sh][KPT * sk + j]; mx = fmaxf(mx, s[j]); }
+#pragma unroll
+            for (int o = LPH / 2; o; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+            const float nm = fmaxf(m_run, mx);
+            const float alpha = m_run == -INFINITY ? 0.f : __expf(m_run - nm);
+            float p[KPT], sum = 0.f;
+#pragma unroll
+            for (int j = 0; j < KPT; ++j) { p[j] = s[j] == -INFINITY ? 0.f : __expf(s[j] - nm); sum += p[j]; }
+#pragma unroll
+            for (int o = LPH / 2; o; o >>= 1) sum += __shfl_xor(sum, o, 64);
+            l_run = l_run * alpha + sum;
+            m_run = nm;
+#pragma unroll
+            for (int j = 0; j < KPT; ++j) {
+                const int r = KPT * sk + j;
+                ph[r >> 1][sh][r & 1] = __half_as_ushort(__float2half_rn(p[j]));
+            }
+            if (sk == 0) alpha_s[sh] = alpha;
+        }
+        __syncthreads();
+
+        {   // O = O alpha + P V: heads 8 pg .., dims DPT dg ..
+#pragma unroll
+            for (int h = 0; h < 8; ++h) {
+                const float al = alpha_s[8 * pg + h];
+#pragma unroll
+                for (int d = 0; d < DPT; ++d) acc[h][d] *= al;
+            }
+#pragma unroll 4
+            for (int kp = 0; kp < kTile / 2; ++kp) {
+                const uint4 p0 = *reinterpret_cast<const uint4*>(&ph[kp][8 * pg][0]);
+                const uint4 p1 = *reinterpret_cast<const uint4*>(&ph[kp][8 * pg + 4][0]);
+                const uint32_t pw[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+                uint32_t vp[DPT];
+                if constexpr (DPT == 4) {
+                    const uint2 va = *reinterpret_cast<const uint2*>(&ks[(2 * kp) * kLdw + 2 * dg]);
+                    const uint2 vb = *reinterpret_cast<const uint2*>(&ks[(2 * kp + 1) * kLdw + 2 * dg]);
+                    vp[0] = __builtin_amdgcn_perm(vb.x, va.x, 0x05040100u);
+                    vp[1] = __builtin_amdgcn_perm(vb.x, va.x, 0x07060302u);
+                    vp[2] = __builtin_amdgcn_perm(vb.y, va.y, 0x05040100u);
+                    vp[3] = __builtin_amdgcn_perm(vb.y, va.y, 0x07060302u);
+                } else {
+                    const uint32_t va = ks[(2 * kp) * kLdw + dg], vb = ks[(2 * kp + 1) * kLdw + dg];
+                    vp[0] = __builtin_amdgcn_perm(vb, va, 0x05040100u);
+                    vp[1] = __builtin_amdgcn_perm(vb, va, 0x07060302u);
+                }
+#pragma unroll
+                for (int h = 0; h < 8; ++h)
+#pragma unroll
+                    for (int d = 0; d < DPT; ++d) acc[h][d] = dot2(pw[h], vp[d], acc[h][d]);
+            }
+        }
+    }
+
+    if (sk == 0) {
+        float* mlp = mlp0 + (size_t) sh * ml_head;
+        mlp[0] = m_run;
+        mlp[1] = l_run;
+    }
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        float* o = o0 + (size_t) (8 * pg + h) * o_head + DPT * dg;
+        if constexpr (DPT == 4) *reinterpret_cast<float4*>(o) = make_float4(acc[h][0], acc[h][1], acc[h][2], acc[h][3]);
+        else *reinterpret_cast<float2*>(o) = make_float2(acc[h][0], acc[h][1]);
+    }
+}
+
+}  // namespace pk
+
+// The packed rows' partial kernels: the prologue of mqa_partial_kernel / mqa_partial_batch_kernel, then pk::chunk.
+template <int HB>
+__global__ void __launch_bounds__(kBlockThreads) mqa_packed_kernel(MqaArgs a, int n_win, int n_chunks_total, float* o_part,
+                                                                   float* ml) {
+    const int slot = blockIdx.x;
+    const bool kWindow = slot < n_win;
+    const int c = kWindow ? slot : slot - n_win;
+    const int g = blockIdx.y;
+    const int t = blockIdx.z;
+    const int tid = threadIdx.x;
+    __shared__ int rowid[kAttnChunk];
+    int r = -1;
+    if (tid < kAttnChunk) {
+        const int j = c * kAttnChunk + tid;
+        if (kWindow) {
+            if (j < a.win_n[t]) {
+                const int cap = a.win_cap;
+                r = (int) (((int64_t) a.win_start[t] + j) % cap);
+                if (r < 0) r += cap;
+            }
+        } else if (j < a.n_sel) {
+            const int id = a.sel[(size_t) t * a.n_sel + j];
+            if (id >= 0 && id < a.comp_limit[t]) r = id;
+        }
+        rowid[tid] = r;
+    }
+    const bool any = __syncthreads_or(tid < kAttnChunk && r >= 0);
+    const int head0 = g * HB;
+    float* mlp0 = ml + (((size_t) t * kAttnHeads + head0) * n_chunks_total + slot) * 2;
+    if (!any) {
+        if (tid < HB) {
+            float* m = mlp0 + (size_t) tid * n_chunks_total * 2;
+            m[0] = -INFINITY;
+            m[1] = 0.f;
+        }
+        return;
+    }
+    float* o0 = o_part + (((size_t) t * kAttnHeads + head0) * n_chunks_total + slot) * kAttnHeadDim;
+    pk::chunk<HB>(kWindow, static_cast<const uint8_t*>(kWindow ? a.win : a.comp), a.q + ((size_t) t * kAttnHeads + head0) * kAttnHeadDim,
+                  a.scale, rowid, mlp0, (size_t) n_chunks_total * 2, o0, (size_t) n_chunks_total * kAttnHeadDim);
+}
+
+template <int HB>
+__global__ void __launch_bounds__(kBlockThreads) mqa_packed_batch_kernel(MqaBatchArgs a, int row0, int n_win, int n_chunks_total,
+                                                                         float* o_part, float* ml) {
+    const int slot = blockIdx.x;
+    const bool kWindow = slot < n_win;
+    const int c = kWindow ? slot : slot - n_win;
+    const int g = blockIdx.y;
+    const int local_r = blockIdx.z;
+    const int gr = row0 + local_r;
+    const int tid = threadIdx.x;
+    const MqaBatchSeg& sg = a.seg[a.row_seg[gr]];
+    const int lt = a.row_local[gr];
+    __shared__ int rowid[kAttnChunk];
+    int r = -1;
+    if (tid < kAttnChunk) {
+        const int j = c * kAttnChunk + tid;
+        if (kWindow) {
+            const int wn = sg.dpos[2 * a.pos_stride + lt];
+            if (j < wn) {
+                const int ws = sg.dpos[a.pos_stride + lt];
+                const int cap = a.win_cap;
+                r = (int) (((int64_t) ws + j) % cap);
+                if (r < 0) r += cap;
+            }
+        } else if (j < a.n_sel) {
+            const int id = a.sel[(size_t) gr * a.n_sel + j];
+            const int lim = sg.dpos[3 * a.pos_stride + lt];
+            if (id >= 0 && id < lim) r = id;
+        }
+        rowid[tid] = r;
+    }
+    const bool any = __syncthreads_or(tid < kAttnChunk && r >= 0);
+    const int head0 = g * HB;
+    float* mlp0 = ml + (((size_t) local_r * kAttnHeads + head0) * n_chunks_total + slot) * 2;
+    if (!any) {
+        if (tid < HB) {
+            float* m = mlp0 + (size_t) tid * n_chunks_total * 2;
+            m[0] = -INFINITY;
+            m[1] = 0.f;
+        }
+        return;
+    }
+    float* o0 = o_part + (((size_t) local_r * kAttnHeads + head0) * n_chunks_total + slot) * kAttnHeadDim;
+    pk::chunk<HB>(kWindow, static_cast<const uint8_t*>(kWindow ? sg.win : sg.comp), a.q + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim,
+                  a.scale, rowid, mlp0, (size_t) n_chunks_total * 2, o0, (size_t) n_chunks_total * kAttnHeadDim);
+}
+
 // ---- Split-K FP16 Tensor Core chunk (16 heads x 64 keys in 4x16 sub-chunks) ----
 using mqa_tc::e4m3x2_to_h2;
 using mqa_tc::fp4x8_to_h8;
@@ -231,9 +610,9 @@ __device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* base, 
                     const uint4 q = reinterpret_cast<const uint4*>(row)[l16];
                     const uint16_t sc16 = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
                     const __half2 hs0 =
-                        __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 & 0xffu), __NV_E4M3)));
+                        __half2half2(__half(__hip_cvt_fp8_to_halfraw((__hip_fp8_storage_t) (sc16 & 0xffu), __HIP_E4M3)));
                     const __half2 hs1 =
-                        __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 >> 8), __NV_E4M3)));
+                        __half2half2(__half(__hip_cvt_fp8_to_halfraw((__hip_fp8_storage_t) (sc16 >> 8), __HIP_E4M3)));
                     *reinterpret_cast<uint4*>(dst) = fp4x8_to_h8(q.x, hs0);
                     *reinterpret_cast<uint4*>(dst + 8) = fp4x8_to_h8(q.y, hs0);
                     *reinterpret_cast<uint4*>(dst + 16) = fp4x8_to_h8(q.z, hs1);
@@ -298,13 +677,13 @@ __device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* base, 
                                    : -INFINITY;
             float mx = sc;
 #pragma unroll
-            for (int o = 8; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            for (int o = 8; o; o >>= 1) mx = fmaxf(mx, w32_shfl_xor(0xffffffffu, mx, o));
             const float nm = fmaxf(m_reg, mx);
             const float alpha = m_reg == -INFINITY ? 0.f : __expf(m_reg - nm);
             const float p = valid ? __expf(sc - nm) : 0.f;
             float sum = p;
 #pragma unroll
-            for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            for (int o = 8; o; o >>= 1) sum += w32_shfl_xor(0xffffffffu, sum, o);
             l_reg = l_reg * alpha + sum;
             m_reg = nm;
             ph[h_sm * kTcPLd + k16] = __half_as_ushort(__float2half_rn(p));
@@ -572,30 +951,30 @@ __global__ void __launch_bounds__(256) mqa_merge_kernel(const float* o_part, con
 }
 
 void check_launch(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
 }
 
 int sm_count_dev() {
     static std::atomic<int> cached[64];
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (dev >= 0 && dev < 64) {
         int s = cached[dev].load(std::memory_order_relaxed);
         if (s > 0) return s;
-        cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev);
+        hipDeviceGetAttribute(&s, hipDeviceAttributeMultiprocessorCount, dev);
         if (s > 0) cached[dev].store(s, std::memory_order_relaxed);
         return s > 0 ? s : 1;
     }
     int s = 0;
-    cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev);
+    hipDeviceGetAttribute(&s, hipDeviceAttributeMultiprocessorCount, dev);
     return s > 0 ? s : 1;
 }
 
 // 8 heads a block where the launch still fits one block per SM (the short windows: twice the blocks, each half the
 // work), else 16; the heads of a block share no sums, so both give the same bits
 template <class W, class C>
-void launch_partial(const MqaArgs& a, int n_win, int n_total, float* o_part, float* ml, cudaStream_t s) {
+void launch_partial(const MqaArgs& a, int n_win, int n_total, float* o_part, float* ml, hipStream_t s) {
     const int sms = sm_count_dev();
     if (n_total * (kAttnHeads / 8) * a.n_tokens <= sms)
         mqa_partial_kernel<W, C, 8><<<dim3(n_total, kAttnHeads / 8, a.n_tokens), kBlockThreads, 0, s>>>(a, n_win, n_total, o_part, ml);
@@ -605,9 +984,30 @@ void launch_partial(const MqaArgs& a, int n_win, int n_total, float* o_part, flo
     check_launch("mqa_partial");
 }
 
+// HIP port: the packed rows (Fp8 window + Fp4 compressed) on mqa_packed_kernel, 8 heads a block under the same rule
+void launch_packed(const MqaArgs& a, int n_win, int n_total, float* o_part, float* ml, hipStream_t s) {
+    const int sms = sm_count_dev();
+    if (n_total * (kAttnHeads / 8) * a.n_tokens <= sms)
+        mqa_packed_kernel<8><<<dim3(n_total, kAttnHeads / 8, a.n_tokens), kBlockThreads, 0, s>>>(a, n_win, n_total, o_part, ml);
+    else
+        mqa_packed_kernel<16><<<dim3(n_total, kAttnHeads / 16, a.n_tokens), kBlockThreads, 0, s>>>(a, n_win, n_total, o_part, ml);
+    check_launch("mqa_packed");
+}
+
+void launch_packed_batch(const MqaBatchArgs& a, int row0, int tile_rows, int n_win, int n_total, float* o_part, float* ml,
+                         hipStream_t s) {
+    const int sms = sm_count_dev();
+    if (n_total * (kAttnHeads / 8) * tile_rows <= sms)
+        mqa_packed_batch_kernel<8><<<dim3(n_total, kAttnHeads / 8, tile_rows), kBlockThreads, 0, s>>>(a, row0, n_win, n_total, o_part, ml);
+    else
+        mqa_packed_batch_kernel<16><<<dim3(n_total, kAttnHeads / 16, tile_rows), kBlockThreads, 0, s>>>(a, row0, n_win, n_total, o_part,
+                                                                                                        ml);
+    check_launch("mqa_packed_batch");
+}
+
 template <class W, class C>
 void launch_partial_batch(const MqaBatchArgs& a, int row0, int tile_rows, int n_win, int n_total, float* o_part,
-                          float* ml, cudaStream_t s) {
+                          float* ml, hipStream_t s) {
     const int sms = sm_count_dev();
     if (n_total * (kAttnHeads / 8) * tile_rows <= sms)
         mqa_partial_batch_kernel<W, C, 8><<<dim3(n_total, kAttnHeads / 8, tile_rows), kBlockThreads, 0, s>>>(
@@ -622,7 +1022,7 @@ void launch_partial_batch(const MqaBatchArgs& a, int row0, int tile_rows, int n_
 
 void rope_rows(float* rows, int n_rows, int row_stride, int rows_per_pos, const int32_t* pos, const RopeTable& rope,
                bool inverse, void* stream) {
-    rope_rows_kernel<<<n_rows, 32, 0, (cudaStream_t) stream>>>(rows, n_rows, row_stride, rows_per_pos, pos, rope,
+    rope_rows_kernel<<<n_rows, 32, 0, (hipStream_t) stream>>>(rows, n_rows, row_stride, rows_per_pos, pos, rope,
                                                                 inverse);
     check_launch("rope_rows");
 }
@@ -640,7 +1040,7 @@ size_t sparse_mqa_workspace_floats(int n_tokens, int n_sel) {
 void sparse_mqa(const MqaArgs& a, float* workspace, void* stream) {
     if (a.n_tokens < 1 || a.n_tokens > kAttnMaxTokens) throw std::invalid_argument("sparse_mqa: n_tokens");
     if (a.n_sel > 512 || a.n_sel < 0) throw std::invalid_argument("sparse_mqa: n_sel");
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     const bool sparse = a.sel != nullptr && a.n_sel > 0;
     const int nw = win_chunks();
     const int n_chunks = nw + sel_chunks(sparse ? a.n_sel : 0);
@@ -651,13 +1051,10 @@ void sparse_mqa(const MqaArgs& a, float* workspace, void* stream) {
     const LatentType w = a.win_type,
                      c = sparse ? a.comp_type : w == LatentType::Fp8 ? LatentType::Fp4 : w == LatentType::F16 ? LatentType::F16 : LatentType::F32;
     if (w == LatentType::Fp8 && c == LatentType::Fp4) {
-        mqa_tc_partial_kernel<true><<<dim3(n_chunks, kAttnHeads / kTcHeads, a.n_tokens), kBlockThreads, 0, s>>>(
-            a, nw, n_chunks, o_part, ml);
-        check_launch("mqa_tc_partial");
+        launch_packed(a, nw, n_chunks, o_part, ml, s);   // HIP port: fp16 tiles + v_dot2 on the packed rows
     } else if (w == LatentType::F16 && c == LatentType::F16) {
-        mqa_tc_partial_kernel<false><<<dim3(n_chunks, kAttnHeads / kTcHeads, a.n_tokens), kBlockThreads, 0, s>>>(
-            a, nw, n_chunks, o_part, ml);
-        check_launch("mqa_tc_partial");
+        // HIP port: the portable split-K kernel reads fp16 rows (RowF16) for both kinds; mqa_tc_partial is a stub on gfx906
+        launch_partial<RowF16, RowF16>(a, nw, n_chunks, o_part, ml, s);
     } else if (w == LatentType::F16 && c == LatentType::F32) launch_partial<RowF16, RowF32>(a, nw, n_chunks, o_part, ml, s);
     else if (w == LatentType::F32 && c == LatentType::F32) launch_partial<RowF32, RowF32>(a, nw, n_chunks, o_part, ml, s);
     else throw std::invalid_argument("sparse_mqa: latent types");
@@ -677,7 +1074,7 @@ void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void*
             (sparse && a.seg[si].comp == nullptr))
             throw std::invalid_argument("sparse_mqa_batch: bad segment");
     }
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     const int nw = win_chunks();
     const int n_chunks = nw + sel_chunks(sparse ? a.n_sel : 0);
     const LatentType w = a.win_type,
@@ -688,13 +1085,10 @@ void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void*
         float* o_part = workspace;
         float* ml = workspace + (size_t) tr * kAttnHeads * n_chunks * kAttnHeadDim;
         if (w == LatentType::Fp8 && c == LatentType::Fp4) {
-            mqa_tc_partial_batch_kernel<true><<<dim3(n_chunks, kAttnHeads / kTcHeads, tr), kBlockThreads, 0, s>>>(
-                a, r0, nw, n_chunks, o_part, ml);
-            check_launch("mqa_tc_partial_batch");
+            launch_packed_batch(a, r0, tr, nw, n_chunks, o_part, ml, s);   // HIP port: fp16 tiles + v_dot2 on the packed rows
         } else if (w == LatentType::F16 && c == LatentType::F16) {
-            mqa_tc_partial_batch_kernel<false><<<dim3(n_chunks, kAttnHeads / kTcHeads, tr), kBlockThreads, 0, s>>>(
-                a, r0, nw, n_chunks, o_part, ml);
-            check_launch("mqa_tc_partial_batch");
+            // HIP port: portable split-K kernel with fp16 rows (see sparse_mqa)
+            launch_partial_batch<RowF16, RowF16>(a, r0, tr, nw, n_chunks, o_part, ml, s);
         } else if (w == LatentType::F16 && c == LatentType::F32) launch_partial_batch<RowF16, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
         else if (w == LatentType::F32 && c == LatentType::F32) launch_partial_batch<RowF32, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
         else throw std::invalid_argument("sparse_mqa_batch: latent types");

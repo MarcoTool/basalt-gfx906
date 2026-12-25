@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/mma_f16.cuh - the FP16 tensor-core inlines the models' attention MMAs share: `ldmatrix` and
 // `mma.sync.m16n8k16` with f16 operands, and the BF16 / FP8 E4M3 -> packed FP16 conversions that feed them.  Device
 // inlines plus one host helper (the dynamic shared-memory opt-in).  Include from a .cu.
@@ -11,10 +12,10 @@
 // the few scores that huge value took part in.
 #pragma once
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cstddef>
@@ -29,23 +30,17 @@ constexpr float kFp16Max = 65504.0f;
 
 /// four 8x8 b16 matrices from shared memory into a warp's MMA A registers
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"((uint32_t) __cvta_generic_to_shared(p)));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 /// the same, transposed (the B operand of `row.col`)
 __device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"((uint32_t) __cvta_generic_to_shared(p)));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 /// c += a * b, m16n8k16, f16 operands accumulated in f32
 __device__ __forceinline__ void mma16816h(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 /// an F32 as FP16, saturated to FP16's finite range so no MMA operand can be +-Inf (and so never NaN)
@@ -55,7 +50,7 @@ __device__ __forceinline__ __half f32_to_h_clamped(float v) {
 
 /// two BF16 (one uint32_t) as packed FP16, saturated to FP16's finite range: BF16 reaches 3.39e38, FP16 only 65504
 __device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
-    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v));
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __hip_bfloat162*>(&v));
     const __half2 h = __float22half2_rn(
         make_float2(fminf(fmaxf(f.x, -kFp16Max), kFp16Max), fminf(fmaxf(f.y, -kFp16Max), kFp16Max)));
     return *reinterpret_cast<const uint32_t*>(&h);
@@ -64,7 +59,7 @@ __device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
 /// two E4M3 codes (one uint32_t, the low byte the lower half) times a packed FP16 scale as packed FP16.  E4M3 peaks at
 /// 448, so the product only needs the clamp when the scale itself is large.
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) {
-    const __half2 h = __hmul2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) codes, __NV_E4M3)), scale);
+    const __half2 h = __hmul2(__half2(__hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) codes, __HIP_E4M3)), scale);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
@@ -72,7 +67,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) 
 /// 2^-14 keeps every code in FP16's normal range, a smaller one rounds through FP16 subnormals (which `e4m3x2_to_h2`
 /// with a scale already rounded to FP16 loses entirely), and 448 times a large scale saturates instead of overflowing.
 __device__ __forceinline__ uint32_t e4m3x2_to_h2_f32scale(uint32_t codes, float scale) {
-    const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) codes, __NV_E4M3)));
+    const float2 f = __half22float2(__half2(__hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) codes, __HIP_E4M3)));
     const __half2 h = __float22half2_rn(make_float2(
         fminf(fmaxf(f.x * scale, -kFp16Max), kFp16Max), fminf(fmaxf(f.y * scale, -kFp16Max), kFp16Max)));
     return *reinterpret_cast<const uint32_t*>(&h);
@@ -96,25 +91,25 @@ struct MmaSmemCache {
 template <typename KernelFn>
 inline bool mma_smem_ready(MmaSmemCache& cache, KernelFn kernel, size_t smem_bytes) {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0) return false;
     const auto cc_ok = [&dev] {
         int cc_major = 0;
-        return cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        return hipDeviceGetAttribute(&cc_major, hipDeviceAttributeComputeCapabilityMajor, dev) == hipSuccess &&
                cc_major >= 8;
     };
     if (dev >= MmaSmemCache::kMaxDevs) {
         const bool ok = cc_ok() &&
-                        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes) ==
-                            cudaSuccess;
-        if (!ok) cudaGetLastError();
+                        hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes) ==
+                            hipSuccess;
+        if (!ok) hipGetLastError();
         return ok;
     }
     const int8_t s = cache.state[dev].load(std::memory_order_acquire);
     if (s != 0) return s > 0;
     const bool ok = cc_ok() &&
-                    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes) ==
-                        cudaSuccess;
-    if (!ok) cudaGetLastError();
+                    hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes) ==
+                        hipSuccess;
+    if (!ok) hipGetLastError();
     cache.state[dev].store(ok ? 1 : -1, std::memory_order_release);
     return ok;
 }

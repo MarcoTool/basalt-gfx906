@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "options.hpp"
 #include "../../../program/cli/help.hpp"

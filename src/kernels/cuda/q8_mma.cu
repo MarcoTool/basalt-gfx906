@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/q8_mma.cu - see include/basalt/kernels/q8_mma.hpp.
 //
 // Adapted from NInfer (Neroued and contributors), Apache-2.0: src/ops/linear/kernels/q8/q8_a16_mma.cuh (q8_a16_mma_kernel),
@@ -7,9 +9,9 @@
 #include "basalt/kernels/q8_mma.hpp"
 #include "basalt/kernels/pdl.hpp"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 
@@ -19,23 +21,18 @@ namespace {
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void cp_async_cg(void* dst, const void* src, int bytes) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_commit() { __builtin_trap(); /* HIP port: NVIDIA inline asm removed */ }
+__device__ __forceinline__ void cp_wait_all() { __builtin_trap(); /* HIP port: NVIDIA inline asm removed */ }
 __device__ __forceinline__ void ldmatrix_x4(unsigned& a, unsigned& b, unsigned& c, unsigned& d, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
-                 : "r"(addr));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void ldmatrix_x2(unsigned& a, unsigned& b, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(a), "=r"(b) : "r"(addr));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 struct Segs {
@@ -63,7 +60,7 @@ struct Schedule {
 
 template <class Cfg>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mma_kernel(
-    const __nv_bfloat16* __restrict__ x, const Segs segs, int k, int n) {
+    const __hip_bfloat16* __restrict__ x, const Segs segs, int k, int n) {
     // the block's matrix: the segments' row tiles follow each other along x
     int seg = 0;
     while (seg + 1 < segs.n && (int) blockIdx.x >= segs.tile0[seg + 1]) ++seg;
@@ -77,8 +74,8 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
     constexpr int MT = Cfg::kMmaRows, NT = Cfg::kMmaTokens, KSUB = Cfg::kMmaKSteps;
 
     struct OperandStorage {
-        alignas(16) __nv_bfloat16 weights[BM * BK];
-        alignas(16) __nv_bfloat16 activations[Cfg::kActivationStages][BN * BK];
+        alignas(16) __hip_bfloat16 weights[BM * BK];
+        alignas(16) __hip_bfloat16 activations[Cfg::kActivationStages][BN * BK];
         alignas(16) uint8_t codes[BM * BK];
         alignas(16) uint8_t scales[BM * Cfg::kScaleCacheBytes];
     };
@@ -164,7 +161,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
             const uint2 packed = *reinterpret_cast<const uint2*>(&Cr[row * BK + col]);
             union alignas(16) {
                 uint4 raw;
-                __nv_bfloat162 pair[4];
+                __hip_bfloat162 pair[4];
             } decoded;
 #pragma unroll
             for (int pair = 0; pair < 4; ++pair) {
@@ -260,14 +257,14 @@ struct Args {
     const Seg* segs;
     int nseg, k, n;
     const uint16_t* x;
-    cudaStream_t s;
+    hipStream_t s;
 };
 
 template <class Cfg>
 void launch(const Args& a) {
     static bool attr = false;
     if (!attr) {
-        cudaFuncSetAttribute(q8_a16_mma_kernel<Cfg>, cudaFuncAttributeMaxDynamicSharedMemorySize, Cfg::kSharedBytes);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(q8_a16_mma_kernel<Cfg>), hipFuncAttributeMaxDynamicSharedMemorySize, Cfg::kSharedBytes);
         attr = true;
     }
     Segs sg{};
@@ -280,7 +277,7 @@ void launch(const Args& a) {
     sg.n = a.nseg;
     const dim3 grid((unsigned) tiles, (unsigned) ((a.n + Cfg::kBlockTokens - 1) / Cfg::kBlockTokens));
     launch_pdl(q8_a16_mma_kernel<Cfg>, grid, dim3(Cfg::kThreads), (size_t) Cfg::kSharedBytes, a.s,
-               reinterpret_cast<const __nv_bfloat16*>(a.x), sg, a.k, a.n);
+               reinterpret_cast<const __hip_bfloat16*>(a.x), sg, a.k, a.n);
 }
 
 using R32T64 = Schedule<32, 64, 64, 32, 16, 2, 3>;
@@ -310,7 +307,7 @@ struct SlicedStorage {
     union alignas(16) {
         struct {
             uint8_t codes[S::kRows][S::kBlockK];
-            __nv_bfloat16 activations[S::kKWarps][S::kCap * S::kWarpK];
+            __hip_bfloat16 activations[S::kKWarps][S::kCap * S::kWarpK];
             uint8_t scales[S::kRows][S::kScaleBytesPerRow];
         } staging;
         float partial[S::kKWarps * (S::kCap / 8) * 32 * 4];
@@ -318,15 +315,15 @@ struct SlicedStorage {
 };
 
 __device__ __forceinline__ void cp_async_ca16(void* dst, const void* src, int bytes) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ unsigned i8x2_bf16x2(unsigned w) {
-    const __nv_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
+    const __hip_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
     return *reinterpret_cast<const unsigned*>(&p);
 }
 
 template <class S, bool SharedScales>
-__global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloat16* __restrict__ x, const Segs segs, int k,
+__global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __hip_bfloat16* __restrict__ x, const Segs segs, int k,
                                                                 int n) {
     constexpr int kTileK = S::kWarpK, kWarps = S::kKWarps, kRowsPerCta = S::kRows, kGroupK = S::kBlockK, kTileCols = S::kCap;
     constexpr int kNt = kTileCols / 8;
@@ -377,7 +374,7 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
                 if constexpr (chunk_bytes == 16)
                     cp_async_cg(dst, src, 16);
                 else
-                    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem_addr(dst)), "l"(src));
+                    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
             }
         }
     };
@@ -403,8 +400,8 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
                 lane_scale_pair = __ldg(reinterpret_cast<const unsigned*>(scales + (int64_t) (cta_row0 + gid + lid * 8) * (k / 16) +
                                                                          (group_k0 + warp_koff) / 16));
         }
-        const unsigned top_scale_pair = __shfl_sync(0xffffffffu, lane_scale_pair, lane & ~3);
-        const unsigned bot_scale_pair = __shfl_sync(0xffffffffu, lane_scale_pair, (lane & ~3) + 1);
+        const unsigned top_scale_pair = w32_shfl(0xffffffffu, lane_scale_pair, lane & ~3);
+        const unsigned bot_scale_pair = w32_shfl(0xffffffffu, lane_scale_pair, (lane & ~3) + 1);
 #pragma unroll
         for (int group = 0; group < 2; ++group) {
             float group_acc[kNt][4];
@@ -510,12 +507,12 @@ void launch_sliced(const Args& a) {
     constexpr int smem = (int) sizeof(SlicedStorage<S>);
     static bool attr = false;
     if (!attr) {
-        cudaFuncSetAttribute(q8_sliced_kernel<S, SharedScales>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(q8_sliced_kernel<S, SharedScales>), hipFuncAttributeMaxDynamicSharedMemorySize, smem);
         attr = true;
     }
     const dim3 grid((unsigned) tiles, (unsigned) ((a.n + Cap - 1) / Cap));
     launch_pdl(q8_sliced_kernel<S, SharedScales>, grid, dim3(S::kThreads), (size_t) smem, a.s,
-               reinterpret_cast<const __nv_bfloat16*>(a.x), sg, a.k, a.n);
+               reinterpret_cast<const __hip_bfloat16*>(a.x), sg, a.k, a.n);
 }
 
 // ninfer's tables for few tokens (Sliced<capacity, k warps, min blocks, staged scales>)
@@ -647,7 +644,7 @@ void dispatch(Table t, const Args& a) {
 }  // namespace
 
 void run(Table t, const Seg* segs, int n, int64_t K, const uint16_t* x, int T, void* stream) {
-    dispatch(t, Args{segs, n, (int) K, T, x, (cudaStream_t) stream});
+    dispatch(t, Args{segs, n, (int) K, T, x, (hipStream_t) stream});
 }
 
 }  // namespace basalt::kernels::q8mma

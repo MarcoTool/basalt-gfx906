@@ -33,6 +33,13 @@ inline size_t hc_mixes_workspace_floats(int n_tokens) { return (size_t) n_tokens
 void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const float* hc_base, int n_tokens,
               const HcArgs& a, float* workspace, float* coef, void* stream);
 
+/// gfx906 port, round 7: one token's hc_pre_rms_norm(x, pre, norm_w, eps -> cur, out) and hc_mixes(x -> coef) in one
+/// launch, bit-identical to the two calls. `counter`: a device word that is 0 before the first call (each call leaves it
+/// 0); one per stream the call can run on concurrently.
+void hc_mix_norm_decode(const float* x, const float* hc_fn, const float* hc_scale, const float* hc_base, const HcArgs& a,
+                        float* workspace, float* coef, unsigned* counter, const float* pre, const float* norm_w, float eps,
+                        float* cur, float* out, void* stream);
+
 /// Prompt-chunk mHC mixes: tiled cp.async FP32 projection + sum-of-squares over 32-token blocks, falling back to
 /// `hc_mixes` for small chunks or unaligned geometry. Exact FP32 per-split k-order, independent of n_tokens and row
 /// position.

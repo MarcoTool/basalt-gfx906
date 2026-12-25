@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
 #include "basalt/core/elastic_kv.hpp"
@@ -113,7 +114,7 @@ void Engine::warm_pipe_graphs() {
             basalt::core::gpu_mem_info(&f, &t);
             return (double) f / 1048576.0;
         };
-        cudaDeviceSynchronize();
+        hipDeviceSynchronize();
         const double a0 = free_mib(0), b0 = free_mib(dev1);
         const int top = std::min(a_zero ? ver.max_t() : S + 1, ver_b.max_t());
         int n = 0;
@@ -143,7 +144,7 @@ void Engine::warm_pipe_graphs() {
             }
             ++n;
         }
-        cudaDeviceSynchronize();
+        hipDeviceSynchronize();
         const double a1 = free_mib(0), b1 = free_mib(dev1);
         basalt::log::info("basalt serve", "pipe batch: chain B warmed %d row counts, %.0f MiB cuda0, %.0f MiB cuda1", n,
                           std::max(0.0, a0 - a1), std::max(0.0, b0 - b1));
@@ -169,7 +170,7 @@ void Engine::warm_batch_graphs() {
     }
     const auto t0 = Clock::now();
     size_t f0 = 0, f1 = 0, total_b = 0;
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     basalt::core::gpu_mem_info(&f0, &total_b);
     // the graphs take at most the VRAM the start set aside for them (Options::window_graph_bytes), and leave the reserve
     // and the pool's graph headroom free
@@ -237,8 +238,8 @@ void Engine::warm_prompt_path(Session& s) {
     const bool a = pass(n1);
     const bool b = pass(n2);
     drive.d.usage = usage;
-    cudaDeviceSynchronize();
-    (void) cudaGetLastError();
+    hipDeviceSynchronize();
+    (void) hipGetLastError();
     basalt::log::info("basalt serve", "prompt path warmed by two internal prompts of %lld and %lld tokens (%s) in %.1f s",
                       (long long) read_n[0], (long long) read_n[1], a && b ? "both read" : "one or both skipped",
                       std::chrono::duration<double>(Clock::now() - t0).count());
@@ -273,10 +274,10 @@ void Engine::init_repro_stage_budgets() {
         if (!st.cache.segmented()) continue;
         const basalt::core::OnDevice on(st.dev);
         size_t free_b = 0, total_b = 0;
-        if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (const hipError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != hipSuccess) {
+            (void) hipGetLastError();
             basalt::log::warn("basalt serve", "reproducible elastic KV: CUDA%d: startup free VRAM query failed (%s), using live room",
-                              st.dev, cudaGetErrorString(status));
+                              st.dev, hipGetErrorString(status));
             continue;
         }
         const int64_t tracked = tracked_kv_vram((int) k + 1);
@@ -291,10 +292,10 @@ void Engine::init_repro_kv_budget() {
     if (!o.reproducible || kv_floor <= 0 || !xcache.segmented()) return;
     const basalt::core::OnDevice on_main(0);
     size_t free_b = 0, total_b = 0;
-    if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (const hipError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != hipSuccess) {
+        (void) hipGetLastError();
         basalt::log::warn("basalt serve", "reproducible elastic KV: startup free VRAM query failed (%s), using live room",
-                          cudaGetErrorString(status));
+                          hipGetErrorString(status));
         return;
     }
     const int64_t tracked = tracked_kv_vram();

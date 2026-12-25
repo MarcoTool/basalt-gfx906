@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/q80_screen.cu - see include/basalt/kernels/q80_screen.hpp.
 //
 // Built with --use_fast_math like native_mmvq.cu, whose one-column Q8_0 arithmetic the exact rows repeat.
@@ -9,8 +11,8 @@
 #include "basalt/kernels/q80p_dot.cuh"
 #include "basalt/log.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <algorithm>
@@ -33,7 +35,7 @@ static_assert(sizeof(Q80B) == 34 && sizeof(Q81B) == 36);
 
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
-    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
+    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += w32_shfl_xor(0xffffffff, x, offset, WARP);
     return x;
 }
 
@@ -294,10 +296,10 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
     #pragma unroll
                     for (int i = 0; i < 2; ++i) {
                         const int src = 16 * mi + 8 * i + r;
-                        const uint32_t v0 = __shfl_sync(0xffffffffu, wa, src), v1 = __shfl_sync(0xffffffffu, wb, src);
+                        const uint32_t v0 = w32_shfl(0xffffffffu, wa, src), v1 = w32_shfl(0xffffffffu, wb, src);
                         a[mi][i] = (v0 >> (2 * t)) & 0x03030303u;
                         a[mi][2 + i] = (v1 >> (2 * t)) & 0x03030303u;
-                        const uint32_t sw = __shfl_sync(0xffffffffu, s[j], src);
+                        const uint32_t sw = w32_shfl(0xffffffffu, s[j], src);
                         sg[mi][i] = __half2float(__ushort_as_half((unsigned short) (h ? (sw >> 16) : (sw & 0xffff))));
                     }
     #pragma unroll
@@ -314,9 +316,7 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
     #pragma unroll
                     for (int mi = 0; mi < 2; ++mi) {
                         int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                     : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-                                     : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]), "r"(bw0), "r"(bw1));
+                        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
                         acc[cg][mi * 2][0][0] += sg[mi][0] * (dd.x * (float) d0 - 1.5f * xx.x);
                         acc[cg][mi * 2][0][1] += sg[mi][0] * (dd.y * (float) d1 - 1.5f * xx.y);
                         acc[cg][mi * 2][1][0] += sg[mi][1] * (dd.x * (float) d2 - 1.5f * xx.x);
@@ -347,10 +347,10 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
             int rank = 0;
 #pragma unroll
             for (int j = 0; j < 32; ++j) {
-                const float vj = __shfl_sync(0xffffffffu, v, j);
+                const float vj = w32_shfl(0xffffffffu, v, j);
                 rank += (vj > v) || (vj == v && j < lane);
             }
-            const int nf = __popc(__ballot_sync(0xffffffffu, v > ninf));
+            const int nf = __popc(w32_ballot(0xffffffffu, v > ninf));
             if (v > ninf && rank < kTopPer) out[rank] = make_float2(v, __int_as_float(tile * 32 + lane));
             if (lane < kTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
         }
@@ -397,7 +397,7 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
     float m = ninf;
     for (int i = tid; i < nc; i += 512) m = fmaxf(m, __ldcg(&cand[i].x));
 #pragma unroll
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, o));
     if (lane == 0) f.wmax[warp] = m;
     __syncthreads();
     m = f.wmax[0];
@@ -436,7 +436,7 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
                 int incl = sum;
 #pragma unroll
                 for (int o = 1; o < 32; o <<= 1) {
-                    const int v = __shfl_up_sync(0xffffffffu, incl, o);
+                    const int v = w32_shfl_up(0xffffffffu, incl, o);
                     if (lane >= o) incl += v;
                 }
                 const int need = f.need, excl = incl - sum;
@@ -492,9 +492,9 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
 }
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "%s: %s", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -524,8 +524,8 @@ size_t q80_screen_scratch_bytes(int64_t n_rows) { return px::scratch_bytes(n_row
 void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* screen, void* stream, bool planes) {
     check_width(n_in, "q80_screen_pack");
     check_planes(n_in, planes, "q80_screen_pack");
-    const cudaStream_t s = (cudaStream_t) stream;
-    cudaMemsetAsync(screen, 0, px::bytes(n_rows, n_in), s);   // the last tile's rows past n_rows score as zeros
+    const hipStream_t s = (hipStream_t) stream;
+    hipMemsetAsync(screen, 0, px::bytes(n_rows, n_in), s);   // the last tile's rows past n_rows score as zeros
     const int64_t total = n_rows * (n_in / 32);
     const unsigned blocks = (unsigned) ((total + 127) / 128);
     const Q80B* h = (const Q80B*) head_q8_0;
@@ -542,7 +542,7 @@ void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* scre
 namespace {
 template <int N_IN, bool PL>
 void launch_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int64_t n_rows, void* scratch,
-                 int32_t* out_id, cudaStream_t s, float* out_logit, float* out_prob) {
+                 int32_t* out_id, hipStream_t s, float* out_logit, float* out_prob) {
     const int tiles = (int) px::tiles(n_rows);
     float2* cand = (float2*) scratch;
     float2* part = cand + (size_t) tiles * px::kPer;
@@ -563,7 +563,7 @@ void q80_screen_top1(const void* screen, const void* head_q8_0, const void* x_q8
                      void* scratch, int32_t* out_id, void* stream, float* out_logit, float* out_prob, bool planes) {
     check_width(n_in, "q80_screen_top1");
     check_planes(n_in, planes, "q80_screen_top1");
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     if (n_in == 2048 && planes)
         launch_top1<2048, true>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit, out_prob);
     else if (n_in == 2048)
@@ -581,9 +581,9 @@ size_t q80_screen_topk_scratch_bytes(int64_t n_rows, int ncols) {
 template <class K>
 dim3 score_grid(K kernel, int64_t tiles) {
     int dev = 0, sms = 0, occ = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, 128, 0);
+    hipGetDevice(&dev);
+    hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
+    hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, 128, 0);
     const int64_t fit = (int64_t) std::max(1, sms) * std::max(1, occ);
     return dim3((unsigned) std::min<int64_t>(tiles, fit));
 }
@@ -597,7 +597,7 @@ void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8
         basalt::log::error("basalt", "q80_screen_topk: %d candidates in rows of %d floats", k, stride);
         std::exit(1);
     }
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     const int64_t tiles = px::tiles(n_rows);
     const uint4* wq = (const uint4*) screen;
     const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/models/qwen4exp/decode/kv_arena.hpp - the elastic KV pools of one QSA layer.
 //
 // Each pool array (K and V codes, their scales) gets an address range sized for the whole context, but only the

@@ -29,9 +29,10 @@
 #include "basalt/core/file_reads.hpp"
 #include "basalt/core/tier_policy.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
+#include <thread>
 #include <cstdint>
 #include <chrono>
 #include <functional>
@@ -214,8 +215,12 @@ public:
     /// Gives the VRAM slots that the prompt path's workspaces occupy back to the driver (call before they are
     /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
-    void shrink();
-    void grow();
+    /// gfx906 port, round 5: `lend` (a long prompt's start): the ext arena stays allocated and is lent to the prompt's
+    /// workspaces (core::lend_open); the next grow takes it back without an allocation. BASALT_LEND_ARENA=0: freed as before.
+    void shrink(bool lend = false);
+    /// gfx906 port, round 5: `background` (the deferred refill): the arena opens in a thread and the restore copies
+    /// follow at the first lookup after it (bg_commit); BASALT_ASYNC_REFILL=0 or no recall: as before.
+    void grow(bool background = false);
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
@@ -275,12 +280,12 @@ public:
     /// share and the bus copies of a layer's misses. A copy queued after them on another stream (a layer's bus fetch)
     /// waits for one piece at most. With `layer` >= 0 (called before the layer's lookup) that layer's queued copies first
     /// go out whole and land.
-    void mark_gap(cudaStream_t main);
+    void mark_gap(hipStream_t main);
     void pump(int layer, int pieces);
     /// `layer`'s queued copies (promotions, second card moves) go out whole once `ev` (an event of any card) is reached:
     /// a model whose windows read the places from tables of their own, which keep the experts where they were until
     /// the copies land, issues them behind the layer's experts in the next window and lands them (settle) after it.
-    void issue_after(int layer, cudaEvent_t ev);
+    void issue_after(int layer, hipEvent_t ev);
     static constexpr int kAllPieces = 1 << 20;
     /// Starts the bus copy of the pinned misses of `lk` beyond the CPU's half (core::policy::bus_count) into the VRAM tier; those
     /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a
@@ -290,10 +295,10 @@ public:
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
     int fetch_rows(int layer, Lookup& lk, const int* start);
-    void await_fetch(cudaStream_t main);
+    void await_fetch(hipStream_t main);
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
-    void release_fetch(cudaStream_t main);
+    void release_fetch(hipStream_t main);
     /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
     /// VRAM tier (side stream, off the token path, in pieces).
     void promote(int layer, const Lookup& lk);
@@ -355,7 +360,7 @@ public:
     /// A decode window starts: the device table of the experts the GPUs hold now (a main card or second card slot) goes
     /// out on `stream` for the window's routers, the layers that changed since the last window. Copies that land during
     /// the window count from the next one. Only with route_lossy().
-    void publish_held(cudaStream_t stream);
+    void publish_held(hipStream_t stream);
     /// `layer`'s held table as the routing kernels read it (empty without route_lossy()).
     kernels::ResidentTabs held_tabs(int layer) const;
     /// The tail skip's counters (basalt/kernels/route_lossy.hpp), device; null without route_lossy().
@@ -439,6 +444,27 @@ private:
     /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
     void restore(bool ranked_too);
+    /// gfx906 port, round 5: restore(true) without the wait: the copies go on bg_stream_ (one event a layer), the slots
+    /// stay busy and the experts flagged in bg_flag_ until bg_land sees the layer's event done.
+    void restore_async(bool sync_zero = true);
+    void bg_land(int layer, bool block);
+    bool bg_commit(bool block);
+    bool lent_ext_ = false;                 ///< the ext arena is lent to a prompt (shrink(true))
+    int lend_dev_ = -1;
+    bool grow_lent(bool background);
+    std::thread bg_open_;
+    std::atomic<int> bg_open_state_{0};     ///< 0 none, 1 opening, 2 opened, 3 failed
+    std::string bg_open_err_;
+    std::chrono::steady_clock::time_point bg_t0_;
+    struct BgLayer {
+        int layer;
+        hipEvent_t ev;
+        std::vector<std::pair<int32_t, int32_t>> items;   ///< (slot, expert)
+    };
+    std::vector<BgLayer> bg_;
+    std::vector<uint8_t> bg_flag_;          ///< [layer * n_expert + e] a background restore copy is in flight
+    hipStream_t bg_stream_ = nullptr;
+    bool bg_flagged(int layer, int e) const { return !bg_.empty() && bg_flag_[(size_t) layer * n_expert_ + e] != 0; }
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
     bool has_per_expert(int layer) const;
@@ -463,7 +489,7 @@ private:
     /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
-    int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
+    int32_t claim(int layer, int e, const uint8_t* src, hipStream_t stream, bool homes_too = false, bool whole = false,
                   bool later = false);
     /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
@@ -530,8 +556,8 @@ private:
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
     std::vector<int32_t> peer_owner_;       ///< [second card slot] expert it holds or is receiving
-    std::vector<cudaEvent_t> events_;       ///< [event] behind a copy's last piece in
-    std::vector<cudaEvent_t> out_events_;   ///< [event] behind the last piece out of the home a promotion replaces
+    std::vector<hipEvent_t> events_;       ///< [event] behind a copy's last piece in
+    std::vector<hipEvent_t> out_events_;   ///< [event] behind the last piece out of the home a promotion replaces
     std::vector<int> free_events_;
     int claims_ = 0;                        ///< copies claimed since the last begin_token (at most claim_cap_)
     int claim_cap_ = 0;                     ///< what this window may claim
@@ -542,11 +568,11 @@ private:
     std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
     core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)
-    cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
-    cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
-    cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
-    cudaEvent_t fetch_ev_ = nullptr;
-    cudaEvent_t fetch_done_ev_[2] = {nullptr, nullptr}; ///< recorded on main after each scratch bank is consumed
+    hipStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
+    hipStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
+    hipStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
+    hipEvent_t fetch_ev_ = nullptr;
+    hipEvent_t fetch_done_ev_[2] = {nullptr, nullptr}; ///< recorded on main after each scratch bank is consumed
     uint8_t* fetch_scratch_ = nullptr;      ///< non-evicting flat byte-packed scratch arena (1 or 2 banks, allocated in attach())
     uint64_t fetch_scratch_bank_bytes_ = 0; ///< usable byte capacity per bank (256-byte aligned)
     uint64_t fetch_scratch_max_blob_ = 0;   ///< largest aligned layer blob_bytes (for attach() sizing)
@@ -554,7 +580,7 @@ private:
     int fetch_scratch_bank_ = 0;            ///< active bank for current fetch() -> release_fetch()
     bool fetch_scratch_used_ = false;
     bool fetch_scratch_released_[2] = {false, false};
-    cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
+    hipEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;
     uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0;
@@ -604,7 +630,7 @@ private:
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
     std::vector<int32_t> held_pub_;          ///< what was published last
-    cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
+    hipEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
 

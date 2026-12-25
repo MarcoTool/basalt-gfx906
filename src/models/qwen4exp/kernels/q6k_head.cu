@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/q6k_head.cu - see include/basalt/models/qwen4exp/kernels/q6k_head.hpp.
 //
 // Built with --use_fast_math like native_mmvq.cu, whose Q6_K x q8_1 dot this repeats.
@@ -7,8 +9,8 @@
 #include "basalt/kernels/head_proxy.cuh"
 #include "smem_opt_in.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cstdint>
@@ -38,7 +40,7 @@ static_assert(sizeof(Q6KBlock) == 210 && sizeof(Q81Block) == 36);
 
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
-    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
+    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += w32_shfl_xor(0xffffffff, x, offset, WARP);
     return x;
 }
 
@@ -244,9 +246,9 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_top1_kernel(const Q6KBloc
     }
     for (int off = 16; off > 0; off >>= 1) {
         Top o;
-        o.m = __shfl_xor_sync(0xffffffffu, g.m, off);
-        o.idx = __shfl_xor_sync(0xffffffffu, g.idx, off);
-        o.s = __shfl_xor_sync(0xffffffffu, g.s, off);
+        o.m = w32_shfl_xor(0xffffffffu, g.m, off);
+        o.idx = w32_shfl_xor(0xffffffffu, g.idx, off);
+        o.s = w32_shfl_xor(0xffffffffu, g.s, off);
         g.merge(o);
     }
     if (lane == 0) wt[warp] = g;
@@ -262,7 +264,7 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_top1_kernel(const Q6KBloc
 }
 
 template <int NC>
-void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s) {
+void launch_nc(const void* w, const void* x, float* y, int n_out, hipStream_t s) {
     // one resident wave: every warp walks rows with the grid's stride
     static int grid_max[64] = {};
     static std::atomic<bool> ready[64];
@@ -271,11 +273,11 @@ void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s
     if (!ready[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
         if (!ready[dev].load(std::memory_order_relaxed)) {
-            opt_in_check(cudaFuncSetAttribute(q6k_head_kernel<NC>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem),
+            opt_in_check(hipFuncSetAttribute(reinterpret_cast<const void*>(q6k_head_kernel<NC>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem),
                          "q6k_head");
             int sms = 0, per_sm = 0;
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_head_kernel<NC>, WPB * WARP, smem);
+            hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_head_kernel<NC>, WPB * WARP, smem);
             grid_max[dev] = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
             ready[dev].store(true, std::memory_order_release);
         }
@@ -376,12 +378,12 @@ bool q6k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, 
     if (n_in != BPR * QK || n_out <= 0 || !weights || !x_q8_1 || !y || !out_id || !out_prob || !scratch) return false;
     static std::atomic<int> grid_max[64];
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) dev = 0;
     int gm = grid_max[dev].load(std::memory_order_acquire);
     if (gm == 0) {
         int sms = 0, per_sm = 0;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_head_top1_kernel, WPB * WARP, 0);
+        hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_head_top1_kernel, WPB * WARP, 0);
         gm = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
         if (gm > 4096) gm = 4096;
         grid_max[dev].store(gm, std::memory_order_release);
@@ -390,12 +392,12 @@ bool q6k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, 
     const unsigned grid = (unsigned) (want < gm ? want : gm);
     float* part = (float*) scratch;
     unsigned* count = (unsigned*) ((char*) scratch + 4096 * 3 * sizeof(float));
-    q6k_head_top1_kernel<<<grid, WPB * WARP, 0, (cudaStream_t) stream>>>((const Q6KBlock*) weights,
+    q6k_head_top1_kernel<<<grid, WPB * WARP, 0, (hipStream_t) stream>>>((const Q6KBlock*) weights,
                                                                          (const Q81Block*) x_q8_1, y, n_out, map, out_id,
                                                                          out_prob, part, count);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "q6k_head_top1: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "q6k_head_top1: %s", hipGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -406,7 +408,7 @@ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, 
         basalt::log::error("basalt", "q6k_head_mmvq: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
     }
-    const auto s = (cudaStream_t) stream;
+    const auto s = (hipStream_t) stream;
     switch (ncols) {
         case 1: launch_nc<1>(weights, x_q8_1, y, n_out, s); break;
         case 2: launch_nc<2>(weights, x_q8_1, y, n_out, s); break;
@@ -417,9 +419,9 @@ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, 
         case 7: launch_nc<7>(weights, x_q8_1, y, n_out, s); break;
         default: launch_nc<8>(weights, x_q8_1, y, n_out, s); break;
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "q6k_head_mmvq: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "q6k_head_mmvq: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -428,11 +430,11 @@ void q6k_proxy_pack(const void* q6k_rows, int64_t row0, int64_t n, void* proxy, 
                     const int32_t* rows) {
     if (n <= 0) return;
     const int64_t total = n * 80;
-    q6k_proxy_pack_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, (cudaStream_t) stream>>>(
+    q6k_proxy_pack_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, (hipStream_t) stream>>>(
         (const Q6KBlock*) q6k_rows, row0, n, (uint4*) proxy, px::scales(proxy, n_cap, kProxyIn), rows);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "q6k_proxy_pack: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "q6k_proxy_pack: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -446,14 +448,14 @@ bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1,
     const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap, kProxyIn);
     float2* cand = (float2*) scratch;
     float2* part = cand + (size_t) px::tiles(n_cap) * px::kPer;
-    launch_pdl(proxy_score_kernel, dim3((unsigned) tiles), dim3(128), 0, (cudaStream_t) stream, wq, sc,
+    launch_pdl(proxy_score_kernel, dim3((unsigned) tiles), dim3(128), 0, (hipStream_t) stream, wq, sc,
                (const px::X81*) x_q8_1, n_rows, map, cand, part);
-    launch_pdl(q6k_proxy_final_kernel, dim3(1), dim3(512), 0, (cudaStream_t) stream, (const Q6KBlock*) q6k_rows,
+    launch_pdl(q6k_proxy_final_kernel, dim3(1), dim3(512), 0, (hipStream_t) stream, (const Q6KBlock*) q6k_rows,
                (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob,
                rows_by_map ? 1 : 0);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "q6k_proxy_top1: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "q6k_proxy_top1: %s", hipGetErrorString(e));
         std::exit(1);
     }
     return true;

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // SPDX-License-Identifier: MIT
 // What the MMQ kernels need from ggml-cuda's common.cuh (llama.cpp commit 3cf03257f219afbe7334045ff7c6a06ac68c627d,
 // https://github.com/ggml-org/llama.cpp): the error and shared-memory helpers, fast integer division, vector copy,
@@ -8,9 +9,9 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/log.hpp"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cassert>
@@ -44,8 +45,8 @@
 #define CUDA_CHECK(err)                                                                   \
     do {                                                                                  \
         auto err_ = (err);                                                                \
-        if (err_ != cudaSuccess) {                                                        \
-            ggml_cuda_error(#err, __func__, __FILE__, __LINE__, cudaGetErrorString(err_)); \
+        if (err_ != hipSuccess) {                                                        \
+            ggml_cuda_error(#err, __func__, __FILE__, __LINE__, hipGetErrorString(err_)); \
         }                                                                                 \
     } while (0)
 
@@ -58,7 +59,7 @@ void ggml_cuda_func_load(const void * symbol);
         static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = { false };                         \
         const int   id                                                = ggml_cuda_get_device();            \
         if (!shared_memory_limit_raised[id]) {                                                             \
-            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes)); \
+            CUDA_CHECK(hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, nbytes)); \
             shared_memory_limit_raised[id] = true;                                                         \
         }                                                                                                  \
     } while (0)

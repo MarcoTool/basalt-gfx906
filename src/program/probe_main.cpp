@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // basalt-probe: Basalt's built-in tuner, first stage. It starts the engine as a child process (like basalt-bench),
 // asks it for the machine's rates (PROBE rates), measures cold decode speed on the three standard fixtures at
 // the engine's context, and prints a short report with the values it suggests. Manual only: it prints and saves

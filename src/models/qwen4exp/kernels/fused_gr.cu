@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/fused_gr.cu - see include/basalt/models/qwen4exp/kernels/fused_gr.hpp.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
@@ -6,7 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "smem_opt_in.cuh"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <atomic>

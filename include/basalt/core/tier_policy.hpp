@@ -1,6 +1,9 @@
+#include "hip/hip_runtime.h"
 // include/basalt/core/tier_policy.hpp - the admission and placement rules of the expert tiers, free of CUDA so a
 // CPU test can drive them with synthetic id streams.
 #pragma once
+
+#include <cstdlib>
 
 #include <algorithm>
 #include <cmath>
@@ -274,11 +277,19 @@ inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 
 /// would go to the bus, keeping at least 1 probe fetch whenever `pinned > 0` and `m >= 2` so small-K single-token
 /// windows (e.g. K=6 at kBusShareMin=0.15) still observe fetch_ev_ and can recover from the floor; the CPU keeps every
 /// file-backed miss and the bus never takes more than `pinned`. At share == kBusShareInit this is exactly bus_count.
-inline int adaptive_bus_count(int pinned, int file, float share) {
-    const float s = std::clamp(share, kBusShareMin, kBusShareMax);
+/// gfx906 port, round 2 (tuning): BASALT_BUS_MIN replaces kBusShareMin.
+inline float bus_share_min() {
+    static const float v = [] {
+        const char* e = std::getenv("BASALT_BUS_MIN");
+        return e && *e ? (float) std::atof(e) : kBusShareMin;
+    }();
+    return v;
+}
+inline int adaptive_bus_count(int pinned, int file, float share, bool probe = true) {
+    const float s = std::clamp(share, bus_share_min(), kBusShareMax);
     const int m = pinned + file;
     int want_bus = (int) ((float) m * s);
-    if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
+    if (probe && want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
     const int cpu = std::max(file, m - want_bus);
     const int n = m - cpu;
     return n < 0 ? 0 : n > pinned ? pinned : n;
@@ -288,7 +299,7 @@ inline int adaptive_bus_count(int pinned, int file, float share) {
 /// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax].
 inline float update_bus_share(float share, bool bus_busy) {
     const float next = share + (bus_busy ? -kBusShareStep : kBusShareStep);
-    return next < kBusShareMin ? kBusShareMin : next > kBusShareMax ? kBusShareMax : next;
+    return next < bus_share_min() ? bus_share_min() : next > kBusShareMax ? kBusShareMax : next;
 }
 
 /// The second card's share is queued before its plan, so its grouped kernels run this many groups side by side and stride

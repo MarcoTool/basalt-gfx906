@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/glm5next/pack.hpp"
@@ -42,7 +42,7 @@ uint64_t prompt_moe_fixed_bytes(const Pack& p);
 
 class PromptMoe final {
 public:
-    PromptMoe(const GlmModel& model, cudaStream_t stream) : m_(model), stream_(stream) {}
+    PromptMoe(const GlmModel& model, hipStream_t stream) : m_(model), stream_(stream) {}
     ~PromptMoe();
     PromptMoe(const PromptMoe&) = delete;
     PromptMoe& operator=(const PromptMoe&) = delete;
@@ -123,14 +123,14 @@ private:
         const void** w_d = nullptr;    // device: per-expert down pointers (zero-copy path)
         const void** w_gu_h = nullptr; // pinned: gate/up pointers as uploaded
         const void** w_d_h = nullptr;  // pinned: down pointers as uploaded
-        cudaEvent_t copied = nullptr, done = nullptr;
+        hipEvent_t copied = nullptr, done = nullptr;
     };
 
     const GlmModel& m_;
-    cudaStream_t stream_ = nullptr;
-    cudaStream_t copy_ = nullptr;
-    cudaStream_t ids_stream_ = nullptr;
-    cudaEvent_t ids_ready_ = nullptr, ids_done_ = nullptr, host_done_ = nullptr;
+    hipStream_t stream_ = nullptr;
+    hipStream_t copy_ = nullptr;
+    hipStream_t ids_stream_ = nullptr;
+    hipEvent_t ids_ready_ = nullptr, ids_done_ = nullptr, host_done_ = nullptr;
     prefill::mmq::Context ctx_;
     Stage stage_[kPromptStages];
     uint64_t launch_ = 0;
@@ -158,7 +158,7 @@ private:
     std::vector<int32_t> ring_pos_[2];            // [slot][expert] its place in the slot, -1 not in ring_
     std::vector<const uint8_t*> ring_ptr_[2];     // [slot][expert] device blob pointer (src.dev or ring_ slot)
     std::vector<uint8_t> ring_away_[2];           // [slot][expert] the second card computes it
-    cudaEvent_t ring_copied_[2] = {}, ring_done_[2] = {};
+    hipEvent_t ring_copied_[2] = {}, ring_done_[2] = {};
     int32_t* rb_dev_[2] = {};                     // a ring layer's launch bounds, uploaded once a layer
     int32_t* rb_pin_[2] = {};
     const void** rb_w_gu_dev_[2] = {};            // a ring layer's per-expert gate/up pointers (zero-copy path)

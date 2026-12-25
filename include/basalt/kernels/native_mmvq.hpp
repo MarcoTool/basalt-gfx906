@@ -49,6 +49,9 @@ long native_mmvq_mma_launches();
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
                           void* stream);
 
+/// gfx906 port, round 7: swiglu_clamped(gate, up, limit) then native_quantize_q8_1 of it in one launch (fast-math: not bit-identical).
+void native_swiglu_clamped_quantize_q8_1(const float* gate, const float* up, float limit, void* x_q8_1, int n_in, int ncols,
+                                         void* stream);
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
 

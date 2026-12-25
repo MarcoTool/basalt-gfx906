@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/window_gemm_sliced.cuh - the decode window products against FP8 E4M3 matrices, K sliced across a
 // block's warps (see include/basalt/kernels/window_gemm.hpp).  No kernel is instantiated here.
 //
@@ -37,7 +38,7 @@ struct SlicedCfg {
 
 template <int N> __device__ __forceinline__ void cp_async_ca(void* smem, const void* gmem) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // One block's 16 rows: tile `tile` of the call's tiles.

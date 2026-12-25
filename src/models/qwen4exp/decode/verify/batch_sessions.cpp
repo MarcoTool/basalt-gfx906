@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
@@ -125,7 +126,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         }
     }
     const SlotsArena at(*g_, S, max_t_);
-    if (cudaMalloc(&d, at.bytes) != cudaSuccess) {
+    if (hipMalloc(&d, at.bytes) != hipSuccess) {
         err = "verify: the batch buffers do not fit";
         return false;
     }
@@ -141,7 +142,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     {   // static per-slot pointers: the PLE histories and, per QSA layer, the slots' caches and indexer state
         std::vector<float*> ph((size_t) S);
         for (int64_t i = 0; i < S; ++i) ph[(size_t) i] = slots[(size_t) i]->ple_hist;
-        basalt::core::device_copy(d_ple_slots_, ph.data(), (size_t) S * sizeof(float*), cudaMemcpyHostToDevice);
+        basalt::core::device_copy(d_ple_slots_, ph.data(), (size_t) S * sizeof(float*), hipMemcpyHostToDevice);
         d_qslots_.assign((size_t) nQ, nullptr);
         QsaSegSlot* dev = (QsaSegSlot*) ((uint8_t*) d + at.qslots);
         for (int64_t l = lb_; l < le_; ++l) {
@@ -162,7 +163,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 e.block_pos = st.idx_block_pos; e.max_cells = (int32_t) st.max_cells;
                 e.pooled_stride = (int32_t) st.idx_pooled_stride;
             }
-            basalt::core::device_copy(dev, hs.data(), (size_t) S * sizeof(QsaSegSlot), cudaMemcpyHostToDevice);
+            basalt::core::device_copy(dev, hs.data(), (size_t) S * sizeof(QsaSegSlot), hipMemcpyHostToDevice);
             d_qslots_[(size_t) qi] = dev;
             dev += S;
         }
@@ -187,9 +188,9 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     std::copy(std::begin(stale_nr_), std::end(stale_nr_), std::begin(cur.stale_nr));
     std::copy(std::begin(stale_commit_), std::end(stale_commit_), std::begin(cur.stale_commit));
     cur.bound = ++bind_tick_;
-    if (std::any_of(std::begin(cur.commit), std::end(cur.commit), [](cudaGraphExec_t e) { return e != nullptr; }) ||
-        std::any_of(std::begin(cur.exec), std::end(cur.exec), [](cudaGraphExec_t e) { return e != nullptr; }) ||
-        std::any_of(std::begin(cur.exec_nr), std::end(cur.exec_nr), [](cudaGraphExec_t e) { return e != nullptr; }))
+    if (std::any_of(std::begin(cur.commit), std::end(cur.commit), [](hipGraphExec_t e) { return e != nullptr; }) ||
+        std::any_of(std::begin(cur.exec), std::end(cur.exec), [](hipGraphExec_t e) { return e != nullptr; }) ||
+        std::any_of(std::begin(cur.exec_nr), std::end(cur.exec_nr), [](hipGraphExec_t e) { return e != nullptr; }))
         solo_sets_[ss_] = cur;   // (a session that captured nothing keeps no set)
     SoloGraphs nx;
     bool other = false;   // the set is another session's: each graph is pointed at `s` before it runs

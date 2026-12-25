@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/dflash2.hpp - Inkling 2's embedded DFlash 2 block-diffusion drafter (`dflash2.*` tensors,
 // `inkling2.dflash2.*` metadata), replacing `dspark.*` in packs built with `checkpoint_inkling2.py --dflash2 <dir>`.
 //
@@ -23,7 +24,7 @@
 #include "models/inkling2/dspark.hpp"
 #include "models/inkling2/pack.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <memory>
@@ -171,8 +172,8 @@ private:
     int32_t *meta_h_ = nullptr, *meta_d_ = nullptr;
     int32_t *ids_h_ = nullptr, *ids_d_ = nullptr;
     float *conf_h_ = nullptr, *conf_d_ = nullptr;
-    cudaGraphExec_t g_stage_[kDf2MaxLayers] = {};
-    cudaGraphExec_t g_head_[kDf2Block] = {};
+    hipGraphExec_t g_stage_[kDf2MaxLayers] = {};
+    hipGraphExec_t g_head_[kDf2Block] = {};
     bool graphs_ = true;
 
     int64_t lo_ = 0, hi_ = 0;

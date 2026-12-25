@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/ernie55/model.hpp - loaded ERNIE-5.5-Flash model: dense weights on the card that runs their layers,
 // BF16 embeddings in RAM, Q8_0 (or BF16) output head, and shared multi-GPU/RAM MXFP4 ExpertTier. gpu-mode split
 // (model/split_hooks.hpp) divides the layers between two cards: card 0 runs the first layers, card 1 the rest with

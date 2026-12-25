@@ -34,7 +34,7 @@
 #include <string>
 #include <vector>
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 namespace basalt::core {
 
@@ -73,15 +73,15 @@ public:
     bool valid() const { return exec_ != nullptr; }
     /// The CUDA status of the call `begin`/`end` last failed in (cudaSuccess when none did); a failed `end` has released its
     /// partial graph, so what it held is free again.
-    cudaError_t status() const { return status_; }
+    hipError_t status() const { return status_; }
 
 private:
     void reset();
-    cudaGraph_t graph_ = nullptr;
-    cudaGraphExec_t exec_ = nullptr;
-    cudaEvent_t done_ = nullptr;
+    hipGraph_t graph_ = nullptr;
+    hipGraphExec_t exec_ = nullptr;
+    hipEvent_t done_ = nullptr;
     size_t nodes_ = 0;
-    cudaError_t status_ = cudaSuccess;
+    hipError_t status_ = hipSuccess;
 };
 
 /// Capture-once, replay-many, keyed by `(layer_type, n_tokens)`.

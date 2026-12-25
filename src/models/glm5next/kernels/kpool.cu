@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/glm5next/kernels/kpool.cu - see kpool.hpp: the DSA indexer's key pooling.
 //
 // One thread per (pool, channel). The softmax is over a pool's own <= kPoolMax slots, so each thread holds the slot
@@ -6,7 +7,7 @@
 // on its own slots, so a window of pools is fully parallel.
 #include "models/glm5next/kernels/kpool.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 namespace basalt::models::glm5next {
 namespace {
@@ -78,7 +79,7 @@ __global__ void kpool_pend_kernel(const float* __restrict__ key, const float* __
 }  // namespace
 
 void kpool_stage(const float* key, const float* gate, float* pend, size_t pend_rows, float* stage_k, float* stage_g,
-                 long long pos, int T, int kpool, int head_dim, cudaStream_t stream) {
+                 long long pos, int T, int kpool, int head_dim, hipStream_t stream) {
     if (T <= 0 || kpool <= 0 || head_dim <= 0) return;
     const long long r = (pos + 1) % kpool;
     const long long first = pos + (r == 0 ? 0 : kpool - r);   // the window's first pool-completing position
@@ -97,7 +98,7 @@ void kpool_stage(const float* key, const float* gate, float* pend, size_t pend_r
 }
 
 void kpool_compress(const float* key, const float* gate, const float* ape, float* out, int n_pools, int kpool,
-                    int head_dim, cudaStream_t stream) {
+                    int head_dim, hipStream_t stream) {
     if (n_pools <= 0 || kpool <= 0 || kpool > kPoolMax || head_dim <= 0) return;
     const int total = n_pools * head_dim;
     const int block = 256;

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -77,13 +78,13 @@ int cache_size(Context& context) {
     if (o.peer_device >= 1) {
         int d0 = 0, count = 0;
         size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
-        cudaGetDevice(&d0);
+        hipGetDevice(&d0);
         basalt::core::gpu_mem_info(&f0, &t0);
-        if (cudaGetDeviceCount(&count) == cudaSuccess && o.peer_device < count && cudaSetDevice(o.peer_device) == cudaSuccess) {
+        if (hipGetDeviceCount(&count) == hipSuccess && o.peer_device < count && hipSetDevice(o.peer_device) == hipSuccess) {
             basalt::core::gpu_mem_info(&f1, &t1);
-            (void) cudaSetDevice(d0);
+            (void) hipSetDevice(d0);
         }
-        (void) cudaGetLastError();
+        (void) hipGetLastError();
         const int max_t = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd, max_t,
@@ -171,7 +172,7 @@ int cache_size(Context& context) {
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
         if (o.peer_device >= 1) {
             int d0 = 0;
-            cudaGetDevice(&d0);
+            hipGetDevice(&d0);
             late_b += basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
         }
         // the deferred checkpoint copy's spare device buffer (one running state, its head included) is allocated after the
@@ -252,16 +253,16 @@ int cache_size(Context& context) {
             if (pinned > 0) {
                 void* probe = nullptr;
                 const size_t pb = (size_t) 1 << 30;
-                cudaDeviceSynchronize();
+                hipDeviceSynchronize();
                 size_t f0 = 0, f1 = 0, t0 = 0;
                 basalt::core::gpu_mem_info(&f0, &t0);
-                if (cudaHostAlloc(&probe, pb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                if (hipHostAlloc(&probe, pb, hipHostMallocMapped | hipHostMallocPortable) == hipSuccess) {
                     basalt::core::gpu_mem_info(&f1, &t0);
-                    cudaFreeHost(probe);
+                    hipHostFree(probe);
                     const double per_gib = f0 > f1 ? (double) (f0 - f1) : 0.0;
                     late_b += (int64_t) (per_gib * (double) pinned / (double) pb);
                 }
-                cudaGetLastError();
+                hipGetLastError();
             }
         }
         o.first_request_bytes = first_b;
@@ -461,8 +462,8 @@ int cache_size(Context& context) {
                 return fatal_start_error(err);
             }
             if (!auto_cache || attempt - failed >= 6) break;
-            cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
-            cudaDeviceSynchronize();
+            hipMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
+            hipDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             basalt::core::gpu_mem_info(&free_b, &total_b);
             const int64_t want = (int64_t) o.vram_reserve_mib << 20;
@@ -484,7 +485,7 @@ int cache_size(Context& context) {
             basalt::log::warn("basalt generate", "only %lld MiB free once the slots are written (reserve %d MiB); "
                                  "shrinking the expert cache", (long long) (free_b >> 20), o.vram_reserve_mib);
             xcache.close();
-            cudaDeviceSynchronize();
+            hipDeviceSynchronize();
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             if (!shrink_to(keep_bytes)) break;
         }

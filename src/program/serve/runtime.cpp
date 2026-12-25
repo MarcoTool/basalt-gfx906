@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
 #include "state.hpp"
 #include "prompt_parts.hpp"
@@ -233,7 +234,11 @@ int Runtime::next_idle_line(int ms) {
 
 void Runtime::start_guard() {
     basalt::platform::stop_memory_watchdog();
+    // 2026-12-15: BASALT_PARK_FLOOR_MIB sets the RAM guard and the conversation tiers' floor apart from --ram-reserve-mib,
+    // which also sizes the load. On a box that loads to about 4 GB free, the 20 GB reserve kept the guard tripped for
+    // good: every disk-tier write was refused and every request waited 30 s for RAM that never came back.
     guard_floor = basalt::platform::ram_reserve();
+    if (const char* e = std::getenv("BASALT_PARK_FLOOR_MIB"); e && std::atoll(e) > 0) guard_floor = (uint64_t) std::atoll(e) << 20;
     if (guard_floor > 0) basalt::platform::start_ram_guard(guard_floor);
     disk_floor = guard_floor + (1ull << 30);
     // what a stop's error compares against, to tell the engine's own growth from other programs'
@@ -422,7 +427,7 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     // each card's part on its own device
     const std::vector<basalt::core::SaveSegment> seg{{c.state_a.data() + rs.head.size(), rs.regions}};
     // every caller drains the pending save first (ckd_finish), so nothing but this checkpoint's own part is in flight here
-    if (!ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err)) return false;
+    if (!ckd.save(seg, (hipStream_t) rs.stream, c.state_a.data(), err)) return false;
     // a later card's part can fail while an earlier one is still on its way into these bytes, and the caller destroys
     // `c` (it is in no chain yet, so ckd_finish must not run here): let every part keyed to them land first
     const void* key = c.state_a.data();
@@ -441,7 +446,7 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         const basalt::core::OnDevice on(rs.peer_device);
         ckd_peer_dev = rs.peer_device;
         const std::vector<basalt::core::SaveSegment> ps{{c.state_a.data() + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
-        if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err)) {
+        if (!ckd_peer.save(ps, (hipStream_t) rs.peer_stream, c.state_a.data(), err)) {
             std::string fe;
             settle(fe);
             return false;
@@ -461,7 +466,7 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         const basalt::core::OnDevice on(later.device);
         ckd_further_dev[fi] = later.device;
         const std::vector<basalt::core::SaveSegment> later_seg{{c.state_a.data() + skip, later.regions}};
-        if (!ckd_further[fi].save(later_seg, (cudaStream_t) later.stream, c.state_a.data(), err)) {
+        if (!ckd_further[fi].save(later_seg, (hipStream_t) later.stream, c.state_a.data(), err)) {
             std::string fe;
             settle(fe);
             return false;

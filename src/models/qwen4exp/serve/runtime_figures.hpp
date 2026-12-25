@@ -68,7 +68,7 @@ struct Context {
     std::vector<int32_t>& mrope_host;
     std::string& cvec_summary;
     basalt::core::SessionState& ss;
-    cudaStream_t& main_stream;
+    hipStream_t& main_stream;
     void* const& main_cs;
     basalt::kernels::PleTable& ple_table;
     basalt::vision::CudaEncoder& vis_enc;
@@ -99,7 +99,7 @@ struct Context {
     std::vector<std::unique_ptr<basalt::core::PeerExperts>>& xpeers;
     engine_local::Drive& drive;
     std::vector<int32_t>& host_res;
-    std::function<cudaError_t(int32_t*)> res_put;
+    std::function<hipError_t(int32_t*)> res_put;
     int32_t*& d_res;
     basalt::core::TokenHits& thits;
     const bool& graph_hits;

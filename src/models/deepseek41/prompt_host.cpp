@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/deepseek41/prompt_host.cpp - see prompt_host.hpp.
 #include "models/deepseek41/prompt_host.hpp"
 
@@ -10,7 +11,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <numeric>
@@ -34,7 +35,7 @@ uint64_t staged_stride(const ExpertLayer& e) {
 
 PromptHost::~PromptHost() {
     for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hx, (void*) hrows, (void*) engram_rows})
-        if (p) cudaFreeHost(p);
+        if (p) hipHostFree(p);
     platform::free_aligned(act);
 }
 
@@ -48,16 +49,16 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         all_stq = all_stq && is_stq;
     }
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
-    share_rows = (int) ((prefillp::kAheadPairs + g.n_used - 1) / g.n_used);   // a read past this stages its groups ahead
+    share_rows = (int) ((std::max(prefillp::kAheadPairs, prefillp::ahead_pairs()) + g.n_used - 1) / g.n_used);   // a read past this stages its groups ahead
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
         void* v = nullptr;
-        if (cudaHostAlloc(&v, bytes, flags) != cudaSuccess) return false;
+        if (hipHostAlloc(&v, bytes, flags) != hipSuccess) return false;
         p = (std::remove_reference_t<decltype(p)>) v;
         pinned_ += bytes;
         return true;
     };
-    constexpr unsigned kPortable = cudaHostAllocPortable, kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
+    constexpr unsigned kPortable = hipHostMallocPortable, kMapped = hipHostMallocPortable | hipHostMallocMapped;
     ring_pieces = pieces;
     bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
               pin(stage[0], stage_cap * slot, kPortable) &&
@@ -65,7 +66,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
               pin(hx, (size_t) share_rows * n * 4, kPortable) && pin(hrows, (size_t) prefillp::kShareRows * n * 4, kMapped);
     act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
     if (!ok || !act) {
-        cudaGetLastError();
+        hipGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";
         return false;
     }
@@ -97,13 +98,13 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
 
 bool PromptHost::set_ring(int pieces, std::string& err) {
     if (pieces == ring_pieces) return true;
-    if (ring) cudaFreeHost(ring);
+    if (ring) hipHostFree(ring);
     pinned_ -= (uint64_t) ring_pieces * slot;
     bytes_ -= (uint64_t) ring_pieces * slot;
     ring = nullptr;
     ring_pieces = 0;
-    if (pieces > 0 && cudaHostAlloc((void**) &ring, (size_t) pieces * slot, cudaHostAllocPortable) != cudaSuccess) {
-        cudaGetLastError();
+    if (pieces > 0 && hipHostAlloc((void**) &ring, (size_t) pieces * slot, hipHostMallocPortable) != hipSuccess) {
+        hipGetLastError();
         ring = nullptr;
         err = "deepseek41: out of host memory for the prompt path's ring";
         return false;

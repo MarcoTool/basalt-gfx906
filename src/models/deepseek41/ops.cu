@@ -1,9 +1,11 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/deepseek41/ops.cu - small device helpers for the DeepSeek layer loop.
 #include "models/deepseek41/ops.hpp"
 
 #include "basalt/models/deepseek41/kernels.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstring>
@@ -90,8 +92,8 @@ __global__ void k_argmax(const float* x, int n, int* out, ArgmaxWs* ws) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
         if (better(x[i], i, bv, bi)) bv = x[i], bi = i;
     for (int o = 16; o; o >>= 1) {
-        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        const float ov = w32_shfl_down(0xffffffffu, bv, o);
+        const int oi = w32_shfl_down(0xffffffffu, bi, o);
         if (better(ov, oi, bv, bi)) bv = ov, bi = oi;
     }
     if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = bv, si[threadIdx.x >> 5] = bi;
@@ -101,8 +103,8 @@ __global__ void k_argmax(const float* x, int n, int* out, ArgmaxWs* ws) {
         bv = threadIdx.x < nw ? sv[threadIdx.x] : -INFINITY;
         bi = threadIdx.x < nw ? si[threadIdx.x] : 0x7fffffff;
         for (int o = 16; o; o >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+            const float ov = w32_shfl_down(0xffffffffu, bv, o);
+            const int oi = w32_shfl_down(0xffffffffu, bi, o);
             if (better(ov, oi, bv, bi)) bv = ov, bi = oi;
         }
         if (threadIdx.x == 0) {
@@ -123,8 +125,8 @@ __global__ void k_argmax(const float* x, int n, int* out, ArgmaxWs* ws) {
         if (better(v, i, bv, bi)) bv = v, bi = i;
     }
     for (int o = 16; o; o >>= 1) {
-        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        const float ov = w32_shfl_down(0xffffffffu, bv, o);
+        const int oi = w32_shfl_down(0xffffffffu, bi, o);
         if (better(ov, oi, bv, bi)) bv = ov, bi = oi;
     }
     if (threadIdx.x == 0) *out = bi == 0x7fffffff ? 0 : bi;
@@ -135,12 +137,12 @@ __global__ void k_argmax(const float* x, int n, int* out, ArgmaxWs* ws) {
 size_t argmax_workspace_bytes() { return sizeof(ArgmaxWs); }
 
 void argmax_index(const float* x, int n, int32_t* out, void* ws, void* stream) {
-    k_argmax<<<kArgmaxBlocks, 256, 0, (cudaStream_t) stream>>>(x, n, out, (ArgmaxWs*) ws);
+    k_argmax<<<kArgmaxBlocks, 256, 0, (hipStream_t) stream>>>(x, n, out, (ArgmaxWs*) ws);
 }
 
 void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* add) {
-    k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
+    k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (hipStream_t) stream>>>(rows, w, n_rows, n, out, add);
 }
 
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream) {
@@ -148,37 +150,37 @@ void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void
 }
 
 void copy_words(const void* src, void* dst, int n_words, void* stream) {
-    k_copy_words<<<1, 64, 0, (cudaStream_t) stream>>>((const int*) src, (int*) dst, n_words);
+    k_copy_words<<<1, 64, 0, (hipStream_t) stream>>>((const int*) src, (int*) dst, n_words);
 }
 
 void put_words(const void* src, void* dst, int n_words, void* stream) {
     if (n_words <= kPutWords) {
         PutWords<kPutWords> s{};
         std::memcpy(s.w, src, (size_t) n_words * 4);
-        k_put_words<kPutWords><<<1, kPutWords, 0, (cudaStream_t) stream>>>(s, (int*) dst, n_words);
+        k_put_words<kPutWords><<<1, kPutWords, 0, (hipStream_t) stream>>>(s, (int*) dst, n_words);
         return;
     }
     for (int w0 = 0; w0 < n_words; w0 += kPutWordsWide) {
         const int n = std::min(kPutWordsWide, n_words - w0);
         PutWords<kPutWordsWide> s;
         std::memcpy(s.w, (const int*) src + w0, (size_t) n * 4);
-        k_put_words<kPutWordsWide><<<1, 1024, 0, (cudaStream_t) stream>>>(s, (int*) dst + w0, n);
+        k_put_words<kPutWordsWide><<<1, 1024, 0, (hipStream_t) stream>>>(s, (int*) dst + w0, n);
     }
 }
 
 void copy_rows(const float* src, float* dst, int n, void* stream) {
     const int n4 = n / 4;
-    k_copy_rows<<<(n4 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(src),
+    k_copy_rows<<<(n4 + 255) / 256, 256, 0, (hipStream_t) stream>>>(reinterpret_cast<const float4*>(src),
                                                                       reinterpret_cast<float4*>(dst), n4);
 }
 
 void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,
                            const float* add) {
-    k_wsum_ptrs<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
+    k_wsum_ptrs<<<(n + 255) / 256, 256, 0, (hipStream_t) stream>>>(rows, w, n_rows, n, out, add);
 }
 
 void weighted_sum_rows(const float* rows, const float* w, int n_rows, int n, float* out, void* stream) {
-    k_wsum<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out);
+    k_wsum<<<(n + 255) / 256, 256, 0, (hipStream_t) stream>>>(rows, w, n_rows, n, out);
 }
 
 void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {
@@ -188,7 +190,7 @@ void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, fl
 void add_inplace(float* out, const float* a, int n, void* stream) { add(out, a, out, n, stream); }
 
 void add(const float* a, const float* b, float* out, int n, void* stream) {
-    k_add<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(a, b, out, n);
+    k_add<<<(n + 255) / 256, 256, 0, (hipStream_t) stream>>>(a, b, out, n);
 }
 
 }  // namespace basalt::models::deepseek41

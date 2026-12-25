@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/s_gemv.cu - the S-family GEMV, one thread per output row.
 //
 // Naive per the phase rule: dequantize on the fly, FP32 accumulation inside the row, no shared memory, no
@@ -6,8 +8,8 @@
 // tensor and a 13-way switch inside the inner loop would be the naive-but-wrong kind of naive.
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -288,7 +290,7 @@ __global__ void s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint
     }
     float acc = (((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7))) +
                 (((acc8 + acc9) + (acc10 + acc11)) + ((acc12 + acc13) + (acc14 + acc15)));
-    for (int step = 16; step > 0; step >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, step);
+    for (int step = 16; step > 0; step >>= 1) acc += w32_shfl_down(0xFFFFFFFFu, acc, step);
     if (lane == 0) y[o] = acc;
 }
 
@@ -370,9 +372,9 @@ void s_gemv(const uint16_t* x, const uint8_t* codes, const float* scales, const 
             basalt::log::error("basalt", "s_gemv: unsupported code_bits %d", form.code_bits);
             std::exit(1);
     }
-    const cudaError_t e = cudaDeviceSynchronize();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "s_gemv: %s", cudaGetErrorString(e));
+    const hipError_t e = hipDeviceSynchronize();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "s_gemv: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -471,7 +473,7 @@ __global__ void s_gemv_split_kernel(const uint16_t* __restrict__ x, const uint8_
 
 static void s_gemv_split_impl(const uint16_t* x, const uint8_t* codes, const float* scales,
                                const float* offset, float* y, int64_t n_in, int64_t n_out, const SForm& form,
-                               int threads_per_row, cudaStream_t stream) {
+                               int threads_per_row, hipStream_t stream) {
     if (n_in <= 0 || n_out <= 0) return;
     if (threads_per_row < 1 || (threads_per_row & (threads_per_row - 1)) != 0 || threads_per_row > 1024) {
         basalt::log::error("basalt", "s_gemv_split: threads_per_row must be a power of two in 1..1024, got %d",
@@ -515,16 +517,16 @@ static void s_gemv_split_impl(const uint16_t* x, const uint8_t* codes, const flo
             basalt::log::error("basalt", "s_gemv_split: unsupported code_bits %d", form.code_bits);
             std::exit(1);
     }
-    const cudaError_t e = cudaDeviceSynchronize();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "s_gemv_split: %s", cudaGetErrorString(e));
+    const hipError_t e = hipDeviceSynchronize();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "s_gemv_split: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }
 
 void s_gemv_split(const uint16_t* x, const uint8_t* codes, const float* scales, const float* offset,
                   float* y, int64_t n_in, int64_t n_out, const SForm& form, int threads_per_row) {
-    s_gemv_split_impl(x, codes, scales, offset, y, n_in, n_out, form, threads_per_row, (cudaStream_t) 0);
+    s_gemv_split_impl(x, codes, scales, offset, y, n_in, n_out, form, threads_per_row, (hipStream_t) 0);
 }
 
 // ---- the Q8_K entry points -----------------------------------------------------------------------------
@@ -547,15 +549,15 @@ bool q8k_form_ok(const SForm& form, int64_t n_in, const char* who) {
 }
 
 void finish(const char* who, void* stream) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s launch: %s", who, cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "%s launch: %s", who, hipGetErrorString(e));
         std::exit(1);
     }
     if (stream != nullptr) return;
-    const cudaError_t s = cudaDeviceSynchronize();
-    if (s != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", who, cudaGetErrorString(s));
+    const hipError_t s = hipDeviceSynchronize();
+    if (s != hipSuccess) {
+        basalt::log::error("basalt", "%s: %s", who, hipGetErrorString(s));
         std::exit(1);
     }
 }
@@ -572,11 +574,11 @@ void s_gemv_q8k(const uint8_t* x_q8k, const uint8_t* codes, const float* scales,
     const int ho = form.has_offset ? 1 : 0;
     switch (form.code_bits) {
         case 4:
-            s_gemv_q8k_kernel<4><<<blocks, threads, 0, (cudaStream_t) stream>>>(
+            s_gemv_q8k_kernel<4><<<blocks, threads, 0, (hipStream_t) stream>>>(
                 x_q8k, codes, scales, offset, y, n_in, n_out, form.code_bias, cb, form.group_elems, ho);
             break;
         case 8:
-            s_gemv_q8k_kernel<8><<<blocks, threads, 0, (cudaStream_t) stream>>>(
+            s_gemv_q8k_kernel<8><<<blocks, threads, 0, (hipStream_t) stream>>>(
                 x_q8k, codes, scales, offset, y, n_in, n_out, form.code_bias, cb, form.group_elems, ho);
             break;
         default:
@@ -615,11 +617,11 @@ void s_gemv_q8k_split(const uint8_t* x_q8k, const uint8_t* codes, const float* s
     const int ho = form.has_offset ? 1 : 0;
     switch (form.code_bits) {
         case 4:
-            s_gemv_q8_split_kernel<4, true><<<blocks, threads, 0, (cudaStream_t) stream>>>(
+            s_gemv_q8_split_kernel<4, true><<<blocks, threads, 0, (hipStream_t) stream>>>(
                 x_q8k, codes, scales, offset, y, n_in, n_out, form.code_bias, cb, group_shift, ho);
             break;
         case 8:
-            s_gemv_q8_split_kernel<8, true><<<blocks, threads, 0, (cudaStream_t) stream>>>(
+            s_gemv_q8_split_kernel<8, true><<<blocks, threads, 0, (hipStream_t) stream>>>(
                 x_q8k, codes, scales, offset, y, n_in, n_out, form.code_bias, cb, group_shift, ho);
             break;
         default:
@@ -662,11 +664,11 @@ void s_gemv_q8_0_split(const uint8_t* x_q8_0, const uint8_t* codes, const float*
     const int ho = form.has_offset ? 1 : 0;
     switch (form.code_bits) {
         case 4:
-            s_gemv_q8_split_kernel<4, false><<<blocks, threads, 0, (cudaStream_t) stream>>>(
+            s_gemv_q8_split_kernel<4, false><<<blocks, threads, 0, (hipStream_t) stream>>>(
                 x_q8_0, codes, scales, offset, y, n_in, n_out, form.code_bias, cb, group_shift, ho);
             break;
         case 8:
-            s_gemv_q8_split_kernel<8, false><<<blocks, threads, 0, (cudaStream_t) stream>>>(
+            s_gemv_q8_split_kernel<8, false><<<blocks, threads, 0, (hipStream_t) stream>>>(
                 x_q8_0, codes, scales, offset, y, n_in, n_out, form.code_bias, cb, group_shift, ho);
             break;
         default:

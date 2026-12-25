@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/hy4flash/dfly_real.cpp - the drafter's block pass on the real weights against a reference's outputs: the target's last
 // hidden state, the target's KV rows of layers 25, 29, .. and the expected block (vLLM's forward
 // in fp32). usage: hy4flash_dfly_real DIR DFLY.safetensors DENSE.safetensors
@@ -8,7 +9,7 @@
 #include "models/hy4flash/dfly.hpp"
 #include "models/hy4flash/pack.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -80,7 +81,7 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
     basalt::models::hy4flash::Pack pack;
     std::string err;
     if (!basalt::models::hy4flash::open_pack(pack_path, pack, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
-    cudaFree(nullptr);
+    hipFree(nullptr);
     basalt::core::LoadPlan plan;
     const int fd = basalt::platform::open_fd_utf8(pack_path);
     std::unique_ptr<DflyWeights> w;
@@ -88,7 +89,7 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
     if (!r.ok() || !w) { std::fprintf(stderr, "dfly_plan: %s\n", r.message.c_str()); return 1; }
     basalt::core::Loader loader(8);
     if (!loader.prepare({0}, err) || !loader.run(plan, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     St dfly;
     open_st(dfly_path, dfly, "model.dfly_layers.");
     int bad = 0;
@@ -98,7 +99,7 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
         size_t diff = 0, n = (size_t) s.elems();
         if (s.f32) {
             std::vector<float> got(n);
-            basalt::core::device_copy(got.data(), w->slot(s.name), n * 4, cudaMemcpyDeviceToHost);
+            basalt::core::device_copy(got.data(), w->slot(s.name), n * 4, hipMemcpyDeviceToHost);
             for (size_t i = 0; i < n; ++i) diff += got[i] != bf(((const uint16_t*) raw.data())[i]);
         } else {   // as stored, or a projection as the loader rounds it to Q8_0
             std::vector<uint8_t> want = raw;
@@ -107,7 +108,7 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
                 basalt::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), n, want.data());
             }
             std::vector<uint8_t> got(want.size());
-            basalt::core::device_copy(got.data(), w->slot(s.name), got.size(), cudaMemcpyDeviceToHost);
+            basalt::core::device_copy(got.data(), w->slot(s.name), got.size(), hipMemcpyDeviceToHost);
             for (size_t i = 0; i < got.size(); ++i) diff += got[i] != want[i];
         }
         if (diff) { std::printf("MISMATCH %s: %zu of %zu differ\n", s.name.c_str(), diff, n); ++bad; }
@@ -140,13 +141,13 @@ int main(int argc, char** argv) {
         if (s.f32) {
             std::vector<float> v(raw.size() / 2);
             for (size_t i = 0; i < v.size(); ++i) v[i] = bf(((const uint16_t*) raw.data())[i]);
-            basalt::core::device_copy(w.slot(s.name), v.data(), v.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(w.slot(s.name), v.data(), v.size() * 4, hipMemcpyHostToDevice);
         } else if (s.q8 || s.q4) {
             std::vector<uint8_t> q(s.bytes());
             if (s.q4) basalt::core::quantize_bf16_q4_0((const uint16_t*) raw.data(), s.elems(), q.data());
             else basalt::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), s.elems(), q.data());
-            basalt::core::device_copy(w.slot(s.name), q.data(), q.size(), cudaMemcpyHostToDevice);
-        } else basalt::core::device_copy(w.slot(s.name), raw.data(), raw.size(), cudaMemcpyHostToDevice);
+            basalt::core::device_copy(w.slot(s.name), q.data(), q.size(), hipMemcpyHostToDevice);
+        } else basalt::core::device_copy(w.slot(s.name), raw.data(), raw.size(), hipMemcpyHostToDevice);
     }
     const DflyTensor& hw = dense.t.at("lm_head.weight");
     void* head = nullptr;   // the head as the engine loads it: BF16 rounded to Q8_0
@@ -154,8 +155,8 @@ int main(int argc, char** argv) {
         const std::vector<uint8_t> raw = read_at(dense_path, hw.offset, hw.bytes);
         std::vector<uint8_t> q(raw.size() / 2 / 32 * 34);
         basalt::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), raw.size() / 2, q.data());
-        cudaMalloc(&head, q.size());
-        basalt::core::device_copy(head, q.data(), q.size(), cudaMemcpyHostToDevice);
+        hipMalloc(&head, q.size());
+        basalt::core::device_copy(head, q.data(), q.size(), hipMemcpyHostToDevice);
     }
     w.head_q8 = head;
     if (!w.pack_screen(nullptr, err)) { std::printf("%s\n", err.c_str()); return 1; }
@@ -176,8 +177,8 @@ int main(int argc, char** argv) {
     }
 
     float* dhid = nullptr;
-    cudaMalloc(&dhid, (size_t) E * 4);
-    basalt::core::device_copy(dhid, hidb.data(), (size_t) E * 4, cudaMemcpyHostToDevice);
+    hipMalloc(&dhid, (size_t) E * 4);
+    basalt::core::device_copy(dhid, hidb.data(), (size_t) E * 4, hipMemcpyHostToDevice);
     auto tap = DflyTap::create(d, 2056, err);
     tap->begin_window(T - 1);
     tap->hidden(0, dhid, nullptr);
@@ -186,8 +187,8 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 5; ++i) {
         const std::vector<uint8_t> b = slurp(dir + "/kv" + std::to_string(i) + ".u16");
         uint16_t* p = nullptr;
-        cudaMalloc(&p, b.size());
-        basalt::core::device_copy(p, b.data(), b.size(), cudaMemcpyHostToDevice);
+        hipMalloc(&p, b.size());
+        basalt::core::device_copy(p, b.data(), b.size(), hipMemcpyHostToDevice);
         dkv.push_back(p);
     }
     DflyRunner::Env env;
@@ -201,8 +202,8 @@ int main(int argc, char** argv) {
     if (!run) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     std::vector<const void*> caches(dkv.begin(), dkv.end());
     int bad = 0;
-    cudaStream_t st = nullptr;
-    if (argc > 4 && std::string(argv[4]) == "stream") cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);   // as the session's
+    hipStream_t st = nullptr;
+    if (argc > 4 && std::string(argv[4]) == "stream") hipStreamCreateWithFlags(&st, hipStreamNonBlocking);   // as the session's
     for (int rep = 0; rep < 3; ++rep) {
         const auto t0 = std::chrono::steady_clock::now();
         if (!run->begin(anchor, T, n, *tap, 0, caches.data(), st, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }

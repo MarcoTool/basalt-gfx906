@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "gpu.hpp"
 
 #include "basalt/core/card_link.hpp"
@@ -10,7 +11,7 @@
 #include "basalt/program/options.hpp"
 
 #include <cstdio>
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 #include <string>
 
 namespace basalt::program::cli {
@@ -46,7 +47,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     if (!choice.warning.empty()) basalt::log::warn("basalt", "%s", choice.warning.c_str());
     bp::apply_gpus(visible, choice.cards);
     int seen = 0;
-    if (cudaGetDeviceCount(&seen) != cudaSuccess || seen < (int) choice.cards.size()) {
+    if (hipGetDeviceCount(&seen) != hipSuccess || seen < (int) choice.cards.size()) {
         basalt::log::error("basalt", "gpu %s: CUDA sees %d of the %zu GPUs chosen", o.gpu.empty() ? "0" : o.gpu.c_str(),
                            seen, choice.cards.size());
         return 2;
@@ -70,8 +71,8 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         chosen_cards.push_back(c.info);
     }
     int drv = 0, rt = 0;
-    (void) cudaDriverGetVersion(&drv);
-    (void) cudaRuntimeGetVersion(&rt);
+    (void) hipDriverGetVersion(&drv);
+    (void) hipRuntimeGetVersion(&rt);
     basalt::log::info("basalt", "system: %s, CUDA driver %d.%d / runtime %d.%d",
                       basalt::platform::host_os_name().c_str(),
                       drv / 1000, (drv % 1000) / 10, rt / 1000, (rt % 1000) / 10);
@@ -80,22 +81,22 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     // and the reserve the planner keeps clear of that report.
     for (size_t d = 0; d < gc.cards.size(); ++d) {
         int integrated = 0;
-        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, (int) d) != cudaSuccess || integrated == 0) {
-            (void) cudaGetLastError();
+        if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, (int) d) != hipSuccess || integrated == 0) {
+            (void) hipGetLastError();
             continue;
         }
         int prev = 0;
-        (void) cudaGetDevice(&prev);
+        (void) hipGetDevice(&prev);
         size_t free_b = 0, total_b = 0;
-        const bool read = cudaSetDevice((int) d) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
-        const std::string why = read ? "" : cudaGetErrorString(cudaGetLastError());
-        (void) cudaSetDevice(prev);
+        const bool read = hipSetDevice((int) d) == hipSuccess && hipMemGetInfo(&free_b, &total_b) == hipSuccess;
+        const std::string why = read ? "" : hipGetErrorString(hipGetLastError());
+        (void) hipSetDevice(prev);
         if (!read) {
             basalt::log::warn("basalt", "gpu %zu is an integrated GPU and its memory is not readable: %s", d,
                               why.c_str());
             continue;
         }
-        basalt::log::info("basalt", "gpu %zu is integrated: cudaMemGetInfo %llu MiB free of %llu MiB; host RAM %llu MiB available "
+        basalt::log::info("basalt", "gpu %zu is integrated: hipMemGetInfo %llu MiB free of %llu MiB; host RAM %llu MiB available "
                                     "of %llu MiB; --vram-reserve-mib %s",
                           d, (unsigned long long) (free_b >> 20), (unsigned long long) (total_b >> 20),
                           (unsigned long long) (basalt::platform::available_memory() >> 20),
@@ -114,24 +115,24 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     const size_t stack_bytes = adapter != nullptr ? adapter->kernel_stack_limit_bytes() : 0;
     bool stack_set = stack_bytes != 0;
     int prev = 0;
-    const bool have_prev = cudaGetDevice(&prev) == cudaSuccess;
-    if (!have_prev) (void) cudaGetLastError();
+    const bool have_prev = hipGetDevice(&prev) == hipSuccess;
+    if (!have_prev) (void) hipGetLastError();
     for (const auto& c : gc.cards) {
-        if (cudaSetDevice(c.device) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (hipSetDevice(c.device) != hipSuccess) {
+            (void) hipGetLastError();
             stack_set = false;
             continue;
         }
         (void) basalt::kernels::wait_abort_try_init();
         if (!stack_bytes) continue;
-        if (const cudaError_t e = cudaDeviceSetLimit(cudaLimitStackSize, stack_bytes); e != cudaSuccess) {
+        if (const hipError_t e = hipDeviceSetLimit(hipLimitStackSize, stack_bytes); e != hipSuccess) {
             stack_set = false;
             basalt::log::warn("basalt", "gpu %d: stack limit %zu bytes refused: %s", c.device, stack_bytes,
-                              cudaGetErrorString(e));
-            (void) cudaGetLastError();
+                              hipGetErrorString(e));
+            (void) hipGetLastError();
         }
     }
-    if (have_prev) (void) cudaSetDevice(prev);
+    if (have_prev) (void) hipSetDevice(prev);
     if (stack_set) basalt::log::info("basalt", "gpu stack limit: %zu bytes a thread", stack_bytes);
     return std::nullopt;
 }

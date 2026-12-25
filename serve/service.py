@@ -1520,6 +1520,24 @@ class Service:
                 self.ensure_loaded()
         if videos:
             self._video_state_check()
+        if not videos and getattr(self.vision, "lazy", False):
+            # lazy pictures (BASALT_VISION_STORE): the engine gets a manifest; stored pictures are named, not read
+            try:
+                with self.fifo:
+                    if getattr(self.vision, "in_engine", False) or self._vision_down():
+                        self.ensure_loaded()
+                    started = time.monotonic()
+                    self.embeddings.path, results = self.vision.encode_lazy(images, image_access)
+                    ms = (time.monotonic() - started) * 1000
+            except ImageRefused as e:
+                print(f"[server] error: {e.log_line}", flush=True)
+                raise
+            except ValueError as e:
+                print(f"[server] error: {e}", flush=True)
+                raise
+            print(f"[server] images={len(images)} videos=0 image_tokens={sum(results)} "
+                  f"vision_mode={self.vision.mode} media_ms={ms:.1f} lazy=1", flush=True)
+            return results
         try:                                            # before the fifo: a slow source must not hold the turn
             read = iter(self.vision.read(images, image_access)) if images else iter(())
             datas, video_bytes = [], 0

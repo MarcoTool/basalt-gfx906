@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/glm5next/kernels/kda.cu - see kda.hpp: the recurrent KDA step (gated delta rule, per-channel decay).
 //
 // One block per head, one thread per value channel (one state row). The head's q, k and the decay factor live in
@@ -8,7 +9,7 @@
 // model's is 128 too), and the head's row-owning threads are the first dv of it.
 #include "models/glm5next/kernels/kda.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <type_traits>
 
@@ -133,7 +134,7 @@ __global__ void __launch_bounds__(kScanRows<DK>) kda_scan_kernel(float* __restri
 }  // namespace
 
 bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
-              cudaStream_t stream, float* first) {
+              hipStream_t stream, float* first) {
     if (rows <= 0 || n_heads <= 0 || dv != dk) return false;
     const auto go = [&](auto tag) {
         constexpr int DK = decltype(tag)::value, RB = kScanRows<DK>;
@@ -150,7 +151,7 @@ bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_hea
 }
 
 void kda_step(const float* state, const float* q, const float* k, const float* v, const float* g, const float* beta,
-              float* out, int n_heads, int dk, int dv, cudaStream_t stream) {
+              float* out, int n_heads, int dk, int dv, hipStream_t stream) {
     if (n_heads <= 0 || dk <= 0 || dk > kMaxDk || dv <= 0) return;
     const int threads = ((dv + 31) / 32) * 32;
     kda_step_kernel<<<n_heads, threads, 0, stream>>>(const_cast<float*>(state), q, k, v, g, beta, out, dk, dv);

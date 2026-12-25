@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/dec_moe_host.cuh - the decode MoE tail's launchers, on dec_moe.cuh and dec_moe_kernels.cuh (one TU: dec_moe.cu).
 #pragma once
 
@@ -11,7 +12,7 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
         std::exit(1);
     }
     const dim3 grid((unsigned) dec_moe_route_blocks(a.n_tok, a.n_embd));
-    dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    dm_route_kernel<<<grid, kDmThreads, 0, (hipStream_t) stream>>>(a);
     check("dec_moe_route");
 }
 
@@ -48,7 +49,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
                      a.n_expert);
         std::exit(1);
     }
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     const size_t f = (size_t) cap * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
     float* gate = (float*) scratch;
     float* up = (float*) ((uint8_t*) scratch + fa);
@@ -101,7 +102,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
 
 void dec_moe_wait(const DmPlan* plan, const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m,
                   uint32_t ring, void* stream, unsigned long long* stats, int layer, bool trigger, bool skip_peer) {
-    launch_pdl(dm_wait_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, plan, peer_done_m, host_flag_m, ring, stats, layer,
+    launch_pdl(dm_wait_kernel, dim3(1), dim3(1), 0, (hipStream_t) stream, plan, peer_done_m, host_flag_m, ring, stats, layer,
                (trigger ? 1 : 0) | (skip_peer ? 2 : 0));
     check("dec_moe_wait");
 }
@@ -128,7 +129,7 @@ void dec_moe_mix_publish(const void* xq, const float* x, int n_tok, int n_embd, 
     const int n16 = n_tok * (n_embd / 32) * (int) sizeof(block_q8_1) / 16;
     const int x16 = work ? n_tok * n_embd / 4 : 0;
     const uint32_t word = ring | (uint32_t) n_tok << 16 | (work ? 1u << 30 : 0u);
-    dm_mix_publish_kernel<<<1, 256, 0, (cudaStream_t) stream>>>((const uint4*) xq, n16, (const uint4*) x, x16, (uint4*) xq_m,
+    dm_mix_publish_kernel<<<1, 256, 0, (hipStream_t) stream>>>((const uint4*) xq, n16, (const uint4*) x, x16, (uint4*) xq_m,
                                                                 (uint4*) x_m, seq_m, word);
     check("dec_moe_mix_publish");
 }
@@ -143,12 +144,12 @@ __global__ void dm_mix_combine_kernel(const volatile uint32_t* done_m, uint32_t 
 
 void dec_moe_mix_combine(const volatile uint32_t* done_m, uint32_t ring, const float* part_m, float* out, int count,
                          void* stream) {
-    dm_mix_combine_kernel<<<(count + 255) / 256, 256, 0, (cudaStream_t) stream>>>(done_m, ring, part_m, out, count);
+    dm_mix_combine_kernel<<<(count + 255) / 256, 256, 0, (hipStream_t) stream>>>(done_m, ring, part_m, out, count);
     check("dec_moe_mix_combine");
 }
 
 void dec_moe_mix_wait(const volatile uint32_t* done_m, uint32_t ring, void* stream) {
-    dm_mix_wait_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(done_m, ring);
+    dm_mix_wait_kernel<<<1, 1, 0, (hipStream_t) stream>>>(done_m, ring);
     check("dec_moe_mix_wait");
 }
 
@@ -295,10 +296,10 @@ static const void* dm_peer_fn(bool q2, bool mix = false) {
 
 int dec_moe_peer_blocks(bool q2) {
     int dev = 0, sms = 0, coop = 0, per = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_peer_fn(q2), kDmThreads, 0) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipGetDevice(&dev) != hipSuccess || hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
+        hipDeviceGetAttribute(&coop, hipDeviceAttributeCooperativeLaunch, dev) != hipSuccess ||
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_peer_fn(q2), kDmThreads, 0) != hipSuccess) {
+        hipGetLastError();
         return 0;
     }
     if (!coop || per <= 0) return 0;
@@ -309,11 +310,11 @@ bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2)
     DmPeerArgs args = a;
     args.gu2 = 1;
     void* params[] = {&args};
-    const cudaError_t e = cudaLaunchCooperativeKernel(dm_peer_fn(q2, a.mixl != nullptr),
+    const hipError_t e = hipLaunchCooperativeKernel(reinterpret_cast<const void*>(dm_peer_fn(q2, a.mixl != nullptr)),
                                                       dim3((unsigned) blocks),
-                                                      dim3(kDmThreads), params, 0, (cudaStream_t) stream);
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "dec_moe_peer_launch: %s", cudaGetErrorString(e));
+                                                      dim3(kDmThreads), params, 0, (hipStream_t) stream);
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "dec_moe_peer_launch: %s", hipGetErrorString(e));
         return false;
     }
     return true;
@@ -330,10 +331,10 @@ __global__ void dm_zero_words_kernel(unsigned int* p, int n) {
 bool dec_moe_table_put(const DmTablePut& a, void* stream) {
     if (a.n <= 0) return true;
     void* params[] = {(void*) &a};
-    const cudaError_t e = cudaLaunchKernel((const void*) dm_table_put_kernel, dim3(1), dim3(128), params, 0,
-                                           (cudaStream_t) stream);
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "dec_moe_table_put: %s", cudaGetErrorString(e));
+    const hipError_t e = hipLaunchKernel(reinterpret_cast<const void*>((const void*) dm_table_put_kernel), dim3(1), dim3(128), params, 0,
+                                           (hipStream_t) stream);
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "dec_moe_table_put: %s", hipGetErrorString(e));
         return false;
     }
     return true;
@@ -345,12 +346,12 @@ bool dec_moe_table_load(void* stream) {
     int n = 0;
     void* pa[] = {(void*) &a};
     void* pz[] = {(void*) &p, (void*) &n};
-    const cudaError_t e = cudaLaunchKernel((const void*) dm_table_put_kernel, dim3(1), dim3(128), pa, 0,
-                                           (cudaStream_t) stream);
-    const cudaError_t f = e != cudaSuccess ? e : cudaLaunchKernel((const void*) dm_zero_words_kernel, dim3(1), dim3(256),
-                                                                    pz, 0, (cudaStream_t) stream);
-    if (f != cudaSuccess) {
-        basalt::log::error("basalt", "dec_moe_table_load: %s", cudaGetErrorString(f));
+    const hipError_t e = hipLaunchKernel(reinterpret_cast<const void*>((const void*) dm_table_put_kernel), dim3(1), dim3(128), pa, 0,
+                                           (hipStream_t) stream);
+    const hipError_t f = e != hipSuccess ? e : hipLaunchKernel(reinterpret_cast<const void*>((const void*) dm_zero_words_kernel), dim3(1), dim3(256),
+                                                                    pz, 0, (hipStream_t) stream);
+    if (f != hipSuccess) {
+        basalt::log::error("basalt", "dec_moe_table_load: %s", hipGetErrorString(f));
         return false;
     }
     return true;
@@ -360,10 +361,10 @@ bool dec_moe_zero_words(unsigned int* p, int n, void* stream) {
     if (n <= 0) return true;
     if (n > 256) return false;
     void* params[] = {(void*) &p, (void*) &n};
-    const cudaError_t e = cudaLaunchKernel((const void*) dm_zero_words_kernel, dim3(1), dim3(256), params, 0,
-                                           (cudaStream_t) stream);
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "dec_moe_zero_words: %s", cudaGetErrorString(e));
+    const hipError_t e = hipLaunchKernel(reinterpret_cast<const void*>((const void*) dm_zero_words_kernel), dim3(1), dim3(256), params, 0,
+                                           (hipStream_t) stream);
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "dec_moe_zero_words: %s", hipGetErrorString(e));
         return false;
     }
     return true;
@@ -383,7 +384,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
     float* up = gate + (size_t) kDmCap * L.n_ff;
     int blocks = 0;
     if (kind >= 2) {   // NR = kind - 1 rows a warp for gate/up, then native_expert_grouped's SwiGLU and down launches
-        cudaStream_t s = (cudaStream_t) stream;
+        hipStream_t s = (hipStream_t) stream;
         const int NR = kind - 1;
         const dim3 ggu((unsigned) ((2 * L.n_ff) / (GU_ROWS * NR)), (unsigned) cap);
         const auto* X = (const block_q8_1*) xq;
@@ -447,9 +448,9 @@ void dec_moe_peer_math_test(const NativeExpertLayout& L, const unsigned long lon
     float* up = gate + (size_t) kDmCap * L.n_ff;
     unsigned int* sync = (unsigned int*) (up + (size_t) kDmCap * L.n_ff);   // zeroed by the caller, left zeroed
     int dev = 0, sms = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    dm_test_kernel<<<(unsigned) sms, kDmThreads, 0, (cudaStream_t) stream>>>(L, grp_ptr, start, n_groups, tok, dst,
+    hipGetDevice(&dev);
+    hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
+    dm_test_kernel<<<(unsigned) sms, kDmThreads, 0, (hipStream_t) stream>>>(L, grp_ptr, start, n_groups, tok, dst,
                                                                               (const block_q8_1*) xq, gate, up, out, sync,
                                                                               gu2);
     check("dec_moe_peer_math_test");

@@ -11,7 +11,7 @@
 
 #include "basalt/models/gemma4/kernels.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <string>
@@ -35,7 +35,7 @@ public:
     /// Before a call's chunks (or picture), with experts: the experts' tables as the tier places them, the ones off the
     /// card in a staging that each layer's RAM experts are copied into while the layer before the one before it runs; `end`
     /// gives the staging back.
-    bool begin(cudaStream_t st, std::string& err);
+    bool begin(hipStream_t st, std::string& err);
     void end();
     /// The device bytes init takes for a model of geometry `g`, MLP width `n_ff_pad` (NVFP4 or FP8), `context` positions and
     /// caches of `kv`; `mxfp8`: some layer's experts are MXFP8 (their buffers are carved too).
@@ -44,18 +44,18 @@ public:
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight.
-    void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, hipStream_t st, bool paced = false);
     /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
-    cudaStream_t beside_stream() const { return beside_; }
+    hipStream_t beside_stream() const { return beside_; }
     /// One picture: its `rows` (at most kChunk) embedding rows (host [rows][n_embd]) at positions pos0.., as chunk() reads
     /// tokens but the rows as they are and the window layers' attention both ways among them.
-    void picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st);
+    void picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, hipStream_t st);
 
 private:
     // positions pos0.. (and the tokens, when given) to the card
-    void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    void stage(const int32_t* tokens, int rows, int64_t pos0, hipStream_t st);
     // the layers over the chunk's rows in x_, the positions staged
-    void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, hipStream_t st, bool paced = false);
     struct Carve;
     void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
     // layer l's RAM experts into staging buffer l % 2, once the layer that read it last is done
@@ -64,7 +64,7 @@ private:
     const Gemma4Model* m_ = nullptr;
     void* base_ = nullptr;
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
-    cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
+    hipEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr, *xn_ = nullptr;   // [C][E]
     float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *qp_ = nullptr, *att_ = nullptr;
@@ -96,10 +96,10 @@ private:
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;                        // experts a buffer holds
     bool began_ = false;                     // begin ran (end gives the copies beside the homes back)
-    cudaStream_t copy_ = nullptr;
-    cudaEvent_t copied_[2] = {}, done_[2] = {};
-    cudaEvent_t pace_[2] = {};           // a paced chunk's last two slices
-    cudaStream_t beside_ = nullptr;
+    hipStream_t copy_ = nullptr;
+    hipEvent_t copied_[2] = {}, done_[2] = {};
+    hipEvent_t pace_[2] = {};           // a paced chunk's last two slices
+    hipStream_t beside_ = nullptr;
 };
 
 }  // namespace basalt::models::gemma4

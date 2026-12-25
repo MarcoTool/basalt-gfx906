@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/models/inkling2/kernels.hpp - the Inkling 2 kernels: the block-residual mixes, the loop controllers'
 // glue, the attention's short convolutions, clips and caches, attention with a per-query relative bias and sink, the
 // post-sublayer convolutions, the experts' plan and sum, and the logit softcap; and the decode window's fused forms of
@@ -22,7 +23,7 @@ constexpr int kKvHeads = 8;         ///< key/value heads
 constexpr int kHeadDim = 128;
 constexpr int kKvInt8RowBytes = (kHeadDim + 4 + 15) & ~15;   ///< INT8 values and two fp16 scales, zero-padded to 16 bytes
 constexpr int kKvNvfp4RowBytes = (kHeadDim / 2 + kHeadDim / 16 + 15) & ~15;   ///< E2M1 codes and eight E4M3 scales, zero-padded to 16 bytes
-#ifdef __CUDACC__
+#ifdef __HIPCC__
 __host__ __device__
 #endif
 constexpr int kv_cache_row_bytes(bool fp8, bool int8, bool nvfp4 = false) {
@@ -87,7 +88,7 @@ struct Segments {
     int max_seg_rows = 0;
     SegCaches c[basalt::kernels::kWindowSegsMax];
 };
-#if defined(__CUDACC__)
+#if defined(__HIPCC__)
 __host__ __device__
 #endif
 inline const basalt::kernels::WindowSegs& seg_table(const Segments& s) {

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 #pragma once
 // src/kernels/cuda/expert_tma.cuh - expert_tile.cuh's NVFP4 products on a producer/consumer pipeline: the same work items
 // (ROWS weight rows x one tile of up to TT entries of one expert over the whole K) and the same arithmetic, so an entry's
@@ -43,23 +45,20 @@ struct TmaCfg {
 namespace tma {
 
 __device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(n) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) {
-    asm volatile("{\n.reg .pred done;\nwait_%=:\n"
-                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
-                 "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n" ::"r"(smem_u32(b)), "r"(phase), "r"(0x989680u)
-                 : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void bar_arrive(uint64_t* b) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(b)) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 // the barrier's arrival once every cp.async this thread issued has landed (counted in the barrier's arrivals)
 __device__ __forceinline__ void cp_arrive(uint64_t* b) {
-    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_u32(b)) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 // a stage's generic-proxy reads ordered before its async-proxy refill
-__device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+__device__ __forceinline__ void fence_reads() { __builtin_trap(); /* HIP port: NVIDIA inline asm removed */ }
 
 /// One consumer warp's products of one item: acc over the item's KC stages (from stage s), freeing each stage.
 /// GU: smem rows [0, ROWS / 2) are gate rows, the rest the same up rows; A rows g and g + 8 are gate and up row 8 w + g.
@@ -115,7 +114,7 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
             }
         }
         fence_reads();
-        __syncwarp();
+        w32_syncwarp();
         if (lane == 0) bar_arrive(empty + s);
         if (++s == C::NS) { s = 0; ph ^= 1u; }
     }
@@ -131,9 +130,9 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
                                             int& s, uint32_t& ph, int* t3, F&& before_act) {
     const int lane = threadIdx.x & 31, pw = (int) (threadIdx.x >> 5) - C::CW;
     find_tile<C::TT>(P, tile, t3);
-    __syncwarp();
+    w32_syncwarp();
     const int gi = t3[0], e0 = t3[1], n = t3[2];
-    __syncwarp();
+    w32_syncwarp();
     if (gi < 0) {   // past the call's tiles: the end mark, a header of group -1 for the consumers
         bar_wait(empty + s, ph ^ 1u);
         if (pw == 0 && lane == 0) {
@@ -264,7 +263,7 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
             bar_init(full + s, 32 * C::PW + 1);   // the producer lanes' copies and the header
             bar_init(empty + s, C::CW);
         }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     }
 }
 

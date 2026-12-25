@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/hy4flash/kernels/ops.cu - the sigmoid gate, small products, the stream fill and the Engram apply of
 // Hy4-flash.
 #include "basalt/kernels/dp4a.hpp"
@@ -5,8 +7,8 @@
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstring>
@@ -19,7 +21,7 @@ namespace bk = basalt::kernels;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
@@ -72,7 +74,7 @@ __global__ void gated_q8_planes_vec4_kernel(const float* __restrict__ g, const f
     const unsigned mask = 0xffu << (sub * 8);
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(mask, amax, o));
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, w32_shfl_xor(mask, amax, o));
     const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
     char4 q{(signed char) __float2int_rn(v.x * id), (signed char) __float2int_rn(v.y * id),
             (signed char) __float2int_rn(v.z * id), (signed char) __float2int_rn(v.w * id)};
@@ -260,7 +262,7 @@ engram_norm_e4m3_kernel(const uint8_t* __restrict__ raw, const float* __restrict
     const int t = pair / n_cols, c = pair - t * n_cols;
     const uint8_t* src = raw + (size_t) pair * W;
     for (int d = lane; d < W; d += 32) sbuf[warp][d] = lut[src[d]];
-    __syncwarp();
+    w32_syncwarp();
     float r = 0.f;
     if (lane == 0) {
         float ss = 0.f;
@@ -270,7 +272,7 @@ engram_norm_e4m3_kernel(const uint8_t* __restrict__ raw, const float* __restrict
         }
         r = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, (float) W), 1.1920929e-07f)));
     }
-    r = __shfl_sync(0xffffffffu, r, 0);
+    r = w32_shfl(0xffffffffu, r, 0);
     const float valid = valid_rows[t];
     const float* nr = norm_w + (size_t) c * W;
     float* dst = out + (size_t) pair * W;
@@ -319,8 +321,8 @@ __global__ void engram_kernel(const float* __restrict__ kv, const float* __restr
 
 void mul_sigmoid(const float* g, float* x, int n, void* stream) {
     if (n <= 0) return;
-    bk::launch_pdl(mul_sigmoid_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, g, x, n);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    bk::launch_pdl(mul_sigmoid_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (hipStream_t) stream, g, x, n);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void mul_sigmoid_q8_planes(const float* g, const float* x, int rows, int cols, void* act, void* stream) {
@@ -330,9 +332,9 @@ void mul_sigmoid_q8_planes(const float* g, const float* x, int rows, int cols, v
     const int64_t nblocks = (int64_t) rows * (cols >> 5);
     const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
     const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
-    gated_q8_planes_vec4_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(
+    gated_q8_planes_vec4_kernel<false><<<grid, 256, 0, (hipStream_t) stream>>>(
         g, x, rows, cols, sc_ld, static_cast<int8_t*>(act), basalt::prefill::q8::act_scales(act, rows, cols));
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void swiglu_q8_planes(const float* g, const float* u, int rows, int cols, void* act, void* stream) {
@@ -342,16 +344,16 @@ void swiglu_q8_planes(const float* g, const float* u, int rows, int cols, void* 
     const int64_t nblocks = (int64_t) rows * (cols >> 5);
     const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
     const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
-    gated_q8_planes_vec4_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
+    gated_q8_planes_vec4_kernel<true><<<grid, 256, 0, (hipStream_t) stream>>>(
         g, u, rows, cols, sc_ld, static_cast<int8_t*>(act), basalt::prefill::q8::act_scales(act, rows, cols));
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void f32_gemm_rows(const float* x, const float* w, int rows, int cols, float scale, int n_tok, float* y, void* stream) {
     if (cols % 4) throw std::invalid_argument("f32_gemm_rows: cols");
     if (rows <= 0 || n_tok <= 0) return;
-    rows_gemv_kernel<<<dim3((rows + 7) / 8, n_tok), 256, 0, (cudaStream_t) stream>>>(x, w, rows, cols, scale, y);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    rows_gemv_kernel<<<dim3((rows + 7) / 8, n_tok), 256, 0, (hipStream_t) stream>>>(x, w, rows, cols, scale, y);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 __global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out, int n) {
@@ -384,7 +386,7 @@ __global__ void __launch_bounds__(512) add_norm_hc_post_kernel(const float* __re
 #pragma unroll
     for (int j = 0; j < kPer; ++j) ss = fmaf(f[j], f[j], ss);
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);   // block_sum of rms_norm_rows
+    for (int o = 16; o > 0; o >>= 1) ss += w32_shfl_xor(0xffffffffu, ss, o);   // block_sum of rms_norm_rows
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
     __syncthreads();
     ss = 0.0f;
@@ -425,7 +427,7 @@ void add_norm_hc_post(const float* a, const float* b, const float* w, float eps,
     // a decode window's few rows spread over 4 blocks each (one round of loads a thread, on 4x the SMs); a prompt chunk's rows
     // fill the card already, so a block takes a whole row and the norm is read once a row
     const unsigned slices = n_tokens <= 8 ? 4 : 1;
-    bk::launch_pdl(add_norm_hc_post_kernel<3072>, dim3((unsigned) n_tokens, slices), dim3(512), 0, (cudaStream_t) stream,
+    bk::launch_pdl(add_norm_hc_post_kernel<3072>, dim3((unsigned) n_tokens, slices), dim3(512), 0, (hipStream_t) stream,
                    a, b, w, eps, x, coef, coef_stride, out);
 }
 
@@ -444,19 +446,19 @@ __global__ void swa_meta_kernel(const int32_t* __restrict__ pos0, int R, int win
 void swa_meta(const int32_t* pos0, int R, int window, int arows, int32_t* meta, void* stream) {
     if (R < 0 || R > arows || window <= 0) throw std::invalid_argument("swa_meta: invalid bounds");
     if (R == 0) return;
-    swa_meta_kernel<<<(unsigned) ((R + 31) / 32), 32, 0, (cudaStream_t) stream>>>(pos0, R, window, arows, meta);
+    swa_meta_kernel<<<(unsigned) ((R + 31) / 32), 32, 0, (hipStream_t) stream>>>(pos0, R, window, arows, meta);
 }
 
 void add_vectors(const float* a, const float* b, float* out, int n, void* stream) {
     if (n <= 0) return;
-    bk::launch_pdl(add_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, a, b, out, n);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    bk::launch_pdl(add_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (hipStream_t) stream, a, b, out, n);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void weighted_sum_window(const float* const* rows, const float* w, int n_tok, int K, int n, float* out, void* stream) {
     if (n_tok <= 0 || n <= 0) return;
-    wsum_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, w, K, n, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    wsum_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (hipStream_t) stream>>>(rows, w, K, n, out);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void put_words(const void* src, void* dst, int n_words, void* stream) {
@@ -464,54 +466,54 @@ void put_words(const void* src, void* dst, int n_words, void* stream) {
     if (n_words <= kPutWords) {
         PutWords<kPutWords> s;
         std::memcpy(s.w, src, (size_t) n_words * 4);
-        put_words_kernel<kPutWords><<<1, 256, 0, (cudaStream_t) stream>>>(s, (int*) dst, n_words);
+        put_words_kernel<kPutWords><<<1, 256, 0, (hipStream_t) stream>>>(s, (int*) dst, n_words);
         return;
     }
     for (int w0 = 0; w0 < n_words; w0 += kPutWordsWide) {   // a batch window's plan: launches of the wide parameter block
         const int n = std::min(kPutWordsWide, n_words - w0);
         PutWords<kPutWordsWide> s;
         std::memcpy(s.w, (const int*) src + w0, (size_t) n * 4);
-        put_words_kernel<kPutWordsWide><<<1, 1024, 0, (cudaStream_t) stream>>>(s, (int*) dst + w0, n);
+        put_words_kernel<kPutWordsWide><<<1, 1024, 0, (hipStream_t) stream>>>(s, (int*) dst + w0, n);
     }
 }
 
 void wait_word_mark(const uint32_t* word, uint32_t value, uint32_t* mark, void* stream) {
-    wait_word_mark_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value, mark);
+    wait_word_mark_kernel<<<1, 1, 0, (hipStream_t) stream>>>(word, value, mark);
 }
 
 void l2_read_ahead(const L2Ranges& r, uint32_t* mark, uint32_t value, void* stream) {
     if (r.n[0] == 0) return;
-    l2_read_ahead_kernel<<<kReadAheadBlocks, 32, 0, (cudaStream_t) stream>>>(r, mark, value);
+    l2_read_ahead_kernel<<<kReadAheadBlocks, 32, 0, (hipStream_t) stream>>>(r, mark, value);
 }
 
 void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, float limit, void* stream, const ExpertTails* tails) {
     if (rows <= 0) return;
     const unsigned blocks = (unsigned) ((rows * n_ff + 255) / 256);
-    if (tails && tails->n > 0) swiglu_split_kernel<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, limit, *tails);
-    else swiglu_split_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, limit, ExpertTails{});
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (tails && tails->n > 0) swiglu_split_kernel<true><<<blocks, 256, 0, (hipStream_t) stream>>>(gu, h, rows, n_ff, limit, *tails);
+    else swiglu_split_kernel<false><<<blocks, 256, 0, (hipStream_t) stream>>>(gu, h, rows, n_ff, limit, ExpertTails{});
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tok, int K, int n, float* out, void* stream) {
     if (n_tok <= 0 || n <= 0) return;
-    wsum_tokens_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, map, w, K, n, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    wsum_tokens_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (hipStream_t) stream>>>(rows, map, w, K, n, out);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void weighted_sum_tokens_f16(const uint16_t* rows, const float* w, int n_tok, int K, int n, float* out, void* stream) {
     if (n_tok <= 0 || n <= 0) return;
     if ((n & 7) == 0 && K <= 32 && n / 8 <= 1024 && (((uintptr_t) rows | (uintptr_t) out) & 15u) == 0) {
-        wsum_tokens_f16_vec8_kernel<<<(unsigned) n_tok, (unsigned) (n / 8), 0, (cudaStream_t) stream>>>(rows, w, K, n / 8, out);
+        wsum_tokens_f16_vec8_kernel<<<(unsigned) n_tok, (unsigned) (n / 8), 0, (hipStream_t) stream>>>(rows, w, K, n / 8, out);
     } else {
-        wsum_tokens_f16_scalar_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, w, K, n, out);
+        wsum_tokens_f16_scalar_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (hipStream_t) stream>>>(rows, w, K, n, out);
     }
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void fill_streams(const float* e, int n, int n_tok, float* x, void* stream) {
     if (n_tok <= 0 || n <= 0) return;
-    fill_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(e, n, x);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    fill_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (hipStream_t) stream>>>(e, n, x);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void engram_norm_e4m3(const uint8_t* raw, const float* norm_w, const float* valid, int n_tok, int n_cols, int W,
@@ -520,15 +522,15 @@ void engram_norm_e4m3(const uint8_t* raw, const float* norm_w, const float* vali
     const int pairs = n_tok * n_cols;
     if (pairs <= 0) return;
     const int blocks = (pairs + kEngramNormWarps - 1) / kEngramNormWarps;
-    engram_norm_e4m3_kernel<<<blocks, kEngramNormWarps * 32, 0, (cudaStream_t) stream>>>(raw, norm_w, valid, n_tok, n_cols, W, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    engram_norm_e4m3_kernel<<<blocks, kEngramNormWarps * 32, 0, (hipStream_t) stream>>>(raw, norm_w, valid, n_tok, n_cols, W, out);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void engram_apply(const float* kv, const float* kv_b, const float* gate_w, const float* pre_gamma, const float* hc_scale,
                   const float* valid, int n_tok, const EngramArgs& a, float* x, void* stream) {
     if (n_tok <= 0) return;
-    engram_kernel<<<dim3(4, n_tok), kEngramThreads, 0, (cudaStream_t) stream>>>(kv, kv_b, gate_w, pre_gamma, hc_scale, valid, a, x);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    engram_kernel<<<dim3(4, n_tok), kEngramThreads, 0, (hipStream_t) stream>>>(kv, kv_b, gate_w, pre_gamma, hc_scale, valid, a, x);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 namespace {
@@ -635,12 +637,12 @@ constexpr int hy4_q8x_rows(int nc, int it) {
 }
 
 template <int NC, int IT>
-void hy4_launch_q8x_it(const Q8xArgs& a, int blocks, cudaStream_t s) {
+void hy4_launch_q8x_it(const Q8xArgs& a, int blocks, hipStream_t s) {
     bk::launch_pdl(hy4_q8x_kernel<NC, hy4_q8x_rows(NC, IT), IT>, dim3((unsigned) blocks), dim3(32, 4), 0, s, a);
 }
 
 template <int IT>
-void hy4_launch_q8x_nc(Q8xArgs a, const Q8xMat* mats, int n, int ncols, cudaStream_t s) {
+void hy4_launch_q8x_nc(Q8xArgs a, const Q8xMat* mats, int n, int ncols, hipStream_t s) {
     const int R = hy4_q8x_rows(ncols, IT);
     int end = 0;
     for (int i = 0; i < n; ++i) {
@@ -672,10 +674,10 @@ void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream) {
         a.y[i] = mats[i].y;
         a.n_out[i] = mats[i].n_out;
     }
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     if (n_in == 3072) hy4_launch_q8x_nc<3>(a, mats, n, ncols, s);
     else hy4_launch_q8x_nc<6>(a, mats, n, ncols, s);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 }  // namespace basalt::models::hy4flash

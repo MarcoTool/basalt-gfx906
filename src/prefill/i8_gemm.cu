@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/prefill/i8_gemm.cu - see include/basalt/prefill/i8_gemm.hpp.
 // Adapted from NInfer (Apache-2.0), src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh and
 // fp8_schedule.cuh (the row-scaled A8 TMA schedule): one producer warp streams 128-byte-swizzled TMA tiles of the
@@ -7,10 +9,10 @@
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 
-#include <cuda.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cmath>
@@ -26,9 +28,9 @@ namespace {
 constexpr int BK = 128;   // K per stage (one 128-byte swizzle row)
 
 void ck(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "i8 gemm: %s: %s", what, cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "i8 gemm: %s: %s", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -69,7 +71,7 @@ __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return 
 // two neighbouring outputs (r even) of token tk as the epilogue stores them
 __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, float2 v, int epi) {
     if (epi == (int) Epilogue::StoreBF16) {
-        *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(dst) + (int64_t) tk * ld + r) = __floats2bfloat162_rn(v.x, v.y);
+        *reinterpret_cast<__hip_bfloat162*>(static_cast<__hip_bfloat16*>(dst) + (int64_t) tk * ld + r) = __floats2bfloat162_rn(v.x, v.y);
         return;
     }
     float2* o = reinterpret_cast<float2*>(static_cast<float*>(dst) + (int64_t) tk * ld + r);
@@ -87,7 +89,7 @@ __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
         for (int a = 0; a < 4; ++a) {
             if (a & x) continue;
             const bool hi = (q & x) != 0;
-            const unsigned got = __shfl_xor_sync(0xffffffffu, hi ? w[a] : w[a | x], x);
+            const unsigned got = w32_shfl_xor(0xffffffffu, hi ? w[a] : w[a | x], x);
             if (hi) w[a] = got;
             else w[a | x] = got;
         }
@@ -112,40 +114,36 @@ using Tiny = Cfg<32, 128, 1, 4, 3>;     // a few dozen tokens (batch windows)
 
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
-    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
-                 ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int row, unsigned long long* bar) {
-    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
-                 ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(su(dst)), "l"(src) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 // the barrier's arrival once every cp.async this thread issued has landed
 __device__ __forceinline__ void cp_async_arrive(unsigned long long* b) {
-    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 // the consumer warps alone (the producer warp has its own loop): named barrier 1
 template <class C> __device__ __forceinline__ void consumers_sync() {
-    asm volatile("bar.sync 1, %0;" ::"n"(C::NT - 32) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
@@ -212,7 +210,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             mb_init(empty + s, C::WT * C::WR);
         }
         mb_init(landed, C::NT - 32);   // every consumer thread's copies
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     }
     __syncthreads();
     if (threadIdx.x < 32) {
@@ -289,9 +287,9 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                                bf[slot][mr][1]);
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
             // release once every lane of the warp has finished its shared reads
-            __syncwarp();
+            w32_syncwarp();
             if (lane == 0) mb_arrive(empty + st);
         }
         if (scaled) {
@@ -328,13 +326,13 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                             unsigned w[4];
 #pragma unroll
                             for (int i = 0; i < 4; ++i) {
-                                const __nv_bfloat162 b = __floats2bfloat162_rn(v[j + i].x, v[j + i].y);
+                                const __hip_bfloat162 b = __floats2bfloat162_rn(v[j + i].x, v[j + i].y);
                                 w[i] = *reinterpret_cast<const unsigned*>(&b);
                             }
                             quad_transpose(w, q);
                             const int r = rw + (j + q) * 8;
                             if (tk >= p.ntok || r >= sg.rows) continue;
-                            *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r) =
+                            *reinterpret_cast<uint4*>(static_cast<__hip_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r) =
                                 make_uint4(w[0], w[1], w[2], w[3]);
                         }
                     } else {
@@ -343,7 +341,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                             const bool odd = (q & 1) != 0;
                             const float2 v0 = v[j], v1 = v[j + 1], send = odd ? v0 : v1;
                             const float2 got =
-                                make_float2(__shfl_xor_sync(0xffffffffu, send.x, 1), __shfl_xor_sync(0xffffffffu, send.y, 1));
+                                make_float2(w32_shfl_xor(0xffffffffu, send.x, 1), w32_shfl_xor(0xffffffffu, send.y, 1));
                             const float4 o = odd ? make_float4(got.x, got.y, v1.x, v1.y) : make_float4(v0.x, v0.y, got.x, got.y);
                             const int r = rw + (j + odd) * 8 + 4 * (q >> 1);
                             if (tk >= p.ntok || r >= sg.rows) continue;
@@ -440,14 +438,14 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
 #pragma unroll
     for (int t = 0; t < T; ++t)
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], o);
+        for (int o = 16; o > 0; o >>= 1) sum[t] += w32_shfl_xor(0xffffffffu, sum[t], o);
     if (lane < T && lane < p.ntok) {
         int s = sum[0];
 #pragma unroll
         for (int t = 1; t < T; ++t) if (lane == t) s = sum[t];
         const float v = i8_value(s, p.a_scale[lane], sg.scale[wrow]);
         if (p.epi == (int) Epilogue::StoreBF16) {
-            static_cast<__nv_bfloat16*>(sg.dst)[(int64_t) lane * sg.ld + row] = __float2bfloat16_rn(v);
+            static_cast<__hip_bfloat16*>(sg.dst)[(int64_t) lane * sg.ld + row] = __float2bfloat16_rn(v);
         } else {
             float* o = static_cast<float*>(sg.dst) + (int64_t) lane * sg.ld + row;
             *o = p.epi == (int) Epilogue::Add ? __fadd_rn(*o, v) : v;
@@ -463,10 +461,10 @@ template <> __device__ __forceinline__ float4 load4<__half>(const __half* p) {
     const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x)), b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
     return make_float4(a.x, a.y, b.x, b.y);
 }
-template <> __device__ __forceinline__ float4 load4<__nv_bfloat16>(const __nv_bfloat16* p) {
+template <> __device__ __forceinline__ float4 load4<__hip_bfloat16>(const __hip_bfloat16* p) {
     const uint2 u = *reinterpret_cast<const uint2*>(p);
-    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-    const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+    const float2 a = __bfloat1622float2(*reinterpret_cast<const __hip_bfloat162*>(&u.x));
+    const float2 b = __bfloat1622float2(*reinterpret_cast<const __hip_bfloat162*>(&u.y));
     return make_float4(a.x, a.y, b.x, b.y);
 }
 constexpr int QT = 256;
@@ -492,16 +490,16 @@ __global__ void __launch_bounds__(QT) quantize_kernel(const T* __restrict__ x, i
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
-using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
+using EncodeFn = hipError_t (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 EncodeFn encode_fn() {
     static const EncodeFn f = [] {
         void* fp = nullptr;
-        cudaDriverEntryPointQueryResult q{};
-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
-            q != cudaDriverEntryPointSuccess) {
-            cudaGetLastError();
+        hipDriverEntryPointQueryResult q{};
+        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, hipEnableDefault, &q) != hipSuccess ||
+            q != hipDriverEntryPointSuccess) {
+            hipGetLastError();
             return (EncodeFn) nullptr;
         }
         return reinterpret_cast<EncodeFn>(fp);
@@ -515,7 +513,7 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     const cuuint32_t box[2] = {(cuuint32_t) BK, (cuuint32_t) box_rows}, es[2] = {1, 1};
     if (f == nullptr || f(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, str, box, es,
                           CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-                          CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
+                          CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != hipSuccess) {
         basalt::log::error("basalt", "i8 gemm: tensor map for a [%lld x %lld] matrix", (long long) rows, (long long) cols);
         std::exit(1);
     }
@@ -527,8 +525,8 @@ int sm_count() {
     int v = n.load(std::memory_order_relaxed);
     if (v == 0) {
         int dev = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        hipGetDevice(&dev);
+        hipDeviceGetAttribute(&v, hipDeviceAttributeMultiprocessorCount, dev);
         if (v <= 0) v = 1;
         n.store(v, std::memory_order_relaxed);
     }
@@ -558,11 +556,11 @@ void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t
 int raster_group(int tok_tiles) {
     static std::atomic<int> cached[64];
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     int g = dev >= 0 && dev < 64 ? cached[dev].load(std::memory_order_relaxed) : 0;
     if (g == 0) {
         int l2 = 0;
-        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+        hipDeviceGetAttribute(&l2, hipDeviceAttributeL2CacheSize, dev);
         const char* e = std::getenv("BASALT_I8_RASTER");
         const bool set = e != nullptr && *e != '\0';   // set but empty: unset
         g = set ? std::atoi(e) : l2 >= (64 << 20) ? 4 : -1;
@@ -592,14 +590,14 @@ struct StreamK {
     int* sums = nullptr;
 };
 template <class C>
-void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t stream,
+void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, hipStream_t stream,
             int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
     static std::atomic<bool> raised[64];
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "i8 gemm: device %d out of range", dev); std::exit(1); }
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(gemm_kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
+        if (hipFuncSetAttribute(reinterpret_cast<const void*>(gemm_kernel<C>), hipFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != hipSuccess) {
             basalt::log::error("basalt", "i8 gemm: shared-memory opt-in failed");
             std::exit(1);
         }
@@ -632,7 +630,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         p.sk_tok0 = sk.tok0;
         p.sk_ctas = sk.ctas;
         p.sk_units = tiles * (tok_all - sk.tok0) * p.k_tiles;
-        cudaMemsetAsync(sk.sums, 0, (size_t) (tokens - (int64_t) sk.tok0 * C::BT) * (size_t) seg[0].rows * 4, stream);
+        hipMemsetAsync(sk.sums, 0, (size_t) (tokens - (int64_t) sk.tok0 * C::BT) * (size_t) seg[0].rows * 4, stream);
     }
     p.persist = persist;
     const int64_t grid = persist ? std::min<int64_t>(p.tiles, sm_count()) : (int64_t) p.tiles * splits + sk.ctas;
@@ -640,7 +638,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     ck("gemm");
     if (sk.ctas > 0) {
         const int64_t t0 = (int64_t) sk.tok0 * C::BT, nt = tokens - t0, n = nt * (seg[0].rows / 2);
-        void* dst = epi == Epilogue::StoreBF16 ? (void*) (static_cast<__nv_bfloat16*>(seg[0].dst) + t0 * seg[0].ld_dst)
+        void* dst = epi == Epilogue::StoreBF16 ? (void*) (static_cast<__hip_bfloat16*>(seg[0].dst) + t0 * seg[0].ld_dst)
                                                : (void*) (static_cast<float*>(seg[0].dst) + t0 * seg[0].ld_dst);
         finish_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(sk.sums, seg[0].rows, 1, (int) nt, (int) seg[0].rows,
                                                                        p.a_scale + t0, p.seg[0].scale, dst, seg[0].ld_dst, (int) epi);
@@ -668,14 +666,14 @@ void quantize_into(const void* x, In in, int64_t rows, int64_t cols, int64_t ld,
         basalt::log::error("basalt", "i8 gemm: rows of %lld values (ld %lld)", (long long) cols, (long long) ld);
         std::exit(1);
     }
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     const unsigned grid = (unsigned) rows;
     if (in == In::F32)
         quantize_kernel<float><<<grid, QT, 0, s>>>(static_cast<const float*>(x), cols, ld, codes, sc);
     else if (in == In::F16)
         quantize_kernel<__half><<<grid, QT, 0, s>>>(static_cast<const __half*>(x), cols, ld, codes, sc);
     else
-        quantize_kernel<__nv_bfloat16><<<grid, QT, 0, s>>>(static_cast<const __nv_bfloat16*>(x), cols, ld, codes, sc);
+        quantize_kernel<__hip_bfloat16><<<grid, QT, 0, s>>>(static_cast<const __hip_bfloat16*>(x), cols, ld, codes, sc);
     ck("quantize");
 }
 
@@ -779,7 +777,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         }
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
-    const cudaStream_t st = (cudaStream_t) stream;
+    const hipStream_t st = (hipStream_t) stream;
     int* part = static_cast<int*>(ws);
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
     if (pl.sk.ctas > 0) {
@@ -817,7 +815,7 @@ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     p.ntok = (int) tokens;
     p.epi = (int) epi;
     const unsigned grid = (unsigned) ((rows + GV_WARPS - 1) / GV_WARPS);
-    const cudaStream_t st = (cudaStream_t) stream;
+    const hipStream_t st = (hipStream_t) stream;
     switch (tokens) {
     case 1: gemv_kernel<1><<<grid, GV_WARPS * 32, 0, st>>>(p, act, w_cols); break;
     case 2: gemv_kernel<2><<<grid, GV_WARPS * 32, 0, st>>>(p, act, w_cols); break;

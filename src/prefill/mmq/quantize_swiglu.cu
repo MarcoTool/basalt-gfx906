@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // SPDX-License-Identifier: MIT
 // IEEE-expf fused SwiGLU + block_q8_1_mmq quantization (compiled without -use_fast_math so expf and division match
 // standalone IEEE SwiGLU bit-for-bit, while using __fdividef for the q8_1 scale to match quantize_mmq_q8_1 bit-for-bit).
@@ -76,7 +78,7 @@ static __global__ void swiglu_clamped_quantize_exact_mmq_q8_1(
 
 #pragma unroll
     for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        amax = fmaxf(amax, w32_shfl_xor(0xFFFFFFFF, amax, offset, WARP_SIZE));
     }
 
     float d = 0.0f;
@@ -101,7 +103,7 @@ static __global__ void swiglu_clamped_quantize_exact_mmq_q8_1(
         int isum = (int) q.x + (int) q.y + (int) q.z + (int) q.w;
 #pragma unroll
         for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
-            isum += __shfl_xor_sync(0xFFFFFFFF, isum, offset, WARP_SIZE);
+            isum += w32_shfl_xor(0xFFFFFFFF, isum, offset, WARP_SIZE);
         }
         sum = d * (float) isum;
     }
@@ -136,7 +138,7 @@ void swiglu_clamped_quantize_exact_mmq_q8_1_cuda(
         const float * gate, const float * up, void * vy, const ggml_type type_x,
         const int64_t ne00, const int64_t ne0, const int64_t rows, const float limit,
         const uint8_t * const * tail_ptrs, const uint8_t * tail_blobs, const size_t tail_stride, const size_t tail_off,
-        const int32_t * tail_bounds, const int tail_n, cudaStream_t stream) {
+        const int32_t * tail_bounds, const int tail_n, hipStream_t stream) {
     if (rows <= 0 || ne00 <= 0) return;
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);

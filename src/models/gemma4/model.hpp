@@ -124,7 +124,7 @@ public:
     /// for a pack with experts without the KV pool or with experts off the card).
     int window_rows() const;
     core::SharedKvPool& kv_pool() { return kv_pool_; }
-    cudaStream_t clear_stream() const { return clear_stream_; }   ///< new pool pages are cleared here (the greatest priority)
+    hipStream_t clear_stream() const { return clear_stream_; }   ///< new pool pages are cleared here (the greatest priority)
     /// What a running session takes from the pool at least (set by each session made).
     void set_least(uint64_t bytes) { least_ = bytes; }
     /// The full layers' bytes of one position.
@@ -145,7 +145,7 @@ private:
     std::unique_ptr<core::ExpertTier> tier_;
     bool pooled_ = false;
     core::SharedKvPool kv_pool_;
-    cudaStream_t clear_stream_ = nullptr;
+    hipStream_t clear_stream_ = nullptr;
     uint64_t least_ = 0, pool_spare_ = 0;
     uint64_t pool_room() const;   ///< the device memory the pool may take now
     std::unique_ptr<TierExperts> experts_;

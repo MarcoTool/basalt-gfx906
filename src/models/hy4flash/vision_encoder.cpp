@@ -1,10 +1,11 @@
+#include "hip/hip_runtime.h"
 // src/models/hy4flash/vision_encoder.cpp - see vision_encoder.hpp.
 #include "models/hy4flash/vision_encoder.hpp"
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/vision/mmproj.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 
@@ -42,11 +43,11 @@ size_t ImageEncoder::region_bytes(const ImagePlan& plan) const { return enc_ ? e
 
 bool ImageEncoder::reserve(const ImagePlan& plan, std::string& err) {
     release();
-    cudaGetDevice(&device_);
+    hipGetDevice(&device_);
     const int tokens = region_tokens(plan);
     const size_t bytes = enc_->arena_bytes(tokens);
-    if (cudaMalloc(&region_, bytes) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipMalloc(&region_, bytes) != hipSuccess) {
+        hipGetLastError();
         region_ = nullptr;
         err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
         return false;
@@ -63,7 +64,7 @@ void ImageEncoder::release() {
     if (!region_) return;
     const core::OnDevice on(device_);
     if (enc_) enc_->detach();
-    cudaFree(region_);
+    hipFree(region_);
     region_ = nullptr;
     tokens_ = 0;
 }

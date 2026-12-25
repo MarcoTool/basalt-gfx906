@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/prompt.cpp - the prompt path of an Inkling 2 session. A read of more rows than a decode window runs in
 // chunks of up to kPromptChunk rows (kWidePromptChunk for a long read with room for it), each one forward through the visits of
 // walk.hpp over chunk-wide row buffers: the Q8_0 projections and the experts are MMQ products on the int8 tensor cores (the
@@ -27,7 +28,7 @@
 #include "models/inkling2/walk.hpp"
 #include "models/inkling2/wide_chunk.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -151,49 +152,49 @@ struct Lane {
     Bufs b;
     void* mem = nullptr;
     mmq::Context mmq;
-    cudaStream_t stream = nullptr;
-    cudaEvent_t hand = nullptr;   // behind the card's half of a crossing
+    hipStream_t stream = nullptr;
+    hipEvent_t hand = nullptr;   // behind the card's half of a crossing
     // a spill's card: the staging's copies run on `copy` while the visit before computes; `freed` follows the last spilled
     // visit's products over the staging, `staged` the next one's copies
-    cudaStream_t copy = nullptr;
-    cudaEvent_t freed = nullptr, staged = nullptr;
+    hipStream_t copy = nullptr;
+    hipEvent_t freed = nullptr, staged = nullptr;
 };
 
 class Prompt final : public PromptRunner {
 public:
-    Prompt(InklingModel& m, cudaStream_t s) : m_(m), g_(m.geo()) { lane_[0].stream = s; }
+    Prompt(InklingModel& m, hipStream_t s) : m_(m), g_(m.geo()) { lane_[0].stream = s; }
     ~Prompt() override {   // every read synced its streams before it returned
         // the copies decode keeps in the arena go back to RAM; an upload into it that may still run keeps the arena
         if (m_.has_spill() && m_.cards() == 1 && !m_.set_prompt_arena(nullptr, 0)) return;
-        for (cudaEvent_t& e : done_)
-            if (e) cudaEventDestroy(e);
+        for (hipEvent_t& e : done_)
+            if (e) hipEventDestroy(e);
         for (int i = 1; i >= 0; --i) {   // both lanes: a half-open lane (a failed open) is freed too
             Lane& k = lane_[i];
-            cudaSetDevice(k.device);
-            if (k.hand) cudaEventDestroy(k.hand);
-            if (k.freed) cudaEventDestroy(k.freed);
-            if (k.staged) cudaEventDestroy(k.staged);
-            if (k.copy) cudaStreamDestroy(k.copy);
-            if (i > 0 && k.stream) cudaStreamDestroy(k.stream);
+            hipSetDevice(k.device);
+            if (k.hand) hipEventDestroy(k.hand);
+            if (k.freed) hipEventDestroy(k.freed);
+            if (k.staged) hipEventDestroy(k.staged);
+            if (k.copy) hipStreamDestroy(k.copy);
+            if (i > 0 && k.stream) hipStreamDestroy(k.stream);
             if (i == 0 && wide_va_) {
                 if (wide_h_) core::vmm::unmap(wide_va_ + narrow_bytes_, wide_bytes_ - narrow_bytes_, wide_h_);
                 if (narrow_h_) core::vmm::unmap(wide_va_, narrow_bytes_, narrow_h_);
                 core::vmm::release_range(wide_va_, wide_bytes_);
             } else if (k.mem) {
-                cudaFree(k.mem);
+                hipFree(k.mem);
             }
         }
-        cudaSetDevice(lane_[0].device);   // the main card's allocations
-        if (hand_) cudaFreeHost(hand_);
+        hipSetDevice(lane_[0].device);   // the main card's allocations
+        if (hand_) hipHostFree(hand_);
         for (void* q : {(void*) px_nrm_, (void*) px_ids_, (void*) px_rw_, (void*) px_out_, (void*) px_cnt_})
-            if (q) cudaFreeHost(q);
-        if (row_ix_) cudaFree(row_ix_);
-        if (routed_ids_) cudaFreeHost(routed_ids_);
-        if (arena_ids_) cudaFreeHost(arena_ids_);
-        if (arena_main_dev_) cudaFree(arena_main_dev_);
-        cudaSetDevice(lane_[1].device);   // the second card's one
-        if (arena_peer_dev_) cudaFree(arena_peer_dev_);
-        cudaSetDevice(lane_[0].device);   // leave the main card current, as the lane loop does
+            if (q) hipHostFree(q);
+        if (row_ix_) hipFree(row_ix_);
+        if (routed_ids_) hipHostFree(routed_ids_);
+        if (arena_ids_) hipHostFree(arena_ids_);
+        if (arena_main_dev_) hipFree(arena_main_dev_);
+        hipSetDevice(lane_[1].device);   // the second card's one
+        if (arena_peer_dev_) hipFree(arena_peer_dev_);
+        hipSetDevice(lane_[0].device);   // leave the main card current, as the lane loop does
     }
 
     bool init(std::string& err) {
@@ -203,20 +204,20 @@ public:
             for (int l = 0; l < g_.n_layers; ++l) card_of[(size_t) l] = m_.card_of(l);
             segs_ = split_walk(g_, walk_, card_of);
         }
-        for (cudaEvent_t& e : done_)
-            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+        for (hipEvent_t& e : done_)
+            if (hipEventCreateWithFlags(&e, hipEventDisableTiming) != hipSuccess) {
                 err = "cannot create the prompt path's events";
                 return false;
             }
         for (int i = lanes() - 1; i >= 0; --i) {   // the first card's last: it stays current
             cur_ = i;
             lane_[i].device = lane_device(i);
-            cudaSetDevice(lane_[i].device);
-            if (i > 0 && cudaStreamCreateWithFlags(&lane_[i].stream, cudaStreamNonBlocking) != cudaSuccess) {
+            hipSetDevice(lane_[i].device);
+            if (i > 0 && hipStreamCreateWithFlags(&lane_[i].stream, hipStreamNonBlocking) != hipSuccess) {
                 err = "cannot create the prompt path's second stream";
                 return false;
             }
-            if (cudaEventCreateWithFlags(&lane_[i].hand, cudaEventDisableTiming) != cudaSuccess) {
+            if (hipEventCreateWithFlags(&lane_[i].hand, hipEventDisableTiming) != hipSuccess) {
                 err = "cannot create the prompt path's events";
                 return false;
             }
@@ -228,16 +229,16 @@ public:
             bool any_arena = false;
             for (int l = 0; l < g_.n_layers; ++l) any_arena = any_arena || m_.layer_arena(l);
             if (any_arena && m_.peer_device() >= 0) {
-                if (cudaHostAlloc((void**) &arena_ids_, (size_t) kPromptChunk * g_.n_used * 4, cudaHostAllocPortable) != cudaSuccess) {
-                    cudaGetLastError();
+                if (hipHostAlloc((void**) &arena_ids_, (size_t) kPromptChunk * g_.n_used * 4, hipHostMallocPortable) != hipSuccess) {
+                    hipGetLastError();
                     err = "cannot pin the peer prefill arena's expert ids";
                     return false;
                 }
             }
         }
         if (m_.spill().any()) {
-            if (cudaHostAlloc((void**) &routed_ids_, (size_t) kRoutedRows * g_.n_used * 4, cudaHostAllocPortable) != cudaSuccess) {
-                cudaGetLastError();
+            if (hipHostAlloc((void**) &routed_ids_, (size_t) kRoutedRows * g_.n_used * 4, hipHostMallocPortable) != hipSuccess) {
+                hipGetLastError();
                 err = "cannot pin the prompt path's routed slots";
                 return false;
             }
@@ -251,10 +252,10 @@ public:
         }
         if (first_spill_ >= 0) {
             Lane& k = lane_[0];
-            if (cudaStreamCreateWithFlags(&k.copy, cudaStreamNonBlocking) != cudaSuccess ||
-                cudaEventCreateWithFlags(&k.freed, cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventCreateWithFlags(&k.staged, cudaEventDisableTiming) != cudaSuccess) {
-                cudaGetLastError();
+            if (hipStreamCreateWithFlags(&k.copy, hipStreamNonBlocking) != hipSuccess ||
+                hipEventCreateWithFlags(&k.freed, hipEventDisableTiming) != hipSuccess ||
+                hipEventCreateWithFlags(&k.staged, hipEventDisableTiming) != hipSuccess) {
+                hipGetLastError();
                 err = "cannot create the prompt staging's stream";
                 return false;
             }
@@ -264,8 +265,8 @@ public:
             for (const Segment& sg : segs_) pulls = std::max(pulls, sg.pull.size());
             tap_slot0_ = (int) pulls;
             const size_t bytes = (pulls + kDsTargets) * (size_t) chunk_ * g_.n_embd * 4;
-            if (cudaHostAlloc((void**) &hand_, bytes, cudaHostAllocPortable) != cudaSuccess) {
-                cudaGetLastError();
+            if (hipHostAlloc((void**) &hand_, bytes, hipHostMallocPortable) != hipSuccess) {
+                hipGetLastError();
                 err = "cannot pin " + std::to_string(bytes >> 20) + " MiB for the layer split's prompt hand-offs";
                 return false;
             }
@@ -285,54 +286,54 @@ public:
         lane_[1].device = lane_device(1);
         // A failed attempt left its partial allocations live: free exactly the set the destructor walks for this lane,
         // under the device that owns each, and null them, so the retry neither overwrites them nor double-frees them.
-        cudaSetDevice(lane_[0].device);
+        hipSetDevice(lane_[0].device);
         for (void* q : {(void*) px_nrm_, (void*) px_ids_, (void*) px_rw_, (void*) px_cnt_, (void*) px_out_})
-            if (q) cudaFreeHost(q);
+            if (q) hipHostFree(q);
         px_nrm_ = nullptr; px_ids_ = nullptr; px_rw_ = nullptr; px_cnt_ = nullptr; px_out_ = nullptr;
-        if (row_ix_) { cudaFree(row_ix_); row_ix_ = nullptr; }
-        if (arena_main_dev_) { cudaFree(arena_main_dev_); arena_main_dev_ = nullptr; }
-        cudaSetDevice(lane_[1].device);
-        if (arena_peer_dev_) { cudaFree(arena_peer_dev_); arena_peer_dev_ = nullptr; }
-        if (lane_[1].stream) { cudaStreamDestroy(lane_[1].stream); lane_[1].stream = nullptr; }
-        if (lane_[1].hand) { cudaEventDestroy(lane_[1].hand); lane_[1].hand = nullptr; }
-        if (lane_[1].mem) { cudaFree(lane_[1].mem); lane_[1].mem = nullptr; }
-        cudaSetDevice(lane_[0].device);
+        if (row_ix_) { hipFree(row_ix_); row_ix_ = nullptr; }
+        if (arena_main_dev_) { hipFree(arena_main_dev_); arena_main_dev_ = nullptr; }
+        hipSetDevice(lane_[1].device);
+        if (arena_peer_dev_) { hipFree(arena_peer_dev_); arena_peer_dev_ = nullptr; }
+        if (lane_[1].stream) { hipStreamDestroy(lane_[1].stream); lane_[1].stream = nullptr; }
+        if (lane_[1].hand) { hipEventDestroy(lane_[1].hand); lane_[1].hand = nullptr; }
+        if (lane_[1].mem) { hipFree(lane_[1].mem); lane_[1].mem = nullptr; }
+        hipSetDevice(lane_[0].device);
         const size_t R = (size_t) chunk_, E = (size_t) g_.n_embd, P = R * (size_t) g_.n_used;
-        constexpr unsigned flags = cudaHostAllocPortable | cudaHostAllocMapped;   // the main card's kernels write the rows there
-        if (cudaHostAlloc((void**) &px_nrm_, R * E * 4, flags) != cudaSuccess ||
-            cudaHostAlloc((void**) &px_ids_, P * 4, flags) != cudaSuccess ||
-            cudaHostAlloc((void**) &px_rw_, P * 4, flags) != cudaSuccess ||
-            cudaHostAlloc((void**) &px_cnt_, 64, flags) != cudaSuccess ||
-            cudaHostAlloc((void**) &px_out_, R * E * 4, cudaHostAllocPortable) != cudaSuccess ||
-            cudaMalloc((void**) &row_ix_, R * 4) != cudaSuccess) {
+        constexpr unsigned flags = hipHostMallocPortable | hipHostMallocMapped;   // the main card's kernels write the rows there
+        if (hipHostAlloc((void**) &px_nrm_, R * E * 4, flags) != hipSuccess ||
+            hipHostAlloc((void**) &px_ids_, P * 4, flags) != hipSuccess ||
+            hipHostAlloc((void**) &px_rw_, P * 4, flags) != hipSuccess ||
+            hipHostAlloc((void**) &px_cnt_, 64, flags) != hipSuccess ||
+            hipHostAlloc((void**) &px_out_, R * E * 4, hipHostMallocPortable) != hipSuccess ||
+            hipMalloc((void**) &row_ix_, R * 4) != hipSuccess) {
             run_from_arena_ = true;
-            const std::string e = cudaGetErrorString(cudaGetLastError());
+            const std::string e = hipGetErrorString(hipGetLastError());
             lane_open_why_ = "the second card's lane could not be opened" + (e.empty() ? "" : ": " + e);
             basalt::log::warn("basalt inkling2", "%s", lane_open_why_.c_str());
             return false;
         }
-        if (cudaSetDevice(lane_[0].device) != cudaSuccess ||
-            cudaMalloc((void**) &arena_main_dev_, (size_t) g_.n_expert * 4) != cudaSuccess ||
-            cudaSetDevice(lane_[1].device) != cudaSuccess ||
-            cudaMalloc((void**) &arena_peer_dev_, (size_t) g_.n_expert * 4) != cudaSuccess) {
+        if (hipSetDevice(lane_[0].device) != hipSuccess ||
+            hipMalloc((void**) &arena_main_dev_, (size_t) g_.n_expert * 4) != hipSuccess ||
+            hipSetDevice(lane_[1].device) != hipSuccess ||
+            hipMalloc((void**) &arena_peer_dev_, (size_t) g_.n_expert * 4) != hipSuccess) {
             run_from_arena_ = true;
-            const std::string e = cudaGetErrorString(cudaGetLastError());
+            const std::string e = hipGetErrorString(hipGetLastError());
             lane_open_why_ = "the second card's tables could not be opened" + (e.empty() ? "" : ": " + e);
             basalt::log::warn("basalt inkling2", "%s", lane_open_why_.c_str());
             cur_ = 0;
-            cudaSetDevice(lane_[0].device);
+            hipSetDevice(lane_[0].device);
             return false;
         }
         cur_ = 1;
-        cudaSetDevice(lane_[1].device);
-        if (cudaStreamCreateWithFlags(&lane_[1].stream, cudaStreamNonBlocking) != cudaSuccess ||
-            cudaEventCreateWithFlags(&lane_[1].hand, cudaEventDisableTiming) != cudaSuccess) {
+        hipSetDevice(lane_[1].device);
+        if (hipStreamCreateWithFlags(&lane_[1].stream, hipStreamNonBlocking) != hipSuccess ||
+            hipEventCreateWithFlags(&lane_[1].hand, hipEventDisableTiming) != hipSuccess) {
             run_from_arena_ = true;
-            const std::string e = cudaGetErrorString(cudaGetLastError());
+            const std::string e = hipGetErrorString(hipGetLastError());
             lane_open_why_ = "the second card's stream could not be created" + (e.empty() ? "" : ": " + e);
             basalt::log::warn("basalt inkling2", "%s", lane_open_why_.c_str());
             cur_ = 0;
-            cudaSetDevice(lane_[0].device);
+            hipSetDevice(lane_[0].device);
             return false;
         }
         std::string err;
@@ -341,11 +342,11 @@ public:
             lane_open_why_ = "the second card's lane could not be opened" + (err.empty() ? "" : ": " + err);
             basalt::log::warn("basalt inkling2", "%s", lane_open_why_.c_str());
             cur_ = 0;
-            cudaSetDevice(lane_[0].device);
+            hipSetDevice(lane_[0].device);
             return false;
         }
         cur_ = 0;
-        cudaSetDevice(lane_[0].device);
+        hipSetDevice(lane_[0].device);
         peer_lane_open_ = true;
         return true;
     }
@@ -369,9 +370,9 @@ public:
             return true;
         }
         // The price needs this chunk's real routing, so the host waits for the router once here.
-        if (cudaMemcpyAsync(arena_ids_, b().ids, (size_t) pairs * 4, cudaMemcpyDeviceToHost, strm()) != cudaSuccess ||
-            cudaStreamSynchronize(strm()) != cudaSuccess) {
-            fail_why_ = "the peer prefill arena's expert ids could not be read back: " + std::string(cudaGetErrorString(cudaGetLastError()));
+        if (hipMemcpyAsync(arena_ids_, b().ids, (size_t) pairs * 4, hipMemcpyDeviceToHost, strm()) != hipSuccess ||
+            hipStreamSynchronize(strm()) != hipSuccess) {
+            fail_why_ = "the peer prefill arena's expert ids could not be read back: " + std::string(hipGetErrorString(hipGetLastError()));
             return false;
         }
         std::vector<int> expert_to_j((size_t) n_expert, -1);
@@ -401,9 +402,9 @@ public:
         mmq::iota(b().ident, (int64_t) chunk_ * g_.n_used, strm());
         // the sorted entries past the ones a chunk fills (pairs another card computes are left out) read as row 0 of expert 0
         const size_t pair_bytes = (size_t) chunk_ * g_.n_used * 4;
-        cudaMemsetAsync(b().tok, 0, pair_bytes, strm());
-        cudaMemsetAsync(b().dst, 0, pair_bytes, strm());
-        cudaMemsetAsync(b().exp, 0, pair_bytes, strm());
+        hipMemsetAsync(b().tok, 0, pair_bytes, strm());
+        hipMemsetAsync(b().dst, 0, pair_bytes, strm());
+        hipMemsetAsync(b().exp, 0, pair_bytes, strm());
     }
 
     // A read of more than kPromptChunk rows takes kWidePromptChunk-row chunks when the card's copies make room for the rest
@@ -418,7 +419,7 @@ public:
             bool out_of_memory = false;
             p.wide_h_ = core::vmm::map(p.wide_va_ + p.narrow_bytes_, p.wide_bytes_ - p.narrow_bytes_, &out_of_memory);
             if (p.wide_h_) return WideStep::Done;
-            cudaGetLastError();
+            hipGetLastError();
             short_ = out_of_memory;
             return out_of_memory ? WideStep::Short : WideStep::Broken;
         }
@@ -489,13 +490,13 @@ public:
             narrow_bytes_ = (c.at + gran - 1) / gran * gran;
             wide_bytes_ = (w.at + gran - 1) / gran * gran;
             if (!(wide_va_ = core::vmm::reserve(wide_bytes_)) || !(narrow_h_ = core::vmm::map(wide_va_, narrow_bytes_))) {
-                cudaGetLastError();
+                hipGetLastError();
                 err = "out of device memory for the prompt path (" + std::to_string(c.at >> 20) + " MiB)";
                 return false;
             }
             lane().mem = wide_va_;
-        } else if (cudaMalloc(&lane().mem, c.at) != cudaSuccess) {
-            cudaGetLastError();
+        } else if (hipMalloc(&lane().mem, c.at) != hipSuccess) {
+            hipGetLastError();
             err = "out of device memory for the prompt path (" + std::to_string(c.at >> 20) + " MiB)";
             return false;
         }
@@ -519,11 +520,11 @@ public:
             if (!lane_runs(l)) continue;
             if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) continue;
             if (!ready(w.gu_type, 2 * (int64_t) F) || !ready(w.d_type, E)) {
-                (void) cudaStreamSynchronize(strm());
+                (void) hipStreamSynchronize(strm());
                 return false;
             }
         }
-        if (cudaStreamSynchronize(strm()) != cudaSuccess) {
+        if (hipStreamSynchronize(strm()) != hipSuccess) {
             err = "the prompt path's setup failed";
             return false;
         }
@@ -558,7 +559,7 @@ private:
     bool lane_runs(int l) const { return m_.cards() > 1 ? m_.card_of(l) == cur_ : cur_ == 0 || m_.peer_n(l) > 0; }
     Lane& lane() { return lane_[cur_]; }
     Bufs& b() { return lane_[cur_].b; }
-    cudaStream_t strm() const { return lane_[cur_].stream; }
+    hipStream_t strm() const { return lane_[cur_].stream; }
     float* buf(Buf x) { return b().role[(int) x]; }
     void bind(const std::vector<VisitCache>& caches, DsparkHook& dspark, void* stream) {
         run_from_arena_ = false;   // the latch is per-read: a later read may retry the lane
@@ -566,12 +567,12 @@ private:
         vc_ = &caches;
         ds_ = &dspark;
         cur_ = 0;
-        lane_[0].stream = (cudaStream_t) stream;
+        lane_[0].stream = (hipStream_t) stream;
         if (m_.cards() > 1) {   // the second card after whatever the session queued (its windows' second-card work)
-            cudaEventRecord(lane_[0].hand, lane_[0].stream);
-            cudaSetDevice(lane_[1].device);
-            cudaStreamWaitEvent(lane_[1].stream, lane_[0].hand, 0);
-            cudaSetDevice(lane_[0].device);
+            hipEventRecord(lane_[0].hand, lane_[0].stream);
+            hipSetDevice(lane_[1].device);
+            hipStreamWaitEvent(lane_[1].stream, lane_[0].hand, 0);
+            hipSetDevice(lane_[0].device);
         }
     }
     // The layer split: the chunk crosses from card `from` to segment `sg`'s card, which waits for it and takes the row
@@ -580,14 +581,14 @@ private:
         Lane& a = lane_[from];
         Lane& k = lane_[sg.card];
         const size_t n = (size_t) rows * g_.n_embd, slot = (size_t) chunk_ * g_.n_embd;
-        cudaSetDevice(a.device);
+        hipSetDevice(a.device);
         for (size_t i = 0; i < sg.pull.size(); ++i)
-            cudaMemcpyAsync(hand_ + i * slot, a.b.role[(int) sg.pull[i]], n * 4, cudaMemcpyDeviceToHost, a.stream);
-        cudaEventRecord(a.hand, a.stream);
-        cudaSetDevice(k.device);
-        cudaStreamWaitEvent(k.stream, a.hand, 0);
+            hipMemcpyAsync(hand_ + i * slot, a.b.role[(int) sg.pull[i]], n * 4, hipMemcpyDeviceToHost, a.stream);
+        hipEventRecord(a.hand, a.stream);
+        hipSetDevice(k.device);
+        hipStreamWaitEvent(k.stream, a.hand, 0);
         for (size_t i = 0; i < sg.pull.size(); ++i)
-            cudaMemcpyAsync(k.b.role[(int) sg.pull[i]], hand_ + i * slot, n * 4, cudaMemcpyHostToDevice, k.stream);
+            hipMemcpyAsync(k.b.role[(int) sg.pull[i]], hand_ + i * slot, n * 4, hipMemcpyHostToDevice, k.stream);
         cur_ = sg.card;
     }
     // DSPARK HOOK: a second-card visit's input rows to the drafter's tap on the first card
@@ -595,12 +596,12 @@ private:
         Lane& a = lane_[1];
         const size_t n = (size_t) rows * g_.n_embd;
         float* slot = hand_ + (size_t) (tap_slot0_ + t) * chunk_ * g_.n_embd;
-        cudaMemcpyAsync(slot, rows_dev, n * 4, cudaMemcpyDeviceToHost, a.stream);
-        cudaEventRecord(a.hand, a.stream);
-        cudaSetDevice(lane_[0].device);
-        cudaStreamWaitEvent(lane_[0].stream, a.hand, 0);
-        cudaMemcpyAsync(ds_->tap(t), slot, n * 4, cudaMemcpyHostToDevice, lane_[0].stream);
-        cudaSetDevice(a.device);
+        hipMemcpyAsync(slot, rows_dev, n * 4, hipMemcpyDeviceToHost, a.stream);
+        hipEventRecord(a.hand, a.stream);
+        hipSetDevice(lane_[0].device);
+        hipStreamWaitEvent(lane_[0].stream, a.hand, 0);
+        hipMemcpyAsync(ds_->tap(t), slot, n * 4, hipMemcpyHostToDevice, lane_[0].stream);
+        hipSetDevice(a.device);
     }
 
     // `n` rows (tokens, or host embedding rows) in chunks of about equal size; one chunk stays queued ahead of the host,
@@ -661,15 +662,15 @@ private:
             ds_->note(pos + t0, rows);
             if (tokens) hist.insert(hist.end(), tokens + t0, tokens + t0 + rows);
             else hist.insert(hist.end(), (size_t) rows, pad);
-            if (!ok(cudaEventRecord(done_[k % 2], strm())) || (k > 0 && !ok(cudaEventSynchronize(done_[(k - 1) % 2]))))
+            if (!ok(hipEventRecord(done_[k % 2], strm())) || (k > 0 && !ok(hipEventSynchronize(done_[(k - 1) % 2]))))
                 return {model::Status::Error, std::string("inkling2: a prompt chunk's completion could not be waited for: ") +
-                                                  cudaGetErrorString(fail_)};
+                                                  hipGetErrorString(fail_)};
             if (k > 0 && r.progress) r.progress(reported);   // the chunk before this one has run
             reported = t0 + rows;
         }
-        if (cudaStreamSynchronize(strm()) != cudaSuccess) return {model::Status::Error, "inkling2: the prompt failed"};
+        if (hipStreamSynchronize(strm()) != hipSuccess) return {model::Status::Error, "inkling2: the prompt failed"};
         // a stopped read may leave the next chunk's copies queued (staging_read)
-        if (lane_[0].copy && cudaStreamSynchronize(lane_[0].copy) != cudaSuccess)
+        if (lane_[0].copy && hipStreamSynchronize(lane_[0].copy) != hipSuccess)
             return {model::Status::Error, "inkling2: the prompt staging failed"};
         if (!narrow(true)) return {model::Status::Error, "inkling2: a long prompt read's borrowed memory did not all come back"};
         guard.armed = false;
@@ -687,16 +688,16 @@ private:
         bool out = true;
         for (int i = m_.cards() - 1; i >= 0; --i) {
             Lane& k = lane_[i];
-            if (cudaSetDevice(k.device) != cudaSuccess) {
+            if (hipSetDevice(k.device) != hipSuccess) {
                 out = false;
                 continue;
             }
-            if (k.copy && cudaStreamSynchronize(k.copy) != cudaSuccess) out = false;
-            if (cudaStreamSynchronize(k.stream) != cudaSuccess) out = false;
+            if (k.copy && hipStreamSynchronize(k.copy) != hipSuccess) out = false;
+            if (hipStreamSynchronize(k.stream) != hipSuccess) out = false;
         }
         cur_ = 0;
-        if (cudaSetDevice(lane_[0].device) != cudaSuccess) out = false;
-        cudaGetLastError();
+        if (hipSetDevice(lane_[0].device) != hipSuccess) out = false;
+        hipGetLastError();
         if (!out) {
             basalt::core::gpu_left_running().store(true);
             quiet_error("a failed prompt read's work could not be run out");
@@ -704,9 +705,9 @@ private:
         return out;
     }
     // The first failing call's status of the read (staging_failed), for its error.
-    bool ok(cudaError_t e) {
-        if (e != cudaSuccess && fail_ == cudaSuccess) fail_ = e;
-        return e == cudaSuccess;
+    bool ok(hipError_t e) {
+        if (e != hipSuccess && fail_ == hipSuccess) fail_ = e;
+        return e == hipSuccess;
     }
 
     // One chunk of `rows` rows at pos0..: the embedding, the visits, the caches.
@@ -714,13 +715,13 @@ private:
         const int E = g_.n_embd;
         for (int i = m_.cards() - 1; i >= 0; --i) {   // each card its rows' positions, the first card's last: it starts
             cur_ = i;
-            cudaSetDevice(lane().device);
+            hipSetDevice(lane().device);
             prompt_rows(b().pos, pos0, rows, b().dbounds, strm());
         }
         // a long chunk stages every RAM expert of a spilled layer: the copies need no routing, so they run ahead on the copy
         // stream, each layer's once the spilled visit before it has read the staging
         ahead_ = rows > kRoutedRows && first_spill_ >= 0;
-        fail_ = cudaSuccess;
+        fail_ = hipSuccess;
         const bool prestaged = prestaged_;
         prestaged_ = false;
         if (ahead_ && !prestaged && !stage_ahead(first_spill_)) {
@@ -729,9 +730,9 @@ private:
         }
         float* x0 = buf(Buf::X0);
         if (emb) {
-            cudaMemcpyAsync(x0, emb, (size_t) rows * E * 4, cudaMemcpyHostToDevice, strm());
+            hipMemcpyAsync(x0, emb, (size_t) rows * E * 4, hipMemcpyHostToDevice, strm());
         } else {
-            cudaMemcpyAsync(b().tokd, tokens, (size_t) rows * 4, cudaMemcpyHostToDevice, strm());
+            hipMemcpyAsync(b().tokd, tokens, (size_t) rows * 4, hipMemcpyHostToDevice, strm());
             bk::iq_embed_rows(kTypeBF16, m_.embedding(), (size_t) E * 2, b().tokd, rows, E, b().mix, strm());
             bk::rms_norm_rows(b().mix, m_.embed_norm(), rows, E, g_.rms_eps, x0, strm());
         }
@@ -744,7 +745,7 @@ private:
                     model::beside_take(((int64_t) rows * std::min<int64_t>(kBesideSteps, (int64_t) walk_.steps.size() - (int64_t) si) +
                                         (int64_t) walk_.steps.size() - 1) / (int64_t) walk_.steps.size());
                 if (const int k = ds_->slot_of_visit(s.visit); k >= 0) {   // the drafter's features: the visit's input rows
-                    if (cur_ == 0) cudaMemcpyAsync(ds_->tap(k), buf(s.hid), (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, strm());
+                    if (cur_ == 0) hipMemcpyAsync(ds_->tap(k), buf(s.hid), (size_t) rows * E * 4, hipMemcpyDeviceToDevice, strm());
                     else tap_across(k, buf(s.hid), rows);
                 }
                 step_ = (int) si;
@@ -770,9 +771,9 @@ private:
             ps.ident = b().ident;
             ds_->commit_prompt(b().pos, rows, lane().mmq, ps, strm());
         }
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) {
-            err = std::string("CUDA: ") + cudaGetErrorString(e);
+        const hipError_t e = hipGetLastError();
+        if (e != hipSuccess) {
+            err = std::string("CUDA: ") + hipGetErrorString(e);
             return false;
         }
         return true;
@@ -961,8 +962,8 @@ private:
         // The main card's remap table: the whole window for no take, the second card's map for the whole run, the take-aware table for an interior take.
         const int32_t* remap_dev = take == 0 ? w.slot_full : (take == n_held ? w.slot_map : arena_main_dev_);
         if (take > 0 && take != n_held)   // an interior take: the take-aware table is uploaded once, before the plan and the remap
-            if (cudaMemcpyAsync(arena_main_dev_, main_table.data(), (size_t) g_.n_expert * 4, cudaMemcpyHostToDevice, strm()) != cudaSuccess) {
-                fail_why_ = "the take-aware main table could not be uploaded: " + std::string(cudaGetErrorString(cudaGetLastError()));
+            if (hipMemcpyAsync(arena_main_dev_, main_table.data(), (size_t) g_.n_expert * 4, hipMemcpyHostToDevice, strm()) != hipSuccess) {
+                fail_why_ = "the take-aware main table could not be uploaded: " + std::string(hipGetErrorString(hipGetLastError()));
                 return false;
             }
         const int on_peer = take > 0 ? peer_send(w, l, rows, remap_dev, peer_table) : 0;   // the second card's rows run beside the main card's
@@ -980,7 +981,7 @@ private:
                     } else if (!(want = routed(pairs))) return false;
                 }
                 if (!m_.stage(l, want, strm(), stage_verdict(arena, peer), !beside_) ||
-                    !ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, strm())))
+                    !ok(hipMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, strm())))
                     return false;   // the guard after the last slot: spill.hpp
             }
         }
@@ -997,18 +998,18 @@ private:
         const int k = g_.n_used;
         const Lane& m = lane_[0];
         peer_rows_plan(b().ids, rows, k, plan_table, row_ix_, px_cnt_, strm());
-        cudaStreamSynchronize(strm());
+        hipStreamSynchronize(strm());
         const int n = *static_cast<volatile int32_t*>(px_cnt_);
         if (n == 0) return 0;
         peer_rows_gather(b().nrm, b().ids, b().rw, k, row_ix_, n, px_nrm_, px_ids_, px_rw_, strm());
-        cudaEventRecord(m.hand, strm());
+        hipEventRecord(m.hand, strm());
         const size_t pairs = (size_t) n * k;
         cur_ = 1;
-        cudaSetDevice(lane().device);
-        cudaStreamWaitEvent(strm(), m.hand, 0);
-        cudaMemcpyAsync(b().nrm, px_nrm_, (size_t) n * g_.n_embd * 4, cudaMemcpyHostToDevice, strm());
-        cudaMemcpyAsync(b().ids, px_ids_, pairs * 4, cudaMemcpyHostToDevice, strm());
-        cudaMemcpyAsync(b().rw, px_rw_, pairs * 4, cudaMemcpyHostToDevice, strm());
+        hipSetDevice(lane().device);
+        hipStreamWaitEvent(strm(), m.hand, 0);
+        hipMemcpyAsync(b().nrm, px_nrm_, (size_t) n * g_.n_embd * 4, hipMemcpyHostToDevice, strm());
+        hipMemcpyAsync(b().ids, px_ids_, pairs * 4, hipMemcpyHostToDevice, strm());
+        hipMemcpyAsync(b().rw, px_rw_, pairs * 4, hipMemcpyHostToDevice, strm());
         LayerWeights pw = w;   // the layer's experts on this card: its own run of blobs, no staging
         pw.experts = m_.peer_base(l);
         pw.expert_stride = m_.peer_stride(l);
@@ -1016,22 +1017,22 @@ private:
         pw.n_spill = 0;
         const int32_t* remap;
         if (!peer_table.table.empty()) {   // an interior take: the take-aware peer table
-            cudaMemcpyAsync(arena_peer_dev_, peer_table.table.data(), (size_t) g_.n_expert * 4, cudaMemcpyHostToDevice, strm());
+            hipMemcpyAsync(arena_peer_dev_, peer_table.table.data(), (size_t) g_.n_expert * 4, hipMemcpyHostToDevice, strm());
             remap = arena_peer_dev_;
         } else {
             remap = m_.peer_map(l);
         }
         remap_ids(b().ids, pairs, remap, strm());
         local_experts(pw, peer_table.n_blobs, n);   // the peer is told the count its table numbered its blobs with: every id it sees is in range; slot_map null: always true
-        cudaMemcpyAsync(px_out_, b().moe, (size_t) n * g_.n_embd * 4, cudaMemcpyDeviceToHost, strm());
-        cudaEventRecord(lane().hand, strm());
+        hipMemcpyAsync(px_out_, b().moe, (size_t) n * g_.n_embd * 4, hipMemcpyDeviceToHost, strm());
+        hipEventRecord(lane().hand, strm());
         cur_ = 0;
-        cudaSetDevice(lane().device);
+        hipSetDevice(lane().device);
         return n;
     }
     void peer_join(int n) {
-        cudaStreamWaitEvent(strm(), lane_[1].hand, 0);
-        cudaMemcpyAsync(b().gu, px_out_, (size_t) n * g_.n_embd * 4, cudaMemcpyHostToDevice, strm());   // gu is spent
+        hipStreamWaitEvent(strm(), lane_[1].hand, 0);
+        hipMemcpyAsync(b().gu, px_out_, (size_t) n * g_.n_embd * 4, hipMemcpyHostToDevice, strm());   // gu is spent
         peer_rows_add(b().gu, row_ix_, n, b().moe, strm());
     }
 
@@ -1096,13 +1097,13 @@ private:
         Lane& k = lane();
         const int l = g_.visits[(size_t) walk_.steps[(size_t) si].visit].layer;
         const LayerWeights& w = m_.layer(l);
-        return ok(cudaEventRecord(k.freed, k.stream)) && ok(cudaStreamWaitEvent(k.copy, k.freed, 0)) && m_.stage(l, nullptr, k.copy, stage_verdict(m_.layer_arena(l), m_.peer_runs(l)), !beside_) &&
-               ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, k.copy)) &&
-               ok(cudaEventRecord(k.staged, k.copy));
+        return ok(hipEventRecord(k.freed, k.stream)) && ok(hipStreamWaitEvent(k.copy, k.freed, 0)) && m_.stage(l, nullptr, k.copy, stage_verdict(m_.layer_arena(l), m_.peer_runs(l)), !beside_) &&
+               ok(hipMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, k.copy)) &&
+               ok(hipEventRecord(k.staged, k.copy));
     }
     // Before a spilled visit's first product over the staging: on the copy stream's chunk, it waits for the copies, so the
     // sort and the activations' rounding before it run under them.
-    bool staged_ready(const LayerWeights& w) { return !ahead_ || !w.slot_map || ok(cudaStreamWaitEvent(strm(), lane().staged, 0)); }
+    bool staged_ready(const LayerWeights& w) { return !ahead_ || !w.slot_map || ok(hipStreamWaitEvent(strm(), lane().staged, 0)); }
     // A spilled visit's products are queued over the staging: the chunk's next spilled visit's copies may start, or after the
     // chunk's last one, the next chunk's first when that chunk stages ahead too.
     bool staging_read() {
@@ -1113,8 +1114,8 @@ private:
         return stage_ahead(first_spill_);
     }
     std::string staging_failed() {
-        const cudaError_t e = fail_ != cudaSuccess ? fail_ : cudaGetLastError();
-        return std::string("staging a layer's RAM experts failed") + (e != cudaSuccess ? std::string(": ") + cudaGetErrorString(e) : "");
+        const hipError_t e = fail_ != hipSuccess ? fail_ : hipGetLastError();
+        return std::string("staging a layer's RAM experts failed") + (e != hipSuccess ? std::string(": ") + hipGetErrorString(e) : "");
     }
 
     // The slots a short chunk's pairs route to, for the staging: the host waits for the router, as a short chunk reads only a
@@ -1122,8 +1123,8 @@ private:
     // staging's want mask is indexed by, so they mark the mask as they are; a pair the remap left out (-1) marks nothing.
     // Null when the readback failed.
     const uint8_t* routed(int pairs) {
-        if (cudaMemcpyAsync(routed_ids_, b().ids, (size_t) pairs * 4, cudaMemcpyDeviceToHost, strm()) != cudaSuccess ||
-            cudaStreamSynchronize(strm()) != cudaSuccess)
+        if (hipMemcpyAsync(routed_ids_, b().ids, (size_t) pairs * 4, hipMemcpyDeviceToHost, strm()) != hipSuccess ||
+            hipStreamSynchronize(strm()) != hipSuccess)
             return nullptr;
         routed_.assign((size_t) g_.n_expert, 0);
         for (int i = 0; i < pairs; ++i)
@@ -1262,7 +1263,7 @@ private:
     int32_t* arena_peer_dev_ = nullptr;   // second card: the take-aware peer table, uploaded for an interior take
     float* hand_ = nullptr;       // the layer split: page-locked slots of a chunk's rows crossing between the cards
     int tap_slot0_ = 0;           // the first drafter tap's slot
-    cudaEvent_t done_[2] = {};
+    hipEvent_t done_[2] = {};
     int32_t* routed_ids_ = nullptr;   // page-locked: a short chunk's pairs' expert ids, as the router chose them
     std::vector<uint8_t> routed_;     // [slot] whether a pair of the chunk routes to it
     std::vector<int> next_spill_;     // [step] the next step whose layer has RAM experts (-1: none)
@@ -1271,13 +1272,13 @@ private:
     bool ahead_ = false;              // this chunk stages on the copy stream (stage_ahead)
     bool next_long_ = false;          // the read's next chunk stages on the copy stream too
     bool prestaged_ = false;          // the chunk before staged this chunk's first spilled visit
-    cudaError_t fail_ = cudaSuccess;  // the read's first failing call (ok)
+    hipError_t fail_ = hipSuccess;  // the read's first failing call (ok)
 };
 
 }  // namespace
 
 std::unique_ptr<PromptRunner> make_prompt(InklingModel& m, void* stream, std::string& err) {
-    auto p = std::make_unique<Prompt>(m, (cudaStream_t) stream);
+    auto p = std::make_unique<Prompt>(m, (hipStream_t) stream);
     if (!p->init(err)) return nullptr;
     return p;
 }

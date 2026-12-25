@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/hy4flash/dfly_parity.cpp - GPU parity of the DFly2 drafter against a double-precision CPU reference written
 // from the equations in dfly.hpp: the four kernels, the tap, and the whole block pass with the sequential heads on small
 // random weights (the real width E = 3072, the head screen's, with two layers, eight heads and a 300-token vocabulary) over
@@ -9,8 +10,8 @@
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "models/hy4flash/dfly.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -75,14 +76,14 @@ Mat rand_mat(uint64_t rows, uint64_t cols, float sd) {
 template <class T>
 T* upload(const std::vector<T>& h) {
     T* d = nullptr;
-    cudaMalloc(&d, std::max<size_t>(h.size() * sizeof(T), 16));
-    basalt::core::device_copy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    hipMalloc(&d, std::max<size_t>(h.size() * sizeof(T), 16));
+    basalt::core::device_copy(d, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice);
     return d;
 }
 template <class T>
 std::vector<T> download(const T* d, size_t n) {
     std::vector<T> h(n);
-    basalt::core::device_copy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
+    basalt::core::device_copy(h.data(), d, n * sizeof(T), hipMemcpyDeviceToHost);
     return h;
 }
 
@@ -104,8 +105,8 @@ void test_kernels() {
         for (float& x : olat) x = gauss(1.f);
         uint16_t* dkvb = upload(kvb.bits);
         float *dq = upload(q), *dol = upload(olat), *dqa = nullptr, *dout = nullptr;
-        cudaMalloc(&dqa, (size_t) rows * H * kDflyRank * 4);
-        cudaMalloc(&dout, (size_t) rows * H * kDflyV * 4);
+        hipMalloc(&dqa, (size_t) rows * H * kDflyRank * 4);
+        hipMalloc(&dout, (size_t) rows * H * kDflyV * 4);
         dfly_absorb_k(dkvb, dq, H * 256, 256, rows, H, dqa, nullptr);
         dfly_expand_v(dkvb, dol, rows, H, dout, nullptr);
         std::vector<double> wa((size_t) rows * H * kDflyRank), wo((size_t) rows * H * kDflyV);
@@ -127,7 +128,7 @@ void test_kernels() {
         const double ea = max_rel(download(dqa, wa.size()), wa), eo = max_rel(download(dout, wo.size()), wo);
         std::printf("kernels heads %d rows %d: absorb_k %.2e expand_v %.2e\n", H, rows, ea, eo);
         CHECK(ea < 1e-5 && eo < 1e-5);
-        cudaFree(dkvb); cudaFree(dq); cudaFree(dol); cudaFree(dqa); cudaFree(dout);
+        hipFree(dkvb); hipFree(dq); hipFree(dol); hipFree(dqa); hipFree(dout);
     }
     {   // absorb_k at the drafter's geometry: microseconds a call and the key rows' bytes over that time
         const int H = 32;
@@ -135,28 +136,28 @@ void test_kernels() {
         std::vector<float> q((size_t) 8 * H * 256, 0.5f);
         uint16_t* dkvb = upload(kvb.bits);
         float *dq = upload(q), *dqa = nullptr;
-        cudaMalloc(&dqa, (size_t) 8 * H * kDflyRank * 4);
-        cudaStream_t bs = nullptr;
-        cudaStreamCreate(&bs);
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
+        hipMalloc(&dqa, (size_t) 8 * H * kDflyRank * 4);
+        hipStream_t bs = nullptr;
+        hipStreamCreate(&bs);
+        hipEvent_t e0, e1;
+        hipEventCreate(&e0);
+        hipEventCreate(&e1);
         for (int rows : {1, 2, 4, 8}) {
             constexpr int kCalls = 200;
             dfly_absorb_k(dkvb, dq, H * 256, 256, rows, H, dqa, nullptr);
-            cudaEventRecord(e0, bs);
+            hipEventRecord(e0, bs);
             for (int i = 0; i < kCalls; ++i) dfly_absorb_k(dkvb, dq, H * 256, 256, rows, H, dqa, bs);
-            cudaEventRecord(e1, bs);
-            cudaEventSynchronize(e1);
+            hipEventRecord(e1, bs);
+            hipEventSynchronize(e1);
             float ms = 0;
-            cudaEventElapsedTime(&ms, e0, e1);
+            hipEventElapsedTime(&ms, e0, e1);
             const double us = 1e3 * ms / kCalls, bytes = (double) H * kDflyNope * kDflyRank * 2;
             std::printf("absorb_k heads %d rows %d: %.1f us a call, %.0f GB/s of key rows\n", H, rows, us, bytes / us / 1e3);
         }
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
-        cudaStreamDestroy(bs);
-        cudaFree(dkvb); cudaFree(dq); cudaFree(dqa);
+        hipEventDestroy(e0);
+        hipEventDestroy(e1);
+        hipStreamDestroy(bs);
+        hipFree(dkvb); hipFree(dq); hipFree(dqa);
     }
     // gather (by cells, and by position) and the gated add
     std::vector<uint16_t> cache(50 * kDflyRowWidth);
@@ -164,7 +165,7 @@ void test_kernels() {
     std::vector<int32_t> cells = {49, 0, 7, 7, 31};
     uint16_t *dc = upload(cache), *dout = nullptr;
     int32_t* dcells = upload(cells);
-    cudaMalloc(&dout, 50 * kDflyRowWidth * 2);
+    hipMalloc(&dout, 50 * kDflyRowWidth * 2);
     dfly_gather_rows(dc, dcells, 5, kDflyRowWidth, dout, nullptr);
     std::vector<uint16_t> got = download(dout, 5 * kDflyRowWidth);
     bool same = true;
@@ -183,9 +184,9 @@ void test_kernels() {
         for (float& x : kv) x = gauss(3.f);
         for (float& x : nw) x = 1.f + gauss(0.5f);
         float *dq = upload(q), *dqa = upload(qa), *dkv = upload(kv), *dnw = upload(nw), *dqc = nullptr;
-        cudaMalloc(&dqc, (size_t) n8 * a.heads * kDflyRowWidth * 4);
+        hipMalloc(&dqc, (size_t) n8 * a.heads * kDflyRowWidth * 4);
         uint8_t* d8 = nullptr;
-        cudaMalloc(&d8, (size_t) n8 * kFp8RowBytes);
+        hipMalloc(&d8, (size_t) n8 * kFp8RowBytes);
         mla_prepare(dq, dqa, dkv, dnw, a, 0, n8, 0, dqc, d8, nullptr);
         std::vector<uint8_t> rows8 = download(d8, (size_t) n8 * kFp8RowBytes);
         dfly_gather_rows_fp8(d8, dcells, 5, dout, nullptr);
@@ -215,19 +216,19 @@ void test_kernels() {
         }
         std::printf("gather fp8 rows: %s\n", exact ? "exact" : "FAIL");
         CHECK(exact);
-        cudaFree(dq); cudaFree(dqa); cudaFree(dkv); cudaFree(dnw); cudaFree(dqc); cudaFree(d8);
+        hipFree(dq); hipFree(dqa); hipFree(dkv); hipFree(dnw); hipFree(dqc); hipFree(d8);
     }
     std::vector<float> gotf;
     std::vector<float> a(300), b(300), g(300);
     for (int i = 0; i < 300; ++i) { a[(size_t) i] = gauss(1.f); b[(size_t) i] = gauss(1.f); g[(size_t) i] = gauss(1.f); }
     float *da = upload(a), *db = upload(b), *dg = upload(g), *dr = nullptr;
-    cudaMalloc(&dr, 300 * 4);
+    hipMalloc(&dr, 300 * 4);
     dfly_gate_add(da, db, dg, 300, dr, nullptr);
     gotf = download(dr, 300);
     bool exact = true;
     for (int i = 0; i < 300; ++i) exact = exact && std::fabs(gotf[(size_t) i] - (a[(size_t) i] + g[(size_t) i] * b[(size_t) i])) < 1e-6f;   // the device fuses the multiply-add
     CHECK(exact);
-    cudaFree(dc); cudaFree(dcells); cudaFree(dout); cudaFree(da); cudaFree(db); cudaFree(dg); cudaFree(dr);
+    hipFree(dc); hipFree(dcells); hipFree(dout); hipFree(da); hipFree(db); hipFree(dg); hipFree(dr);
 }
 
 // ---- the tap -------------------------------------------------------------------------------------------------------------
@@ -251,7 +252,7 @@ void test_tap() {
     CHECK(tap->source_row(101) == -1);          // layer 5's selection is missing
     tap->selection(5, 0, nullptr, -1, nullptr);
     CHECK(tap->source_row(101) == 0 && tap->source_row(102) == -1 && tap->source_row(100) == -1);
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     CHECK(tap->count(0, 0) == 4 && tap->count(1, 0) == -1);
     CHECK(download(tap->cells(0, 0), 4) == cells);
     CHECK(download(tap->hidden_row(1), 16) == h1);
@@ -266,7 +267,7 @@ void test_tap() {
     CHECK(tap->source_row(201) == 0);
     tap->invalidate();
     CHECK(tap->source_row(201) == -1);
-    cudaFree(dh0); cudaFree(dh1); cudaFree(dcells);
+    hipFree(dh0); hipFree(dh1); hipFree(dcells);
 }
 
 // ---- the block pass ------------------------------------------------------------------------------------------------------
@@ -387,20 +388,20 @@ void test_block() {
             std::vector<float> v((size_t) s.elems());
             const bool sink = s.name.find("sink") != std::string::npos, gate = s.name.find("gate") != std::string::npos || s.name.find("confidence") != std::string::npos;
             for (float& x : v) x = sink ? gauss(1.f) : gate ? gauss(0.3f) : 1.f + gauss(0.1f);
-            basalt::core::device_copy(w.slot(s.name), v.data(), v.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(w.slot(s.name), v.data(), v.size() * 4, hipMemcpyHostToDevice);
             rf[s.name] = v;
         } else {
             Mat mat = rand_mat(s.shape[0], s.shape[1], 1.0f / std::sqrt((float) s.shape[1]));
             if (s.q8) {   // what the loader makes of it (core::Conv::Bf16ToQ8_0)
                 mat.q8.resize(s.bytes());
                 basalt::core::quantize_bf16_q8_0(mat.bits.data(), mat.bits.size(), mat.q8.data());
-                basalt::core::device_copy(w.slot(s.name), mat.q8.data(), mat.q8.size(), cudaMemcpyHostToDevice);
+                basalt::core::device_copy(w.slot(s.name), mat.q8.data(), mat.q8.size(), hipMemcpyHostToDevice);
             } else if (s.q4) {   // core::Conv::Bf16ToQ4_0
                 mat.q4.resize(s.bytes());
                 basalt::core::quantize_bf16_q4_0(mat.bits.data(), mat.bits.size(), mat.q4.data());
-                basalt::core::device_copy(w.slot(s.name), mat.q4.data(), mat.q4.size(), cudaMemcpyHostToDevice);
+                basalt::core::device_copy(w.slot(s.name), mat.q4.data(), mat.q4.size(), hipMemcpyHostToDevice);
             } else {
-                basalt::core::device_copy(w.slot(s.name), mat.bits.data(), mat.bits.size() * 2, cudaMemcpyHostToDevice);
+                basalt::core::device_copy(w.slot(s.name), mat.bits.data(), mat.bits.size() * 2, hipMemcpyHostToDevice);
             }
             rm[s.name] = std::move(mat);
         }
@@ -439,8 +440,8 @@ void test_block() {
     env.sel_cap = sel_cap;
     env.embed = [&](int32_t t, float* o) { std::memcpy(o, embed.data() + (size_t) t * E, (size_t) E * 4); return t >= 0 && t < d.vocab; };
     auto run = DflyRunner::create(env, err);
-    cudaStream_t st = nullptr;   // the block pass's MMVQ runs on an explicit stream, as the session's does
-    CHECK(cudaStreamCreate(&st) == cudaSuccess);
+    hipStream_t st = nullptr;   // the block pass's MMVQ runs on an explicit stream, as the session's does
+    CHECK(hipStreamCreate(&st) == hipSuccess);
     CHECK(run != nullptr);
     if (!run) return;
 
@@ -601,9 +602,9 @@ void test_block() {
         CHECK(worst_conf < 3e-2);
         CHECK(checked >= n - 1);
     }
-    cudaStreamDestroy(st);
-    cudaDeviceSynchronize();
-    CHECK(cudaGetLastError() == cudaSuccess);
+    hipStreamDestroy(st);
+    hipDeviceSynchronize();
+    CHECK(hipGetLastError() == hipSuccess);
 }
 
 }  // namespace

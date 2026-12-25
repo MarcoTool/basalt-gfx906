@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "common.hpp"
 
 namespace basalt::core {
@@ -25,7 +26,7 @@ void MtpDrafter::kv_restore(int64_t upto) {
     } else {
         restore(b0, b1);
     }
-    cudaStreamSynchronize(cs_);
+    hipStreamSynchronize(cs_);
 }
 
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
@@ -51,10 +52,10 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
     if (n > 0) {
         if (pf_cap_ < n * per_row) {
-            if (pf_dev_) cudaFree(pf_dev_);
+            if (pf_dev_) hipFree(pf_dev_);
             pf_dev_ = nullptr;
             pf_cap_ = 0;
-            if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {
+            if (hipMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != hipSuccess) {
                 err = "mtp prefill: the input records do not fit";
                 return false;
             }
@@ -73,7 +74,7 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
             stp[i * 4 + 3] = (int32_t) (cell + 1);
             for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell + rope_off();
         }
-        if (cudaMemcpyAsync(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        if (hipMemcpyAsync(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), hipMemcpyHostToDevice, cs_) != hipSuccess) {
             err = "mtp prefill: the input records upload failed";
             return false;
         }
@@ -90,27 +91,27 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
                 if (blk0 < 0 || c + T > blk0 + kRelayRows) {
                     blk0 = c;
                     const int64_t nb = std::min<int64_t>(kRelayRows, n - c);
-                    if (const cudaError_t re = cudaMemcpyAsync(relay_, R_rows + (size_t) c * HCN, (size_t) nb * HCN * sizeof(float),
-                                                               cudaMemcpyDefault, cs_); re != cudaSuccess) {   // (or pinned host rows)
-                        err = std::string("mtp prefill: relaying the rows failed: ") + cudaGetErrorString(re);
+                    if (const hipError_t re = hipMemcpyAsync(relay_, R_rows + (size_t) c * HCN, (size_t) nb * HCN * sizeof(float),
+                                                               hipMemcpyDefault, cs_); re != hipSuccess) {   // (or pinned host rows)
+                        err = std::string("mtp prefill: relaying the rows failed: ") + hipGetErrorString(re);
                         return false;
                     }
                 }
                 rows = relay_ + (size_t) (c - blk0) * HCN;
             }
             if (!capture_prefill_dev(T, err)) return false;
-            if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(Rin_, rows, (size_t) T * HCN * sizeof(float), cudaMemcpyDefault,   // (or pinned host rows)
-                                cs_) != cudaSuccess ||
-                cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
-                err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+            if (hipMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, hipMemcpyDeviceToDevice, cs_) != hipSuccess ||
+                hipMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, hipMemcpyDeviceToDevice, cs_) != hipSuccess ||
+                hipMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, hipMemcpyDeviceToDevice, cs_) != hipSuccess ||
+                hipMemcpyAsync(Rin_, rows, (size_t) T * HCN * sizeof(float), hipMemcpyDefault,   // (or pinned host rows)
+                                cs_) != hipSuccess ||
+                hipGraphLaunch(prefill_dev_exec_[T], cs_) != hipSuccess) {
+                err = std::string("mtp prefill: ") + hipGetErrorString(hipGetLastError());
                 return false;
             }
         }
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+        if (hipStreamSynchronize(cs_) != hipSuccess) {
+            err = std::string("mtp prefill: ") + hipGetErrorString(hipGetLastError());
             return false;
         }
         ms_prefill += ms_since(t0);

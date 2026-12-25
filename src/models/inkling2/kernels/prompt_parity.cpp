@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/prompt_parity.cpp - the Inkling 2 prompt path's kernels at the model's geometry, each against
 // a plain CPU reference (double accumulation) and against the decode kernel it stands in for: the prompt attention (window
 // ring with a staged chunk, full cache; fp16, E4M3 and INT8), the router's scores as one product with the shared selection, the
@@ -20,9 +21,9 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -46,7 +47,7 @@ constexpr int E = kWidth;
 std::mt19937 rng(29);
 int failures = 0;
 bool g_no_bench = false;
-cudaStream_t S = nullptr;   // every launch's stream (a blocking one: the copies back wait for it)
+hipStream_t S = nullptr;   // every launch's stream (a blocking one: the copies back wait for it)
 
 std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) {
     std::normal_distribution<float> d(mean, s);
@@ -56,19 +57,19 @@ std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) {
 }
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
-    cudaMalloc(&p, h.size() * sizeof(T) + 16);
-    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    hipMalloc(&p, h.size() * sizeof(T) + 16);
+    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice);
     return p;
 }
 template <class T> std::vector<T> host(const T* d, size_t n) {
     std::vector<T> h(n);
-    basalt::core::device_copy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
+    basalt::core::device_copy(h.data(), d, n * sizeof(T), hipMemcpyDeviceToHost);
     return h;
 }
 template <class T> T* zeros(size_t n) {
     T* p = nullptr;
-    cudaMalloc(&p, n * sizeof(T) + 16);
-    cudaMemset(p, 0, n * sizeof(T) + 16);
+    hipMalloc(&p, n * sizeof(T) + 16);
+    hipMemset(p, 0, n * sizeof(T) + 16);
     return p;
 }
 // max |a - b| over max |b|, a and b over the same entries
@@ -93,10 +94,10 @@ void same_bits(const char* what, const void* a, const void* b, size_t bytes) {
 }
 double time_us(const std::function<void()>& f, int n = 20) {
     f();
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n; ++i) f();
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / n;
 }
 double h2d(uint16_t h) {
@@ -106,11 +107,11 @@ double h2d(uint16_t h) {
 }
 uint16_t f2h(float f) { return __half_raw(__float2half(f)).x; }
 uint8_t f2e4(float f) {
-    const __nv_fp8_e4m3 q(f);
+    const __hip_fp8_e4m3_fnuz q(f);
     return *reinterpret_cast<const uint8_t*>(&q);
 }
 double e42d(uint8_t c) {
-    __nv_fp8_e4m3 q;
+    __hip_fp8_e4m3_fnuz q;
     *reinterpret_cast<uint8_t*>(&q) = c;
     return (double) (float) q;
 }
@@ -147,7 +148,7 @@ void put_row(Kv kv, const float* x, uint8_t* row, double* got) {
         for (int grp = 0; grp < 8; ++grp) {
             float m = 0.f;
             for (int d = grp * 16; d < grp * 16 + 16; ++d) m = std::max(m, std::fabs(x[d]));
-            const uint32_t sb = (uint32_t) __nv_cvt_float_to_fp8(std::max(m, 6.0f * 0.001953125f) / 6.0f, __NV_SATFINITE, __NV_E4M3);
+            const uint32_t sb = (uint32_t) __hip_cvt_float_to_fp8(std::max(m, 6.0f * 0.001953125f) / 6.0f, __HIP_SATFINITE, __HIP_E4M3);
             row[kHeadDim / 2 + grp] = (uint8_t) sb;
             const double s = e42d((uint8_t) sb);
             for (int d = grp * 16; d < grp * 16 + 16; ++d) {
@@ -344,11 +345,11 @@ void test_attention_prompt() {
                     for (size_t i = 0; i < dec.size() * 4; ++i) h = (h ^ b[i]) * 1099511628211ull;
                     std::printf("  attention_decode output hash %016llx\n", (unsigned long long) h);
                 }
-                cudaFree(ddk);
-                cudaFree(ddv);
-                cudaFree(dpos);
-                cudaFree(scr);
-                cudaFree(dout);
+                hipFree(ddk);
+                hipFree(ddv);
+                hipFree(dpos);
+                hipFree(scr);
+                hipFree(dout);
             }
             // rows 37.. as their own chunk: other blocks, other key sources for positions pos0 .. pos0 + 36
             {
@@ -361,19 +362,19 @@ void test_attention_prompt() {
                 attention_prompt(b, R - 37, out2, S);
                 const std::vector<float> g2 = host(out2, (size_t) (R - 37) * kHeads * kHeadDim);
                 same_bits("  rows 37.. as a chunk of their own", g2.data(), &got[(size_t) 37 * kHeads * kHeadDim], g2.size() * 4);
-                cudaFree(out2);
+                hipFree(out2);
             }
             if (window) {
-                cudaFree(dks);
-                cudaFree(dvs);
+                hipFree(dks);
+                hipFree(dvs);
             }
-            cudaFree(dkc);
-            cudaFree(dvc);
-            cudaFree(dq);
-            cudaFree(drs);
-            cudaFree(dsink);
-            cudaFree(dt);
-            cudaFree(out);
+            hipFree(dkc);
+            hipFree(dvc);
+            hipFree(dq);
+            hipFree(drs);
+            hipFree(dsink);
+            hipFree(dt);
+            hipFree(out);
         }
     // long-context correctness: a 2,048-row chunk across the 4-stage far-tile pipeline and LPT tile order, in each format,
     // with non-wrapping cache capacities against CPU FP64, attention_decode (all 2,048 rows), and sub-chunk invariance
@@ -486,11 +487,11 @@ void test_attention_prompt() {
                 const std::vector<float> dec = host(dout, (size_t) R * kHeads * kHeadDim);
                 std::snprintf(name, sizeof name, "  vs attention_decode (all %d rows)", R);
                 report(name, got, dec, 4e-3);
-                cudaFree(ddk);
-                cudaFree(ddv);
-                cudaFree(dpos);
-                cudaFree(scr);
-                cudaFree(dout);
+                hipFree(ddk);
+                hipFree(ddv);
+                hipFree(dpos);
+                hipFree(scr);
+                hipFree(dout);
             }
             {
                 AttnPromptArgs b = a;
@@ -502,19 +503,19 @@ void test_attention_prompt() {
                 attention_prompt(b, R - sub, out2, S);
                 const std::vector<float> g2 = host(out2, (size_t) (R - sub) * kHeads * kHeadDim);
                 same_bits("  rows 137.. as a chunk of their own", g2.data(), &got[(size_t) sub * kHeads * kHeadDim], g2.size() * 4);
-                cudaFree(out2);
+                hipFree(out2);
             }
             if (window) {
-                cudaFree(dks);
-                cudaFree(dvs);
+                hipFree(dks);
+                hipFree(dvs);
             }
-            cudaFree(dkc);
-            cudaFree(dvc);
-            cudaFree(dq);
-            cudaFree(drs);
-            cudaFree(dsink);
-            cudaFree(dt);
-            cudaFree(out);
+            hipFree(dkc);
+            hipFree(dvc);
+            hipFree(dq);
+            hipFree(drs);
+            hipFree(dsink);
+            hipFree(dt);
+            hipFree(out);
         }
     if (g_no_bench) return;
     // timing: a 2,048-row chunk of a window layer, and of a full layer after 8K, 32K and 128K positions, in each format
@@ -553,15 +554,15 @@ void test_attention_prompt() {
             const char* where = window ? "window" : ctx == 8192 ? "full at 8K" : ctx == 32768 ? "full at 32K" : "full at 128K";
             std::printf("  attention_prompt %s %s, 2048 rows: %.0f us (%.1f TFLOP/s of QK and PV)\n", where, kv_name(kv), us,
                         flop / us / 1e6);
-            cudaFree(kc);
-            cudaFree(vc);
-            cudaFree(st);
-            cudaFree(sv);
-            cudaFree(dq);
-            cudaFree(drs);
-            cudaFree(dsink);
-            cudaFree(dt);
-            cudaFree(out);
+            hipFree(kc);
+            hipFree(vc);
+            hipFree(st);
+            hipFree(sv);
+            hipFree(dq);
+            hipFree(drs);
+            hipFree(dsink);
+            hipFree(dt);
+            hipFree(out);
         }
 }
 
@@ -591,10 +592,10 @@ void test_stage_to_ring() {
         same_bits(name, gk.data(), wk.data(), wk.size());
         std::snprintf(name, sizeof name, "stage_to_ring %s (values)", kv_name(kv));
         same_bits(name, gv.data(), wv.data(), wv.size());
-        cudaFree(dks);
-        cudaFree(dvs);
-        cudaFree(dkr);
-        cudaFree(dvr);
+        hipFree(dks);
+        hipFree(dvs);
+        hipFree(dkr);
+        hipFree(dvr);
     }
 }
 
@@ -615,7 +616,7 @@ void test_router() {
     bk::router(dx, dg, db, R, ra, lg_a, ia, wa, S);
     bk::f32_rows_dot(dx, dg, lg_b, R, NE, E, S);
     bk::router_select(lg_b, db, R, ra, ib, wb, S);
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     const std::vector<float> la = host(lg_a, (size_t) R * NE), lb = host(lg_b, (size_t) R * NE);
     std::vector<double> ref((size_t) R * NE);
     for (int r = 0; r < R; ++r)
@@ -851,16 +852,16 @@ void test_experts(int type) {
             moe_combine(rows, dw + (size_t) r0 * K, W, K, yd + (size_t) r0 * E, S);
         }
         dec = host(yd, (size_t) R * E);
-        cudaFree(start);
-        cudaFree(ng);
-        cudaFree(ddst);
-        cudaFree(dtok);
-        cudaFree(ptr);
-        cudaFree(dtable);
-        cudaFree(dxq);
-        cudaFree(dscr);
-        cudaFree(rows);
-        cudaFree(yd);
+        hipFree(start);
+        hipFree(ng);
+        hipFree(ddst);
+        hipFree(dtok);
+        hipFree(ptr);
+        hipFree(dtable);
+        hipFree(dxq);
+        hipFree(dscr);
+        hipFree(rows);
+        hipFree(yd);
     }
     // the CPU reference on the first 8 rows (exact weights, fp32 activations)
     std::vector<double> ref((size_t) 8 * E, 0.0);
@@ -941,40 +942,40 @@ void test_experts(int type) {
         const double fl = 2.0 * PP * 2 * F * E, fd = 2.0 * PP * F * E;
         std::printf("  MMQ %s experts, 2,048 rows: gate/up %.0f us (%.0f TOP/s), down %.0f us (%.0f TOP/s)\n", type == 40 ? "NVFP4" : "Q8_0",
                     us_gu, fl / us_gu / 1e6, us_d, fd / us_d / 1e6);
-        cudaFree(bids);
-        cudaFree(bb);
-        cudaFree(bt);
-        cudaFree(bd);
-        cudaFree(be);
-        cudaFree(bi);
-        cudaFree(bscr);
-        cudaFree(bxq);
-        cudaFree(bgu);
-        cudaFree(bh);
-        cudaFree(bx);
+        hipFree(bids);
+        hipFree(bb);
+        hipFree(bt);
+        hipFree(bd);
+        hipFree(be);
+        hipFree(bi);
+        hipFree(bscr);
+        hipFree(bxq);
+        hipFree(bgu);
+        hipFree(bh);
+        hipFree(bx);
     }
-    cudaFree(blobs);
-    cudaFree(dids);
-    cudaFree(dw);
-    cudaFree(dx);
-    cudaFree(bounds);
-    cudaFree(tok);
-    cudaFree(dst);
-    cudaFree(rexp);
-    cudaFree(ident);
-    cudaFree(scr);
-    cudaFree(xq);
-    cudaFree(gu);
-    cudaFree(h);
-    cudaFree(y);
-    cudaFree(y2);
+    hipFree(blobs);
+    hipFree(dids);
+    hipFree(dw);
+    hipFree(dx);
+    hipFree(bounds);
+    hipFree(tok);
+    hipFree(dst);
+    hipFree(rexp);
+    hipFree(ident);
+    hipFree(scr);
+    hipFree(xq);
+    hipFree(gu);
+    hipFree(h);
+    hipFree(y);
+    hipFree(y2);
 }
 
 // ---- the NVFP4 experts on the FP4 tensor cores (moe_fp4) ------------------------------------------------------------------------------------
 
 float e4m3_round(float v) {
-    const __nv_fp8_storage_t b = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
-    return __half2float(__half(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3)));
+    const __hip_fp8_storage_t b = __hip_cvt_float_to_fp8(v, __HIP_SATFINITE, __HIP_E4M3);
+    return __half2float(__half(__hip_cvt_fp8_to_halfraw(b, __HIP_E4M3)));
 }
 // x to the E2M1 grid, nearest, ties to the even code, saturating at 6
 float e2m1_round(float x) {
@@ -1135,7 +1136,7 @@ void test_experts_fp4() {
         run(RMAX, dids_w, dx_w, dw_w, yw, true);
         const std::vector<float> gw = host(yw, (size_t) R * E);
         same_bits("  rows 0..255 first in a 8,192-row chunk", gw.data(), got.data(), gw.size() * 4);
-        for (void* q : {(void*) dids_w, (void*) dw_w, (void*) dx_w, (void*) yw}) cudaFree(q);
+        for (void* q : {(void*) dids_w, (void*) dw_w, (void*) dx_w, (void*) yw}) hipFree(q);
     }
     // deterministic fp16 intermediate pipeline matches fp32 down + moe_combine and CPU double
     {
@@ -1171,8 +1172,8 @@ void test_experts_fp4() {
         fp4::run(d, S);
         moe_combine_f16(o16, dw, 100, K, yf2, S);
         same_bits("  fp16 pipeline rows 0..99 alone", host(yf2, (size_t) 100 * E).data(), gf.data(), (size_t) 100 * E * 4);
-        cudaFree(yf2);
-        cudaFree(yf);
+        hipFree(yf2);
+        hipFree(yf);
     }
     // timing at a 2,048-row chunk's shape: 16,384 pairs over the 128 experts
     {
@@ -1187,14 +1188,14 @@ void test_experts_fp4() {
         const double us = time_us([&] { run(RT, bids, bx, bw, by, true); }, 10);
         const double fl = 2.0 * PT * 3 * F * E;
         std::printf("  FP4 experts, 2,048 rows: sort + quantize + gate/up + H + down + sum %.0f us (%.0f TOP/s)\n", us, fl / us / 1e6);
-        cudaFree(bids);
-        cudaFree(bx);
-        cudaFree(bw);
-        cudaFree(by);
+        hipFree(bids);
+        hipFree(bx);
+        hipFree(bw);
+        hipFree(by);
     }
     for (void* p : {(void*) blobs, (void*) dids, (void*) dw, (void*) dx, (void*) bounds, (void*) tok, (void*) dst, (void*) rexp,
                     (void*) toff, (void*) boff, scr, a4x, a4h, (void*) gsx, (void*) gsh, (void*) h, (void*) o, (void*) y, (void*) y2})
-        cudaFree(p);
+        hipFree(p);
 }
 
 // ---- the dense products ------------------------------------------------------------------------------------------------------
@@ -1260,14 +1261,14 @@ void test_dense() {
         report("  vs native_q8_0_mmvq (300 rows)", got, dec, 1e-2);
         const double us = time_us([&] { ctx.run(p, S); });
         std::printf("  %.1f us at 300 rows (%.0f TOP/s)\n", us, 2.0 * R * n_out * cols / us / 1e6);
-        cudaFree(dw);
-        cudaFree(dx);
-        cudaFree(y);
-        cudaFree(yd);
-        cudaFree(xq);
-        cudaFree(xq8);
-        cudaFree(ident);
-        cudaFree(bounds);
+        hipFree(dw);
+        hipFree(dx);
+        hipFree(y);
+        hipFree(yd);
+        hipFree(xq);
+        hipFree(xq8);
+        hipFree(ident);
+        hipFree(bounds);
     }
     // the controllers: [rank][2E] then [2E][rank], BF16
     {
@@ -1301,7 +1302,7 @@ void test_dense() {
             const double t_tiles = time_us([&] { bk::bf16_rows_dot(dx, ddn, h1, R, rank, K2, S); });
             const double t_warp = time_us([&] { bk::bf16_rows_dot(dx, ddn, h3, R, rank, K2, S, false); });
             std::printf("  controller down at %d rows: tiles %.1f us, one warp %.1f us\n", R, t_tiles, t_warp);
-            cudaFree(h3);
+            hipFree(h3);
         }
         {   // fused rms_norm_q8_planes_prompt and attn_gate_q8_planes_prompt vs unfused through prefill::q8
             namespace q8 = basalt::prefill::q8;
@@ -1330,8 +1331,8 @@ void test_dense() {
                 uint16_t* sc_t = zeros<uint16_t>(q8::scale_plane_bytes(n_out, cols) / 2);
                 bk::wgemm::q8_planes(raw, n_out, cols, pl, S);
                 q8::transpose_scales(reinterpret_cast<const uint16_t*>(pl + (size_t) n_out * cols), n_out, cols, sc_t, S);
-                cudaStreamSynchronize(S);
-                cudaFree(raw);
+                hipStreamSynchronize(S);
+                hipFree(raw);
                 return {pl, sc_t};
             };
             std::vector<float> wE_deq, wO_deq;
@@ -1365,8 +1366,8 @@ void test_dense() {
                 q8::gemm(reinterpret_cast<const int8_t*>(wE.planes), wE.sc_t, n_out, E, act_sub, sub_r, ysub, n_out, q8::Epilogue::Store, S);
                 same_bits("  rms_norm_q8_planes rows 37..100 alone", yn_host.data() + (size_t) off_r * n_out,
                           host(ysub, (size_t) sub_r * n_out).data(), (size_t) sub_r * n_out * 4);
-                cudaFree(act_sub);
-                cudaFree(ysub);
+                hipFree(act_sub);
+                hipFree(ysub);
             }
             const double t_n_old = time_us([&] { bk::rms_norm_rows(dx2, dw2, dn, Rq, E, 1e-6f, S); q8::quantize(dn, Rq, E, E, act_ref, S); });
             const double t_n_new = time_us([&] { rms_norm_q8_planes_prompt(dx2, dw2, Rq, 1e-6f, act_new, S); });
@@ -1399,8 +1400,8 @@ void test_dense() {
                 q8::gemm(reinterpret_cast<const int8_t*>(wO.planes), wO.sc_t, n_out, OCols, act_sub, sub_r, ysub, n_out, q8::Epilogue::Store, S);
                 same_bits("  attn_gate_q8_planes rows 37..100 alone", yg_host.data() + (size_t) off_r * n_out,
                           host(ysub, (size_t) sub_r * n_out).data(), (size_t) sub_r * n_out * 4);
-                cudaFree(act_sub);
-                cudaFree(ysub);
+                hipFree(act_sub);
+                hipFree(ysub);
             }
             const double t_g_old = time_us([&] { attn_gate(da2, dyq2, Rq, dg2, S, kProj); q8::quantize(dg2, Rq, OCols, OCols, act_ref, S); });
             const double t_g_new = time_us([&] { attn_gate_q8_planes_prompt(da2, dyq2, kProj, Rq, act_new, S); });
@@ -1409,7 +1410,7 @@ void test_dense() {
             for (void* q : {(void*) dx2, (void*) dw2, (void*) dn, (void*) da2, (void*) dyq2, (void*) dg2,
                             act_ref, act_new, (void*) wE.planes, (void*) wE.sc_t, (void*) wO.planes, (void*) wO.sc_t,
                             (void*) yref, (void*) ynew})
-                cudaFree(q);
+                hipFree(q);
         }
         {   // fused ctrl_down_prompt + ctrl_up_blend_prompt vs unfused (ctrl_pair_norm + bf16_rows_dot + ctrl_blend) and CPU
             const int Rc = 2048;
@@ -1467,17 +1468,17 @@ void test_dense() {
                 ctrl_up_blend_prompt(d_dest, d_msg, d_h_new, dup, Rc, rank, d_o_new, S);
             });
             std::printf("  controller fused at %d rows: %.1f us vs unfused %.1f us (%.2fx)\n", Rc, t_new, t_old, t_old / t_new);
-            cudaFree(d_dest); cudaFree(d_msg); cudaFree(d_pair);
-            cudaFree(d_h_ref); cudaFree(d_h_new); cudaFree(d_o_ref); cudaFree(d_o_new);
-            cudaFree(d_h_sub); cudaFree(d_o_sub);
+            hipFree(d_dest); hipFree(d_msg); hipFree(d_pair);
+            hipFree(d_h_ref); hipFree(d_h_new); hipFree(d_o_ref); hipFree(d_o_new);
+            hipFree(d_h_sub); hipFree(d_o_sub);
         }
-        cudaFree(ddn);
-        cudaFree(dup);
-        cudaFree(dx);
-        cudaFree(h1);
-        cudaFree(h2);
-        cudaFree(o1);
-        cudaFree(o2);
+        hipFree(ddn);
+        hipFree(dup);
+        hipFree(dx);
+        hipFree(h1);
+        hipFree(h2);
+        hipFree(o1);
+        hipFree(o2);
     }
 }
 }  // namespace
@@ -1488,11 +1489,11 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--attention-only") attn_only = true;
         else if (std::string(argv[i]) == "--no-bench") g_no_bench = true;
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
+    if (hipGetDeviceCount(&n) != hipSuccess || n == 0) {
         std::printf("no GPU\n");
         return 77;
     }
-    cudaStreamCreate(&S);
+    hipStreamCreate(&S);
     if (attn_only) {
         test_attention_prompt();
         std::printf("inkling2_prompt_parity (attention): %d failures\n", failures);

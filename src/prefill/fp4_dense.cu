@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/prefill/fp4_dense.cu - see include/basalt/prefill/fp4_dense.hpp.
 // The tile structure follows Infernix's nvfp4_a4_tma_kernel (src/ops/linear/nvfp4/nvfp4_a4_tma.cuh, nvfp4_schedule.cuh,
 // src/ops/common/mbarrier.cuh, mma.cuh): TMA loads into a mbarrier full/empty pipeline, a producer warpgroup beside
@@ -15,11 +17,11 @@
 
 #include "basalt/kernels/silu.cuh"
 
-#include <cuda.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cmath>
@@ -45,9 +47,9 @@ constexpr int kK64 = 2;                   // 64-value MMA steps per stage (stage
 constexpr int kScaleSlots = (kStages + 2) / 2;   // an activation scale tile (256 values) serves two stages
 constexpr int kScaleTileBytes = kBT * 16;        // 256 tokens x 16 groups
 
-void ck(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "fp4 dense: %s: %s", what, cudaGetErrorString(e));
+void ck(hipError_t e, const char* what) {
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "fp4 dense: %s: %s", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -57,69 +59,52 @@ void ck(cudaError_t e, const char* what) {
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(n) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t phase) {
-    asm volatile("{\n.reg .pred done;\nwait_loop_%=:\n"
-                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
-                 "@done bra wait_done_%=;\nbra wait_loop_%=;\nwait_done_%=:\n}\n"
-                 :
-                 : "r"(smem_addr(b)), "r"(phase), "r"(0x989680u)
-                 : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_addr(b)) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t* b, uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_addr(b)), "r"(bytes) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 // Each thread that read a stage with generic-proxy loads orders them before the async-proxy refill (the empty arrive
 // alone orders them only against generic writes).
-__device__ __forceinline__ void fence_reads_before_refill() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+__device__ __forceinline__ void fence_reads_before_refill() { __builtin_trap(); /* HIP port: NVIDIA inline asm removed */ }
 
 __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, int c0, int c1, uint64_t* bar) {
-    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
-                 :
-                 : "r"(smem_addr(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(bar))
-                 : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // The tile at `src` out to the map at (c0, c1); stores_read waits until every store issued has read its tile (the block
 // may then end).
 __device__ __forceinline__ void tma_store_2d(const CUtensorMap* map, int c0, int c1, const void* src) {
-    asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%1, %2}], [%3];"
-                 :
-                 : "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(src))
-                 : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void stores_read() {
-    asm volatile("cp.async.bulk.commit_group;" ::: "memory");
-    asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // 16 bytes to shared memory, the first `n` of them from src and zeros after
 __device__ __forceinline__ void cp16z(void* dst, const void* src, int n) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_addr(dst)), "l"(src), "r"(n) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-                 : "r"(addr));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 __device__ __forceinline__ void ldmatrix_x2(unsigned& r0, unsigned& r1, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(addr));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
     constexpr unsigned short kId = 0;
-    asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
-                   "r"(sfb), "h"(kId), "h"(kId));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 
 // A tensor map as a kernel argument: the descriptor type is aligned more strictly than the hardware needs on newer
@@ -137,7 +122,7 @@ struct Params {
     const float* gs;
     const float* ws[2];   // the matrix scales (SwiGLU: gate, up)
     float* dst;           // the plain product's output (FP32, or BF16 under BF)
-    __nv_bfloat16* hdst;  // SwiGLU's output (BF16)
+    __hip_bfloat16* hdst;  // SwiGLU's output (BF16)
     int64_t ld;
     int tokens, K, tok_tiles;
     float* amax;          // SwiGLU (optional): each token's largest |output|, raised with atomicMax (zeroed by the caller)
@@ -207,12 +192,12 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         }
         mbar_init(&sh.tile_in, 1);
         mbar_init(&sh.tile_out, kConsumerWarps);
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     }
     __syncthreads();
 
     if (threadIdx.x < kProducerThreads) {
-        asm volatile("setmaxnreg.dec.sync.aligned.u32 40;" ::: "memory");
+        __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
         if (threadIdx.x >= 32) return;
         // the producer warp: every lane keeps the ring's pace (so the lanes can each do a share of the copies and
         // prefetches below), the first lane issues the tensor copies
@@ -252,9 +237,9 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 const int t = token_begin + c * 4;
                 cp16z(sh.gs + c * 4, p.gs + t, min(max(p.tokens - t, 0), 4) * 4);
             }
-            asm volatile("cp.async.commit_group;" ::: "memory");
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
-            __syncwarp();
+            __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
+            __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
+            w32_syncwarp();
         }
         const int fetch_at = max(first, ktiles - kFetchStages);
 #pragma unroll 1
@@ -266,7 +251,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                     for (int i = 0; i < 16; ++i) {
                         const int t = token_begin + (int) threadIdx.x * 8 + (i >> 1);
                         if (t < p.tokens)
-                            asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const __nv_bfloat16*>(p.dst) + (int64_t) t * p.ld + row_begin + (i & 1) * 64) : "memory");
+                            __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
                     }
                 }
             }
@@ -295,7 +280,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         return;
     }
 
-    asm volatile("setmaxnreg.inc.sync.aligned.u32 232;" ::: "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     const int ct = (int) threadIdx.x - kProducerThreads;
     const int lane = ct & 31, warp = ct >> 5;
     const int warp_m = warp >> 1, warp_n = warp & 1;   // token quarter, row half
@@ -350,7 +335,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 }
             }
             fence_reads_before_refill();
-            __syncwarp();
+            w32_syncwarp();
             if (lane == 0) mbar_arrive(&sh.empty[stage]);
         }
     };
@@ -363,7 +348,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
             const int stage = kt % kStages;
             mbar_wait(&sh.full[stage], (kt / kStages) & 1u);
             fence_reads_before_refill();
-            __syncwarp();
+            w32_syncwarp();
             if (lane == 0) mbar_arrive(&sh.empty[stage]);
         }
         if constexpr (staged)
@@ -401,9 +386,9 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                             const float uu = __fmul_rn(acc[mm][f + 4][2 * h + e], au);
                             v[e] = __fmul_rn(kernels::silu_quotient(gg), uu);
                         }
-                        const __nv_bfloat162 hv = __floats2bfloat162_rn(v[0], v[1]);   // the amax is of the stored values
+                        const __hip_bfloat162 hv = __floats2bfloat162_rn(v[0], v[1]);   // the amax is of the stored values
                         m = fmaxf(m, fmaxf(fabsf(__low2float(hv)), fabsf(__high2float(hv))));
-                        *reinterpret_cast<__nv_bfloat162*>(pr + (((warp_n * 4 + f) ^ (tl & 7)) << 4)) = hv;
+                        *reinterpret_cast<__hip_bfloat162*>(pr + (((warp_n * 4 + f) ^ (tl & 7)) << 4)) = hv;
                     }
                     amax[mm][h] = m;
                 } else {
@@ -414,19 +399,19 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                     if constexpr (ADD) {
 #pragma unroll
                         for (int f = 0; f < kMmaRows; ++f)
-                            res[f] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(pr + ((f ^ (tl & 7)) << 4)));
+                            res[f] = __bfloat1622float2(*reinterpret_cast<const __hip_bfloat162*>(pr + ((f ^ (tl & 7)) << 4)));
                     }
 #pragma unroll
                     for (int f = 0; f < kMmaRows; ++f) {
                         float2 v = make_float2(__fmul_rn(acc[mm][f][2 * h], alpha), __fmul_rn(acc[mm][f][2 * h + 1], alpha));
                         if constexpr (ADD) v = make_float2(__fadd_rn(res[f].x, v.x), __fadd_rn(res[f].y, v.y));
-                        *reinterpret_cast<__nv_bfloat162*>(pr + ((f ^ (tl & 7)) << 4)) = __floats2bfloat162_rn(v.x, v.y);
+                        *reinterpret_cast<__hip_bfloat162*>(pr + ((f ^ (tl & 7)) << 4)) = __floats2bfloat162_rn(v.x, v.y);
                     }
                 }
             }
         // the tile's writes (generic proxy) are ordered before the store's async-proxy read
         fence_reads_before_refill();
-        __syncwarp();
+        w32_syncwarp();
         if (lane == 0) mbar_arrive(&sh.tile_out);
         if constexpr (SWIGLU) {
             if (p.amax) {   // each token's largest |value|: the four lanes of the token, then one atomic (max is exact)
@@ -436,8 +421,8 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                     for (int h = 0; h < 2; ++h) {
                         const int t = token_begin + warp_m * kWarpTokens + mm * 16 + (lane >> 2) + 8 * h;
                         float m = amax[mm][h];
-                        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
-                        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+                        m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, 1));
+                        m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, 2));
                         if ((lane & 3) == 0 && t < p.tokens) atomicMax(reinterpret_cast<int*>(p.amax + t), __float_as_int(m));
                     }
             }
@@ -498,15 +483,15 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
                     v = *(const float4*) (xr + 16 * b + 4 * i);
                 } else {
                     const uint2 u = *(const uint2*) (xr + 16 * b + 4 * i);
-                    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-                    const float2 c = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+                    const float2 a = __bfloat1622float2(*reinterpret_cast<const __hip_bfloat162*>(&u.x));
+                    const float2 c = __bfloat1622float2(*reinterpret_cast<const __hip_bfloat162*>(&u.y));
                     v = make_float4(a.x, a.y, c.x, c.y);
                 }
                 ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
             }
         }
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        for (int o = 16; o > 0; o >>= 1) ss += w32_shfl_xor(0xffffffffu, ss, o);
         inv_rms = rsqrtf(ss / (float) cols + eps);
     }
     // value c of the row as the quantizer sees it
@@ -516,8 +501,8 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
             v = *(const float4*) (xr + c);
         } else {
             const uint2 u = *(const uint2*) (xr + c);
-            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            const float2 a = __bfloat1622float2(*reinterpret_cast<const __hip_bfloat162*>(&u.x));
+            const float2 b = __bfloat1622float2(*reinterpret_cast<const __hip_bfloat162*>(&u.y));
             v = make_float4(a.x, a.y, b.x, b.y);
         }
         if (NORM) {
@@ -538,8 +523,8 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
                     if constexpr (std::is_same_v<Xn, float>) {
                         *(float4*) (xn + r * cols + 16 * b + 4 * i) = v;
                     } else {
-                        const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
-                        const __nv_bfloat162 c = __floats2bfloat162_rn(v.z, v.w);
+                        const __hip_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+                        const __hip_bfloat162 c = __floats2bfloat162_rn(v.z, v.w);
                         *reinterpret_cast<uint2*>(xn + r * cols + 16 * b + 4 * i) =
                             make_uint2(*reinterpret_cast<const unsigned*>(&a), *reinterpret_cast<const unsigned*>(&c));
                     }
@@ -548,7 +533,7 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
             }
         }
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, o));
     }
     const float g = amax * (1.0f / (6.0f * 448.0f));
     if (lane == 0) gs[r] = g;
@@ -563,8 +548,8 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
             v[4 * i] = t.x; v[4 * i + 1] = t.y; v[4 * i + 2] = t.z; v[4 * i + 3] = t.w;
             m = fmaxf(m, fmaxf(fmaxf(fabsf(t.x), fabsf(t.y)), fmaxf(fabsf(t.z), fabsf(t.w))));
         }
-        const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
-        const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+        const __hip_fp8_storage_t sb = __hip_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __HIP_SATFINITE, __HIP_E4M3);
+        const float sd = __half2float(__half(__hip_cvt_fp8_to_halfraw(sb, __HIP_E4M3)));
         const float sd_g = sd * g;
         const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
         const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
@@ -572,8 +557,7 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             unsigned short c;
-            asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-                : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
+            __builtin_trap(); /* HIP port: NVIDIA inline asm removed */   // the first source is the high nibble
             w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
         }
         *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
@@ -583,16 +567,16 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
 
 // ----------------------------------------------------------------------------------------------------- host
 
-using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
+using EncodeFn = hipError_t (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 EncodeFn encode_fn() {
     static const EncodeFn f = [] {
         void* q = nullptr;
-        cudaDriverEntryPointQueryResult r{};
-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
-            r != cudaDriverEntryPointSuccess) {
-            cudaGetLastError();
+        hipDriverEntryPointQueryResult r{};
+        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, hipEnableDefault, &r) != hipSuccess ||
+            r != hipDriverEntryPointSuccess) {
+            hipGetLastError();
             return (EncodeFn) nullptr;
         }
         return reinterpret_cast<EncodeFn>(q);
@@ -613,7 +597,7 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
     const cuuint64_t dim[2] = {cols, rows}, str[1] = {stride};
     const cuuint32_t box[2] = {box_c, box_r}, es[2] = {1, 1};
     if (f(&m, type, 2, const_cast<void*>(base), dim, str, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
-          swizzle, promo, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
+          swizzle, promo, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != hipSuccess) {
         basalt::log::error("basalt", "fp4 dense: tensor map of %s failed", what);
         std::exit(1);
     }
@@ -625,14 +609,14 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
 int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
 
 template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
-                                             const void* act, int64_t tokens, cudaStream_t s) {
+                                             const void* act, int64_t tokens, hipStream_t s) {
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
     static std::atomic<bool> configured[64];   // the shared-memory opt-in is per device and per kernel
     int dev = 0;
-    ck(cudaGetDevice(&dev), "device");
-    if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
+    ck(hipGetDevice(&dev), "device");
+    if (dev < 0 || dev >= 64) ck(hipErrorInvalidDevice, "device range");
     if (!configured[dev].load(std::memory_order_acquire)) {
-        ck(cudaFuncSetAttribute(kernel<SWIGLU, ADD, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
+        ck(hipFuncSetAttribute(reinterpret_cast<const void*>(kernel<SWIGLU, ADD, BF>), hipFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
         configured[dev].store(true, std::memory_order_release);
     }
     const uint8_t* a = (const uint8_t*) act;
@@ -657,7 +641,7 @@ template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const vo
     p.tok_tiles = (int) ((tokens + kBT - 1) / kBT);
     const int64_t row_tiles = rows / loaded_rows;
     kernel<SWIGLU, ADD, BF><<<(unsigned) (row_tiles * p.tok_tiles), kThreads, kSmem, s>>>(p);
-    ck(cudaGetLastError(), "product");
+    ck(hipGetLastError(), "product");
 }
 
 // `bf16`: the output rows are BF16, written by tensor stores (16-byte aligned, a multiple of 16 bytes apart).
@@ -687,8 +671,8 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
     const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows);
-    ck(cudaGetLastError(), "quantize");
+    quantize_kernel<false><<<grid, 256, 0, (hipStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows);
+    ck(hipGetLastError(), "quantize");
 }
 
 void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs,
@@ -701,9 +685,9 @@ void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
     const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<false, true, __nv_bfloat16><<<grid, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
+    quantize_kernel<false, true, __hip_bfloat16><<<grid, 256, 0, (hipStream_t) stream>>>(reinterpret_cast<const __hip_bfloat16*>(x), codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
                                                                           static_cast<float*>(nullptr), rowmax);
-    ck(cudaGetLastError(), "quantize_amax");
+    ck(hipGetLastError(), "quantize_amax");
 }
 
 void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, int64_t cols, void* act, float* gs, float* xn,
@@ -716,8 +700,8 @@ void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, 
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
     const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps, xn);
-    ck(cudaGetLastError(), "rms_norm_quantize");
+    quantize_kernel<true><<<grid, 256, 0, (hipStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps, xn);
+    ck(hipGetLastError(), "rms_norm_quantize");
 }
 
 void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens,
@@ -728,8 +712,8 @@ void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const
     p.ws[0] = w_scale;
     p.dst = dst;
     p.ld = ld;
-    if (add) launch<false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
-    else launch<false, false>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
+    if (add) launch<false, true>(p, w, nullptr, rows, K, act, tokens, (hipStream_t) stream);
+    else launch<false, false>(p, w, nullptr, rows, K, act, tokens, (hipStream_t) stream);
 }
 
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
@@ -740,7 +724,7 @@ void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, 
     p.ws[0] = w_scale;
     p.dst = reinterpret_cast<float*>(dst);
     p.ld = ld;
-    launch<false, false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
+    launch<false, false, true>(p, w, nullptr, rows, K, act, tokens, (hipStream_t) stream);
 }
 
 void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
@@ -751,7 +735,7 @@ void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t
     p.ws[0] = w_scale;
     p.dst = reinterpret_cast<float*>(dst);
     p.ld = ld;
-    launch<false, true, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
+    launch<false, true, true>(p, w, nullptr, rows, K, act, tokens, (hipStream_t) stream);
 }
 
 void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t rows, int64_t cols, void* act, float* gs,
@@ -765,10 +749,10 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
     const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<true, false, __nv_bfloat16, __nv_bfloat16><<<grid, 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x), codes, scales, gs, (int) cols, cols, rows, w, eps,
-        reinterpret_cast<__nv_bfloat16*>(xn));
-    ck(cudaGetLastError(), "rms_norm_quantize");
+    quantize_kernel<true, false, __hip_bfloat16, __hip_bfloat16><<<grid, 256, 0, (hipStream_t) stream>>>(
+        reinterpret_cast<const __hip_bfloat16*>(x), codes, scales, gs, (int) cols, cols, rows, w, eps,
+        reinterpret_cast<__hip_bfloat16*>(xn));
+    ck(hipGetLastError(), "rms_norm_quantize");
 }
 
 void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
@@ -776,14 +760,14 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
     check(w_gate, w_up, rows, K, tokens, act, dst, ld, "swiglu", true, gs);
     Params p{};
     p.amax = amax;
-    if (amax && cudaMemsetAsync(amax, 0, (size_t) tokens * sizeof(float), (cudaStream_t) stream) != cudaSuccess)
-        ck(cudaGetLastError(), "swiglu amax");
+    if (amax && hipMemsetAsync(amax, 0, (size_t) tokens * sizeof(float), (hipStream_t) stream) != hipSuccess)
+        ck(hipGetLastError(), "swiglu amax");
     p.gs = gs;
     p.ws[0] = s_gate;
     p.ws[1] = s_up;
-    p.hdst = reinterpret_cast<__nv_bfloat16*>(dst);
+    p.hdst = reinterpret_cast<__hip_bfloat16*>(dst);
     p.ld = ld;
-    launch<true, false>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
+    launch<true, false>(p, w_gate, w_up, rows, K, act, tokens, (hipStream_t) stream);
 }
 
 }  // namespace basalt::prefill::fp4_dense

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "run.hpp"
 #include "session_model.hpp"
 #include "../cli/gpu.hpp"

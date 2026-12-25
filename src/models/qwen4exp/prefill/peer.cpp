@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "state.hpp"
 #include "layout.hpp"
@@ -67,7 +68,7 @@ static PeerShare::Dims share_dims(int64_t Tp, int64_t G, const MmqPlan& mp) {
 // card without FP4 tensor cores stops at kPeerNoFp4Rows, the main card's FP4 path being the faster past it.
 static int64_t peer_tokens(int64_t chunk, int dev) {
     int major = 0;
-    const bool no_fp4 = fp4_pack() && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+    const bool no_fp4 = fp4_pack() && hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, dev) == hipSuccess &&
                         major < 10;
     return std::min<int64_t>({chunk, no_fp4 ? kPeerNoFp4Rows : kPeerSlowRows, stream_all_min() - 1});
 }
@@ -91,7 +92,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
     pp->G = pp->T_max;   // one expert never has more rows than the chunk has tokens
     pp->cap_rows = pp->T_max * K;
     int prim = 0;
-    cudaGetDevice(&prim);
+    hipGetDevice(&prim);
     pp->dev = peer->device();
     pp->share = std::make_unique<PeerShare>();
     std::string e2;
@@ -102,7 +103,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
         basalt::core::gpu_mem_info(&fb, &tb);
     }
     if (!ok) {
-        cudaGetLastError();
+        hipGetLastError();
         err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib)";
         return false;
     }

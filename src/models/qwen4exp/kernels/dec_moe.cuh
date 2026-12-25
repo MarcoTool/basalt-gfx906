@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/dec_moe.cuh - see include/basalt/models/qwen4exp/kernels/dec_moe.hpp.  The decode MoE tail's device code: types, helpers and
 // kernel templates, with no kernel of its own in it, so a TU that includes it compiles only the kernels it names.  The kernels
 // are in dec_moe_kernels.cuh and dec_moe_peer.cuh, the launchers in dec_moe_host.cuh.
@@ -125,10 +127,10 @@ __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int t
         int fi = sf, ci = sc;
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
-            const int fu = __shfl_up_sync(0xffffffffu, fi, d), cu = __shfl_up_sync(0xffffffffu, ci, d);
+            const int fu = w32_shfl_up(0xffffffffu, fi, d), cu = w32_shfl_up(0xffffffffu, ci, d);
             if (tid >= d) { fi += fu; ci += cu; }
         }
-        const int ng = __shfl_sync(0xffffffffu, fi, 31), ne = __shfl_sync(0xffffffffu, ci, 31);
+        const int ng = w32_shfl(0xffffffffu, fi, 31), ne = w32_shfl(0xffffffffu, ci, 31);
         int gi = fi - sf, es = ci - sc;
 #pragma unroll
         for (int q = 0; q < kPerLane; ++q) {
@@ -434,10 +436,10 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     if (warp < kDmWarps) {   // entries are at most kDmCap
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
-            const int v = __shfl_up_sync(0xffffffffu, cinc, d);
+            const int v = w32_shfl_up(0xffffffffu, cinc, d);
             if (lane >= d) cinc += v;
         }
-        fb = __ballot_sync(0xffffffffu, is_first);
+        fb = w32_ballot(0xffffffffu, is_first);
         if (lane == 31) s_wtot[warp] = make_int2(__popc(fb), cinc);
     }
     __syncthreads();
@@ -492,12 +494,12 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
 template<int TG, int TU = TG> int dm_glue_blocks() {
     static int b[64] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { hipGetLastError(); return 0; }
     if (b[dev] == 0) {
         int sms = 0, per = 0;
-        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_glue_gu_kernel<TG, TU>, 256, 0) != cudaSuccess) {
-            cudaGetLastError();
+        if (hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_glue_gu_kernel<TG, TU>, 256, 0) != hipSuccess) {
+            hipGetLastError();
             return 0;
         }
         b[dev] = std::max(1, (sms - sms / 8) * per);
@@ -667,10 +669,10 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     if (warp < kDmWarps) {
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
-            const int v = __shfl_up_sync(0xffffffffu, cinc, d);
+            const int v = w32_shfl_up(0xffffffffu, cinc, d);
             if (lane >= d) cinc += v;
         }
-        fb = __ballot_sync(0xffffffffu, is_first);
+        fb = w32_ballot(0xffffffffu, is_first);
         if (lane == 31) s_wtot[warp] = make_int2(__popc(fb), cinc);
     }
     __syncthreads();
@@ -730,12 +732,12 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
 template<int TG> int dm_glue1_blocks() {
     static int b[64] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { hipGetLastError(); return 0; }
     if (b[dev] == 0) {
         int sms = 0, per = 0;
-        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_glue_gu1_kernel<TG>, 256, 0) != cudaSuccess) {
-            cudaGetLastError();
+        if (hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_glue_gu1_kernel<TG>, 256, 0) != hipSuccess) {
+            hipGetLastError();
             return 0;
         }
         b[dev] = std::max(1, (sms - sms / 8) * per);   // as dm_glue_blocks: the side streams keep an eighth
@@ -1300,8 +1302,8 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
                     if (v[i] > best) { best = v[i]; ex = lane + i * 32; }
 #pragma unroll
                 for (int m = 16; m; m >>= 1) {
-                    const float ob = __shfl_xor_sync(0xffffffffu, best, m);
-                    const int oe = __shfl_xor_sync(0xffffffffu, ex, m);
+                    const float ob = w32_shfl_xor(0xffffffffu, best, m);
+                    const int oe = w32_shfl_xor(0xffffffffu, ex, m);
                     if (ob > best || (ob == best && oe < ex)) { best = ob; ex = oe; }
                 }
 #pragma unroll
@@ -1324,11 +1326,11 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
             for (int c = 0; c < n; c += 32) {
                 const int i = c + lane;
                 const unsigned long long p = i < n ? sm.gptr[i] : 0ull;
-                const unsigned int bal = __ballot_sync(0xffffffffu, p != 0ull);
+                const unsigned int bal = w32_ballot(0xffffffffu, p != 0ull);
                 if (p != 0ull) list[base + __popc(bal & ((1u << lane) - 1u))] = p;
                 base += __popc(bal);
             }
-            __syncwarp();   // the lanes' list entries before the ring word
+            w32_syncwarp();   // the lanes' list entries before the ring word
             if (lane == 0) {
                 a.arrive[kDmWarmN] = base;
                 __threadfence();
@@ -1724,12 +1726,12 @@ template<int TG, int TD>
 int dm_vram_tma_blocks() {
     static int known[64] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { hipGetLastError(); return 0; }
     if (known[dev] == 0) {
         int sms = 0, per = 0;
-        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_vram_tma_kernel<TG, TD>, kDmThreads, 0) != cudaSuccess) {
-            cudaGetLastError();
+        if (hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_vram_tma_kernel<TG, TD>, kDmThreads, 0) != hipSuccess) {
+            hipGetLastError();
             per = 0;
         }
         known[dev] = per > 0 ? sms * per : -1;
@@ -1742,12 +1744,12 @@ template<int TG, int TD>
 int dm_vram_blocks() {
     static int known[64] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { hipGetLastError(); return 0; }
     if (known[dev] == 0) {
         int sms = 0, per = 0;
-        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_vram_kernel<TG, TD>, kDmThreads, 0) != cudaSuccess) {
-            cudaGetLastError();
+        if (hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_vram_kernel<TG, TD>, kDmThreads, 0) != hipSuccess) {
+            hipGetLastError();
             per = 0;
         }
         known[dev] = per > 0 ? sms * per : -1;

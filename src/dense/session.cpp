@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/dense/session.cpp - a conversation of the dense stack as a model::ModelSession.
 #include "basalt/core/device_copy.hpp"
 #include "internal.hpp"
@@ -26,9 +27,9 @@ using model::Status;
 Result fail(const std::string& m) { return {Status::Error, m}; }
 
 bool sync_chain(const SessionState& st) {
-    if (cudaStreamSynchronize(st.stream) != cudaSuccess) return false;
+    if (hipStreamSynchronize(st.stream) != hipSuccess) return false;
     for (const SessionState* p = st.peer.get(); p != nullptr; p = p->peer.get())
-        if (cudaStreamSynchronize(p->stream) != cudaSuccess) return false;
+        if (hipStreamSynchronize(p->stream) != hipSuccess) return false;
     return true;
 }
 
@@ -37,12 +38,12 @@ bool sync_chain(const SessionState& st) {
 // One session's device state on the card of model `m` (its layers' cells and recurrent state; on the card that holds layer 0
 // also the logits, the picks and the drafter's state), on the current device.
 bool init_state(Model& m, SessionState& st, std::string& err) {
-    cudaGetDevice(&st.dev);
+    hipGetDevice(&st.dev);
     const Geometry& g = m.g;
-    if (cudaStreamCreateWithPriority(&st.stream, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&st.side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
-        cudaEventCreateWithFlags(&st.fork, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&st.join, cudaEventDisableTiming) != cudaSuccess) {
+    if (hipStreamCreateWithPriority(&st.stream, hipStreamNonBlocking, decode_priority()) != hipSuccess ||
+        hipStreamCreateWithPriority(&st.side, hipStreamNonBlocking, decode_priority()) != hipSuccess ||
+        hipEventCreateWithFlags(&st.fork, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&st.join, hipEventDisableTiming) != hipSuccess) {
         err = "cannot create a CUDA stream";
         return false;
     }
@@ -84,8 +85,8 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     uint8_t* host = nullptr;
     if (n_far > 0 && m.n_attn > 0) {
         const uint64_t hb = session_host_bytes(g, m.o.max_context, m.o.kv_format(), m.o.kv_resident) / (uint64_t) g.attn_layers() * m.n_attn;
-        if (cudaHostAlloc(&st.far_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-            cudaGetLastError();
+        if (hipHostAlloc(&st.far_host, hb, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) {
+            hipGetLastError();
             st.far_host = nullptr;
             err = m.o.arch + ": out of page-locked memory for the streamed K/V (" + std::to_string((unsigned long long) (hb >> 20)) +
                   " MiB); raise --kv-resident or lower --max-context or --max-running";
@@ -207,40 +208,40 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         m.last_fixed = st.pooled.least_backing();
     }
     // (a pooled region is cleared as it is mapped)
-    if (!pooled && ng && cudaMemsetAsync(st.gdn, 0, ng * st.gdn_floats * 4, st.stream) != cudaSuccess) {
+    if (!pooled && ng && hipMemsetAsync(st.gdn, 0, ng * st.gdn_floats * 4, st.stream) != hipSuccess) {
         err = "clearing the recurrent state failed";
         return false;
     }
-    return cudaStreamSynchronize(st.stream) == cudaSuccess;
+    return hipStreamSynchronize(st.stream) == hipSuccess;
 }
 
 // The session's own window graphs gone (captured again on their next run, at the same addresses).
 void drop_graphs(SessionState& st) {
-    for (cudaGraphExec_t& e : st.mtp_wg)
+    for (hipGraphExec_t& e : st.mtp_wg)
         if (e) {
-            cudaGraphExecDestroy(e);
+            hipGraphExecDestroy(e);
             e = nullptr;
         }
     for (auto& per_buffer : st.wg)
-        for (cudaGraphExec_t& e : per_buffer)
+        for (hipGraphExec_t& e : per_buffer)
             if (e) {
-                cudaGraphExecDestroy(e);
+                hipGraphExecDestroy(e);
                 e = nullptr;
             }
     for (auto& per_buffer : st.tree_wg)
-        for (cudaGraphExec_t& e : per_buffer)
+        for (hipGraphExec_t& e : per_buffer)
             if (e) {
-                cudaGraphExecDestroy(e);
+                hipGraphExecDestroy(e);
                 e = nullptr;
             }
-    for (cudaGraphExec_t& e : st.bd_wg)
+    for (hipGraphExec_t& e : st.bd_wg)
         if (e) {
-            cudaGraphExecDestroy(e);
+            hipGraphExecDestroy(e);
             e = nullptr;
         }
-    for (cudaGraphExec_t& e : st.bctx_wg)
+    for (hipGraphExec_t& e : st.bctx_wg)
         if (e) {
-            cudaGraphExecDestroy(e);
+            hipGraphExecDestroy(e);
             e = nullptr;
         }
 }
@@ -248,11 +249,11 @@ void drop_graphs(SessionState& st) {
 // What init_state made, on the current device (the arena frees itself).
 void free_state(SessionState& st) {
     drop_graphs(st);
-    if (st.stream) cudaStreamDestroy(st.stream);
-    if (st.side) cudaStreamDestroy(st.side);
-    if (st.fork) cudaEventDestroy(st.fork);
-    if (st.join) cudaEventDestroy(st.join);
-    if (st.far_host) cudaFreeHost(st.far_host);
+    if (st.stream) hipStreamDestroy(st.stream);
+    if (st.side) hipStreamDestroy(st.side);
+    if (st.fork) hipEventDestroy(st.fork);
+    if (st.join) hipEventDestroy(st.join);
+    if (st.far_host) hipHostFree(st.far_host);
 }
 
 namespace {
@@ -264,9 +265,9 @@ public:
         if (shape_windows_) basalt::log::info("basalt dense tree", "windows %lld, nodes %lld, branches %lld", shape_windows_, shape_nodes_, shape_branches_);
         st_.peer.reset();
         free_state(st_);
-        if (done_) cudaEventDestroy(done_);
-        if (d_hist_) cudaFree(d_hist_);
-        if (h_picks_) cudaFreeHost(h_picks_);
+        if (done_) hipEventDestroy(done_);
+        if (d_hist_) hipFree(d_hist_);
+        if (h_picks_) hipHostFree(h_picks_);
     }
 
     bool init(std::string& err) {
@@ -274,7 +275,7 @@ public:
         block_ = m_.o.drafter == Drafter::Block;
         if (!init_state(m_, st_, err)) return false;
         if (m_.split && !split_session(m_, st_, err)) return false;
-        if (cudaHostAlloc((void**) &h_picks_, kWindow * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
+        if (hipHostAlloc((void**) &h_picks_, kWindow * sizeof(int32_t), hipHostMallocPortable) != hipSuccess) {
             err = "out of page-locked memory";
             return false;
         }
@@ -328,17 +329,17 @@ public:
         if (Result s = settle(pos); !s.ok()) return s;
         if (Result r = draft_chain(anchor, pos, n, st_.stream); !r.ok()) return r;
         // sessions drafting one at a time share the model's window scratch on their own streams: finish before the next begins
-        if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        if (hipStreamSynchronize(st_.stream) != hipSuccess) return fail(m_.o.arch + ": " + hipGetErrorString(hipGetLastError()));
         return {};
     }
 
     // The MTP chain of n drafts after `anchor` (the token at `pos`), queued on `s`.
-    Result draft_chain(int32_t anchor, int64_t pos, int n, cudaStream_t s) {
+    Result draft_chain(int32_t anchor, int64_t pos, int n, hipStream_t s) {
         if (max_window() < 2 || pos < 1 || m_.o.max_context - pos <= 1) return {};
         if (st_.tail_cell != pos - 1) return fail(m_.o.arch + ": the drafter has no row before position " + std::to_string((long long) pos));
         n = (int) std::min<int64_t>(std::clamp(n, 1, max_window() - 1), m_.o.max_context - pos - 1);
         std::string err;
-        cudaMemcpyAsync(st_.win_tok, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, s);
+        hipMemcpyAsync(st_.win_tok, &anchor, sizeof(int32_t), hipMemcpyHostToDevice, s);
         const float* hid = st_.tail;
         const int32_t* tok = st_.win_tok;
         for (int k = 0; k < n; ++k) {
@@ -363,19 +364,19 @@ public:
             if (!ss[(size_t) i] || &ss[(size_t) i]->m_ != &m_) return ModelSession::draft_batch(peers, anchors, pos, n, count);
         }
         for (int i = 0; i < count; ++i)
-            if (!ss[(size_t) i]->done_ && cudaEventCreateWithFlags(&ss[(size_t) i]->done_, cudaEventDisableTiming) != cudaSuccess)
+            if (!ss[(size_t) i]->done_ && hipEventCreateWithFlags(&ss[(size_t) i]->done_, hipEventDisableTiming) != hipSuccess)
                 return fail(m_.o.arch + ": no event");
         // each session's settle (its commit), its drafter history collected; then every history as one batch on the first
         // session's stream, after every session's settle
-        const cudaStream_t s0 = ss[0]->st_.stream;
+        const hipStream_t s0 = ss[0]->st_.stream;
         std::vector<MtpHist> hist((size_t) count);
         for (int i = 0; i < count; ++i) {
             ss[(size_t) i]->hist_out_ = &hist[(size_t) i];
             const Result r = ss[(size_t) i]->settle(pos[i]);
             ss[(size_t) i]->hist_out_ = nullptr;
             if (!r.ok()) return r;
-            cudaEventRecord(ss[(size_t) i]->done_, ss[(size_t) i]->st_.stream);
-            cudaStreamWaitEvent(s0, ss[(size_t) i]->done_, 0);
+            hipEventRecord(ss[(size_t) i]->done_, ss[(size_t) i]->st_.stream);
+            hipStreamWaitEvent(s0, ss[(size_t) i]->done_, 0);
         }
         {
             std::vector<MtpHist> act;
@@ -392,8 +393,8 @@ public:
                 a = b;
             }
             for (const MtpHist& h : act)   // the last kept row waits for the token after it
-                cudaMemcpyAsync(h.st->tail, h.st->hid + (size_t) (h.n - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
-                                cudaMemcpyDeviceToDevice, s0);
+                hipMemcpyAsync(h.st->tail, h.st->hid + (size_t) (h.n - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
+                                hipMemcpyDeviceToDevice, s0);
         }
         // the chains step by step, every chain that goes on as one row of a batched drafter step (mtp_batch)
         std::vector<int> want((size_t) count, 0);
@@ -409,7 +410,7 @@ public:
                 want[(size_t) i] = 0;
                 continue;
             }
-            cudaMemcpyAsync(se.st_.win_tok, &anchors[i], sizeof(int32_t), cudaMemcpyHostToDevice, s0);
+            hipMemcpyAsync(se.st_.win_tok, &anchors[i], sizeof(int32_t), hipMemcpyHostToDevice, s0);
             most = std::max(most, want[(size_t) i]);
         }
         std::vector<MtpRow> rows;
@@ -440,8 +441,8 @@ public:
                 ss[(size_t) i]->st_.tail_cell = -1;   // cell pos - 1 holds the right pair now
                 ss[(size_t) i]->n_draft_ = want[(size_t) i];
             }
-        cudaEventRecord(ss[0]->done_, s0);
-        for (int i = 1; i < count; ++i) cudaStreamWaitEvent(ss[(size_t) i]->st_.stream, ss[0]->done_, 0);
+        hipEventRecord(ss[0]->done_, s0);
+        for (int i = 1; i < count; ++i) hipStreamWaitEvent(ss[(size_t) i]->st_.stream, ss[0]->done_, 0);
         return {};
     }
 
@@ -494,22 +495,22 @@ public:
             act_width.push_back(w);
         }
         if (act_ss.empty()) return {};
-        if (!done_ && cudaEventCreateWithFlags(&done_, cudaEventDisableTiming) != cudaSuccess) return fail(m_.o.arch + ": no event");
+        if (!done_ && hipEventCreateWithFlags(&done_, hipEventDisableTiming) != hipSuccess) return fail(m_.o.arch + ": no event");
         std::string err;
         const int n_act = (int) act_ss.size();
-        const cudaStream_t s0 = act_sts[0]->stream;
+        const hipStream_t s0 = act_sts[0]->stream;
         for (int i = 0; i < n_act;) {
             int k = 0, rows = 0;
             while (i + k < n_act && rows + act_width[(size_t) (i + k)] <= m_.rows) rows += act_width[(size_t) (i + k++)];
             if (!block_draft_batch(m_, act_sts.data() + i, act_anchors.data() + i, act_pos.data() + i, act_width.data() + i, k, err, s0)) {
-                (void) cudaStreamSynchronize(s0);
-                (void) cudaGetLastError();
+                (void) hipStreamSynchronize(s0);
+                (void) hipGetLastError();
                 return fail(err);
             }
             i += k;
         }
-        cudaEventRecord(done_, s0);
-        for (int i = 1; i < n_act; ++i) cudaStreamWaitEvent(act_sts[(size_t) i]->stream, done_, 0);
+        hipEventRecord(done_, s0);
+        for (int i = 1; i < n_act; ++i) hipStreamWaitEvent(act_sts[(size_t) i]->stream, done_, 0);
         for (int i = 0; i < count; ++i)
             if (!ss[(size_t) i]->join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
         for (int i = 0; i < n_act; ++i) act_ss[(size_t) i]->n_draft_ = std::min(share, act_width[(size_t) i] - 1);   // all the block's, as solo
@@ -524,8 +525,8 @@ public:
                     has_tree_ = false;
                     return {};
                 }
-                if (cudaMemcpyAsync(&h_dtree_, st_.dtree, sizeof(kernels::DraftTree), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
-                    cudaStreamSynchronize(st_.stream) != cudaSuccess)
+                if (hipMemcpyAsync(&h_dtree_, st_.dtree, sizeof(kernels::DraftTree), hipMemcpyDeviceToHost, st_.stream) != hipSuccess ||
+                    hipStreamSynchronize(st_.stream) != hipSuccess)
                     return fail(m_.o.arch + ": the UBTree drafter failed");
                 if (h_dtree_.n_nodes < 2 || h_dtree_.n_nodes > kWindow)
                     return fail(m_.o.arch + ": invalid UBTree node count");
@@ -564,9 +565,9 @@ public:
                 n = 0;
                 return {};
             }
-            if (cudaMemcpyAsync(ids, st_.dids, (size_t) n * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
-                cudaMemcpyAsync(conf, st_.dconf, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
-                cudaStreamSynchronize(st_.stream) != cudaSuccess)
+            if (hipMemcpyAsync(ids, st_.dids, (size_t) n * sizeof(int32_t), hipMemcpyDeviceToHost, st_.stream) != hipSuccess ||
+                hipMemcpyAsync(conf, st_.dconf, (size_t) n * sizeof(float), hipMemcpyDeviceToHost, st_.stream) != hipSuccess ||
+                hipStreamSynchronize(st_.stream) != hipSuccess)
                 return fail(m_.o.arch + ": the block drafter failed");
             return {};
         }
@@ -577,8 +578,8 @@ public:
             n = 0;
             return {};
         }
-        if (cudaMemcpyAsync(h, st_.lp, (size_t) n_draft_ * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
-                            st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess)
+        if (hipMemcpyAsync(h, st_.lp, (size_t) n_draft_ * kernels::kLogprobStride * sizeof(float), hipMemcpyDeviceToHost,
+                            st_.stream) != hipSuccess || hipStreamSynchronize(st_.stream) != hipSuccess)
             return fail(m_.o.arch + ": the drafter failed");
         for (int k = 0; k < n; ++k) {
             const float* r = h + (size_t) k * kernels::kLogprobStride;
@@ -631,7 +632,7 @@ public:
         }
         if (!prepare_draw(r_draw, err)) return fail(err);
         if (use_tree) sampling_.row_offsets = st_.dtree->depth;
-        if (drafter_) cudaMemcpyAsync(st_.win_tok, r.tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st_.stream);
+        if (drafter_) hipMemcpyAsync(st_.win_tok, r.tokens, (size_t) T * sizeof(int32_t), hipMemcpyHostToDevice, st_.stream);
         const bool check_tree = !use_tree && st_.dtree && T > 1 && core::exp_flag("dense-tree-check") > 0;
         kernels::DraftTree chain{};
         if (check_tree) {
@@ -642,7 +643,7 @@ public:
                 chain.depth[t] = t;
                 chain.mask[t] = t == 31 ? ~0u : (1u << (t + 1)) - 1;
             }
-            if (cudaMemcpyAsync(st_.dtree, &chain, sizeof(chain), cudaMemcpyHostToDevice, st_.stream) != cudaSuccess)
+            if (hipMemcpyAsync(st_.dtree, &chain, sizeof(chain), hipMemcpyHostToDevice, st_.stream) != hipSuccess)
                 return fail(m_.o.arch + ": copying the diagnostic tree failed");
         }
         // A tree whose every node extends its predecessor is the ordinary causal window.
@@ -654,12 +655,12 @@ public:
         if (spec_tree) {
             kernels::tree_verify_sample(st_.logits, (int) g_.n_vocab, T, st_.dtree, st_.picks,
                                         sampling_.temperature, sampling_.seed, sampling_.counter, st_.dtree_out, st_.stream);
-            cudaMemcpyAsync(&h_tv, st_.dtree_out, sizeof(h_tv), cudaMemcpyDeviceToHost, st_.stream);
+            hipMemcpyAsync(&h_tv, st_.dtree_out, sizeof(h_tv), hipMemcpyDeviceToHost, st_.stream);
         }
-        if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
-                                      cudaMemcpyDeviceToHost, st_.stream);
-        cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
-        if (core::window_sync::host_sync(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        if (r.logits && !use_tree) hipMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
+                                      hipMemcpyDeviceToHost, st_.stream);
+        hipMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), hipMemcpyDeviceToHost, st_.stream);
+        if (core::window_sync::host_sync(st_.stream) != hipSuccess) return fail(m_.o.arch + ": " + hipGetErrorString(hipGetLastError()));
         if (use_tree) {
             int path[kWindow];
             int32_t out_tok[kWindow];
@@ -692,7 +693,7 @@ public:
             bool need_compact = false;
             for (int k = 1; k < L; ++k) need_compact = need_compact || (path[k] != k);
             if (need_compact) {
-                const cudaStream_t s = st_.stream;
+                const hipStream_t s = st_.stream;
                 const int H = g_.n_embd, C = g_.conv_channels(), HV = g_.gdn_v_heads;
                 WindowScratch& b = m_.ws;
                 kernels::TreePath tp{};
@@ -737,9 +738,9 @@ public:
             pend_pos_ = r.pos;
             pend_T_ = L;
             for (int k = 0; k < L; ++k) output_row_[k] = path[k];
-            if (r.logits && (cudaMemcpyAsync(r.logits, st_.logits + (size_t) path[L - 1] * g_.n_vocab,
-                                              (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
-                             cudaStreamSynchronize(st_.stream) != cudaSuccess))
+            if (r.logits && (hipMemcpyAsync(r.logits, st_.logits + (size_t) path[L - 1] * g_.n_vocab,
+                                              (size_t) g_.n_vocab * sizeof(float), hipMemcpyDeviceToHost, st_.stream) != hipSuccess ||
+                             hipStreamSynchronize(st_.stream) != hipSuccess))
                 return fail(m_.o.arch + ": the accepted tree logits copy failed");
             *r.tree_accepted = L - 1;
             if (r.row_tokens) std::copy(out_tok, out_tok + L, r.row_tokens);
@@ -770,7 +771,7 @@ protected:
     bool batch_ready() const override { return max_window() <= kernels::kDecMaxT; }
     int64_t batch_context() const override { return m_.o.max_context; }
     model::BatchShared& batch_shared() override { return m_.batch; }
-    cudaStream_t batch_stream() const override { return st_.stream; }
+    hipStream_t batch_stream() const override { return st_.stream; }
     // a layer split's forward runs its two cards' graphs itself (forward_batch)
     bool batch_captured() const override { return !m_.split; }
     bool batch_key_per_seg() const override { return false; }
@@ -794,8 +795,8 @@ protected:
             return false;
         }
         for (const SessionState* p = st_.peer.get(); p != nullptr; p = p->peer.get())
-            if (core::window_sync::host_sync(p->stream) != cudaSuccess) {
-            err = cudaGetErrorString(cudaGetLastError());
+            if (core::window_sync::host_sync(p->stream) != hipSuccess) {
+            err = hipGetErrorString(hipGetLastError());
             return false;
         }
         batch_use_tree_ = has_tree_ && r.tree_accepted != nullptr && r.n_tokens >= 2 &&
@@ -838,7 +839,7 @@ protected:
         for (int i = 0; i < v.n; ++i) {
             Session& se = *static_cast<Session*>(v.ss[i]);
             if (se.drafter_)
-                cudaMemcpyAsync(se.st_.win_tok, v.reqs[i].tokens, (size_t) v.reqs[i].n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
+                hipMemcpyAsync(se.st_.win_tok, v.reqs[i].tokens, (size_t) v.reqs[i].n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, v.stream);
         }
         if (m_.split) return true;   // forward_batch stages both cards
         std::vector<BatchSeg> segs;
@@ -864,24 +865,24 @@ protected:
         const WindowScratch& b = m_.ws;
         const size_t row = (size_t) sg.row0, T = (size_t) sg.rows, H = (size_t) g_.n_embd;
         if (m_.o.drafter == Drafter::Block)
-            cudaMemcpyAsync(st_.dacc, b.dacc + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+            hipMemcpyAsync(st_.dacc, b.dacc + row * H, T * H * sizeof(float), hipMemcpyDeviceToDevice, v.stream);
         if (st_.hid)
-            cudaMemcpyAsync(st_.hid, b.xn + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
-        cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+            hipMemcpyAsync(st_.hid, b.xn + row * H, T * H * sizeof(float), hipMemcpyDeviceToDevice, v.stream);
+        hipMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), hipMemcpyDeviceToDevice, v.stream);
         pend_pos_ = r.pos;
         pend_T_ = r.n_tokens;
-        if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (r.n_tokens - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, v.stream);
+        if (r.logits) hipMemcpyAsync(r.logits, st_.logits + (size_t) (r.n_tokens - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, hipMemcpyDeviceToHost, v.stream);
     }
 
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         const model::DecodeRequest& r = v.reqs[i];
         const int T = r.n_tokens;
         draw(T, v.stream);
-        cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, v.stream);
+        hipMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), hipMemcpyDeviceToHost, v.stream);
         if (batch_use_tree_) {
             batch_use_tree_ = false;
-            if (cudaStreamSynchronize(v.stream) != cudaSuccess) {
-                err = m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError());
+            if (hipStreamSynchronize(v.stream) != hipSuccess) {
+                err = m_.o.arch + ": " + hipGetErrorString(hipGetLastError());
                 return nullptr;
             }
             int path[kWindow];
@@ -978,16 +979,16 @@ public:
         }
         // the chunks run on the model's prompt stream (the lowest priority: decode windows of other sessions may run beside
         // them), after whatever the session queued; the session's own stream waits for them
-        const cudaStream_t ps = m_.pre_stream;
-        cudaEventRecord(m_.pre_in, st_.stream);
-        cudaStreamWaitEvent(ps, m_.pre_in, 0);
+        const hipStream_t ps = m_.pre_stream;
+        hipEventRecord(m_.pre_in, st_.stream);
+        hipStreamWaitEvent(ps, m_.pre_in, 0);
         struct OnPrompt {
             SessionState& st;
             Model& m;
-            cudaStream_t own, ps;
+            hipStream_t own, ps;
             ~OnPrompt() {
-                cudaEventRecord(m.pre_out, ps);
-                cudaStreamWaitEvent(own, m.pre_out, 0);
+                hipEventRecord(m.pre_out, ps);
+                hipStreamWaitEvent(own, m.pre_out, 0);
                 st.stream = own;
             }
         } on_prompt{st_, m_, st_.stream, ps};
@@ -1003,7 +1004,7 @@ public:
             for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
             std::string err;
             if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside)) return fail(err);
-            if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+            if (hipStreamSynchronize(st_.stream) != hipSuccess) return fail(m_.o.arch + ": " + hipGetErrorString(hipGetLastError()));
             at += n;
             if (r.progress) r.progress(at);
             if (at < r.n_tokens && r.stop && r.stop()) break;
@@ -1061,7 +1062,7 @@ public:
             }
             std::string err;
             if (!forward_chunk(m_, st_, nullptr, rows + (size_t) at * g_.n_embd, n, pos + at, pos3.data(), err)) return fail(err);
-            if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+            if (hipStreamSynchronize(st_.stream) != hipSuccess) return fail(m_.o.arch + ": " + hipGetErrorString(hipGetLastError()));
             at += n;
         }
         if (grid) st_.rope_delta += std::max(nx, ny) - n_rows;
@@ -1141,7 +1142,7 @@ public:
 
     // No cache to lend: all it holds is state the driver moves to host memory. Both cards' work is finished first.
     Result set_low_memory(bool, int64_t&) override {
-        if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        if (!sync_chain(st_)) return fail(m_.o.arch + ": " + hipGetErrorString(hipGetLastError()));
         return {};
     }
 
@@ -1213,7 +1214,7 @@ public:
 
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": invalid cell count");
-        if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        if (!sync_chain(st_)) return fail(m_.o.arch + ": " + hipGetErrorString(hipGetLastError()));
         kv.clear();
         // a layer's array: its first `split` bytes on the card (`dev`, cells cs_now apart), the rest streamed (`far`, host memory)
         int64_t cs_now = 0;
@@ -1222,7 +1223,7 @@ public:
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                 const size_t a = at < split ? std::min(n, split - at) : 0;
                 return (a == 0 || core::cells_copy(p, (uint8_t*) dev, at, a, row, cs_now, true)) &&
-                       (a == n || basalt::core::device_copy(p + a, (const uint8_t*) far_buf + (at + a - split), n - a, cudaMemcpyDefault) == cudaSuccess);
+                       (a == n || basalt::core::device_copy(p + a, (const uint8_t*) far_buf + (at + a - split), n - a, hipMemcpyDefault) == hipSuccess);
             });
         };
         for (size_t i = 0; i < kv_layers() + (drafter_ ? 1 : 0); ++i) {
@@ -1263,7 +1264,7 @@ public:
     }
 
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
-        if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        if (!sync_chain(st_)) return fail(m_.o.arch + ": " + hipGetErrorString(hipGetLastError()));
         if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
         if (Result b = kv_back(positions); !b.ok()) return b;
@@ -1272,7 +1273,7 @@ public:
             return from.size() >= bytes && from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
                 const size_t a = at < split ? std::min(n, split - at) : 0;
                 return (a == 0 || core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, a, row, cs_now, false)) &&
-                       (a == n || basalt::core::device_copy((uint8_t*) far_buf + (at + a - split), p + a, n - a, cudaMemcpyDefault) == cudaSuccess);
+                       (a == n || basalt::core::device_copy((uint8_t*) far_buf + (at + a - split), p + a, n - a, hipMemcpyDefault) == hipSuccess);
             });
         };
         for (size_t i = 0; i < kv.size(); ++i) {
@@ -1332,8 +1333,8 @@ public:
         kernels::sample_tokens(st_.logits + (size_t) row * g_.n_vocab, 1, g_.n_vocab,
                                history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr, history_len_, sp,
                                st_.picks, st_.stream);
-        if (cudaMemcpyAsync(h_picks_, st_.picks, sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
-            cudaStreamSynchronize(st_.stream) != cudaSuccess)
+        if (hipMemcpyAsync(h_picks_, st_.picks, sizeof(int32_t), hipMemcpyDeviceToHost, st_.stream) != hipSuccess ||
+            hipStreamSynchronize(st_.stream) != hipSuccess)
             return fail("the masked draw failed");
         token = h_picks_[0];
         return {};
@@ -1345,7 +1346,7 @@ public:
         if (!lp_buffers(e)) return fail(e);
         float* d_out = lp_buf_ + kernels::row_logprobs_scratch_floats(kWindow, g_.n_vocab);
         int32_t* d_picks = reinterpret_cast<int32_t*>(d_out + (size_t) kWindow * kernels::kLogprobStride);
-        if (cudaMemcpyAsync(d_picks, picks, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, st_.stream) != cudaSuccess)
+        if (hipMemcpyAsync(d_picks, picks, (size_t) n * sizeof(int32_t), hipMemcpyHostToDevice, st_.stream) != hipSuccess)
             return fail("row_logprobs: the picks copy failed");
         bool contiguous = true;
         for (int i = 1; i < n; ++i) contiguous = contiguous && output_row_[row0 + i] == output_row_[row0] + i;
@@ -1356,16 +1357,16 @@ public:
                 kernels::row_logprobs(st_.logits + (size_t) output_row_[row0 + i] * g_.n_vocab, 1, g_.n_vocab,
                                       d_picks + i, top, d_out + (size_t) i * kernels::kLogprobStride, lp_buf_, st_.stream);
         }
-        if (cudaMemcpyAsync(out, d_out, (size_t) n * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
-                            st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess)
+        if (hipMemcpyAsync(out, d_out, (size_t) n * kernels::kLogprobStride * sizeof(float), hipMemcpyDeviceToHost,
+                            st_.stream) != hipSuccess || hipStreamSynchronize(st_.stream) != hipSuccess)
             return fail("row_logprobs: the kernel failed");
         return {};
     }
 
     Result copy_logits(int row, float* out) override {
         if (row < 0 || row >= kWindow) return fail("copy_logits: row out of range");
-        cudaStreamSynchronize(st_.stream);
-        if (basalt::core::device_copy(out, st_.logits + (size_t) output_row_[row] * g_.n_vocab, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+        hipStreamSynchronize(st_.stream);
+        if (basalt::core::device_copy(out, st_.logits + (size_t) output_row_[row] * g_.n_vocab, (size_t) g_.n_vocab * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
             return fail("the logits copy failed");
         return {};
     }
@@ -1402,11 +1403,11 @@ private:
     // The last window's accepted rows go into the recurrent state once the next call says where it starts.
     bool join_commit() {
         if (!commit_pending_) return true;
-        if (m_.n_gdn) cudaStreamWaitEvent(st_.stream, st_.join, 0);
+        if (m_.n_gdn) hipStreamWaitEvent(st_.stream, st_.join, 0);
         if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
                 if (card.n_gdn == 0) return;
                 const core::OnDevice on(dev);
-                cudaStreamWaitEvent(ss.stream, ss.join, 0);
+                hipStreamWaitEvent(ss.stream, ss.join, 0);
             })) return false;
         commit_pending_ = false;
         return true;
@@ -1423,7 +1424,7 @@ private:
             st_.alt_ready = false;
             st_.state_written = false;
             if (m_.n_gdn &&
-                cudaMemsetAsync(st_.gdn, 0, (size_t) m_.n_gdn * st_.gdn_floats * 4, st_.stream) != cudaSuccess)
+                hipMemsetAsync(st_.gdn, 0, (size_t) m_.n_gdn * st_.gdn_floats * 4, st_.stream) != hipSuccess)
                 return fail("clearing the recurrent state failed");
             bool cleared = true;
             if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
@@ -1431,7 +1432,7 @@ private:
                 ss.alt_ready = false;
                 ss.state_written = false;
                 if (card.n_gdn &&
-                    cudaMemsetAsync(ss.gdn, 0, (size_t) card.n_gdn * ss.gdn_floats * 4, ss.stream) != cudaSuccess)
+                    hipMemsetAsync(ss.gdn, 0, (size_t) card.n_gdn * ss.gdn_floats * 4, ss.stream) != hipSuccess)
                     cleared = false;
             })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
             if (!cleared) return fail("clearing the recurrent state failed");
@@ -1464,10 +1465,10 @@ private:
         st_.state_written = false;
         if (written && n != 1) return fail(m_.o.arch + ": a one-row window's state was written in place and its row is not kept");
         if (n > 0 && !swapped && m_.n_gdn) {
-            cudaEventRecord(st_.fork, st_.stream);
-            cudaStreamWaitEvent(st_.side, st_.fork, 0);
+            hipEventRecord(st_.fork, st_.stream);
+            hipStreamWaitEvent(st_.side, st_.fork, 0);
             commit_window(m_, st_, (int) n, st_.side, written);
-            cudaEventRecord(st_.join, st_.side);
+            hipEventRecord(st_.join, st_.side);
             commit_pending_ = true;
         }
         if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
@@ -1477,10 +1478,10 @@ private:
             const bool card_written = ss.state_written;
             ss.state_written = false;
             if (n > 0 && !card_swapped && card.n_gdn) {
-                cudaEventRecord(ss.fork, ss.stream);
-                cudaStreamWaitEvent(ss.side, ss.fork, 0);
+                hipEventRecord(ss.fork, ss.stream);
+                hipStreamWaitEvent(ss.side, ss.fork, 0);
                 commit_window(card, ss, (int) n, ss.side, card_written);
-                cudaEventRecord(ss.join, ss.side);
+                hipEventRecord(ss.join, ss.side);
                 commit_pending_ = true;
             }
         })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
@@ -1502,8 +1503,8 @@ private:
                 !mtp_window(m_, st_, st_.tail, st_.win_tok, 1, pend_pos_ - 1, nullptr, nullptr, err, st_.tail_pos3))
                 return fail(err);
             if (n > 1 && !mtp_window(m_, st_, st_.hid, st_.win_tok + 1, (int) n - 1, pend_pos_, nullptr, nullptr, err)) return fail(err);
-            cudaMemcpyAsync(st_.tail, st_.hid + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
-                            cudaMemcpyDeviceToDevice, st_.stream);
+            hipMemcpyAsync(st_.tail, st_.hid + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
+                            hipMemcpyDeviceToDevice, st_.stream);
             st_.tail_cell = pend_pos_ + n - 1;
             st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = (int32_t) (st_.tail_cell + st_.rope_delta);
         }
@@ -1514,12 +1515,12 @@ private:
         const size_t bytes = (size_t) g_.n_vocab * sizeof(float);
         if (dev == nullptr) {
             void* v = nullptr;
-            if (cudaMalloc(&v, bytes) != cudaSuccess) { err = "out of device memory for a logit bias"; return false; }
+            if (hipMalloc(&v, bytes) != hipSuccess) { err = "out of device memory for a logit bias"; return false; }
             owned_.emplace_back(v);
             dev = (float*) v;
         }
         // on the sampling stream itself: a plain cudaMemcpy does not order against it, so a draw could read the previous bias
-        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, st_.stream) != cudaSuccess) { err = "the logit bias upload failed"; return false; }
+        if (hipMemcpyAsync(dev, host, bytes, hipMemcpyHostToDevice, st_.stream) != hipSuccess) { err = "the logit bias upload failed"; return false; }
         return true;
     }
 
@@ -1527,11 +1528,11 @@ private:
         const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
         if (dev == nullptr) {
             void* v = nullptr;
-            if (cudaMalloc(&v, bytes) != cudaSuccess) { err = "out of device memory for a grammar mask"; return false; }
+            if (hipMalloc(&v, bytes) != hipSuccess) { err = "out of device memory for a grammar mask"; return false; }
             owned_.emplace_back(v);
             dev = (uint32_t*) v;
         }
-        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, st_.stream) != cudaSuccess) { err = "the grammar mask upload failed"; return false; }
+        if (hipMemcpyAsync(dev, host, bytes, hipMemcpyHostToDevice, st_.stream) != hipSuccess) { err = "the grammar mask upload failed"; return false; }
         return true;
     }
 
@@ -1539,7 +1540,7 @@ private:
         if (lp_buf_) return true;
         const size_t f = kernels::row_logprobs_scratch_floats(kWindow, g_.n_vocab) + (size_t) kWindow * (kernels::kLogprobStride + 1);
         void* v = nullptr;
-        if (cudaMalloc(&v, f * sizeof(float)) != cudaSuccess) { err = "out of device memory for logprobs"; return false; }
+        if (hipMalloc(&v, f * sizeof(float)) != hipSuccess) { err = "out of device memory for logprobs"; return false; }
         owned_.emplace_back(v);
         lp_buf_ = (float*) v;
         return true;
@@ -1579,18 +1580,18 @@ private:
             if (need > d_hist_cap_) {
                 core::window_sync::host_sync(st_.stream);
                 void* v = nullptr;
-                if (cudaMalloc(&v, need * sizeof(int32_t)) != cudaSuccess) {
-                    (void) cudaGetLastError();
+                if (hipMalloc(&v, need * sizeof(int32_t)) != hipSuccess) {
+                    (void) hipGetLastError();
                     err = "out of device memory for the penalties";
                     return false;
                 }
-                if (d_hist_) cudaFree(d_hist_);
+                if (d_hist_) hipFree(d_hist_);
                 d_hist_ = (int32_t*) v;
                 d_hist_cap_ = need;
             }
-            if (cudaMemcpyAsync(d_hist_, r.history, (size_t) r.n_tokens * (size_t) history_len_ * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, st_.stream) != cudaSuccess) {
-                (void) cudaGetLastError();
+            if (hipMemcpyAsync(d_hist_, r.history, (size_t) r.n_tokens * (size_t) history_len_ * sizeof(int32_t),
+                                hipMemcpyHostToDevice, st_.stream) != hipSuccess) {
+                (void) hipGetLastError();
                 err = "the penalty history upload failed";
                 return false;
             }
@@ -1599,13 +1600,13 @@ private:
     }
 
     void draw(int T) { draw(T, st_.stream); }
-    void draw(int T, cudaStream_t stream) {
+    void draw(int T, hipStream_t stream) {
         kernels::sample_tokens(st_.logits, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_,
                                st_.picks, stream);
     }
 
     struct DevFree {
-        void operator()(void* p) const { cudaFree(p); }
+        void operator()(void* p) const { hipFree(p); }
     };
 
     static constexpr int kHistoryCap = 4096;
@@ -1622,7 +1623,7 @@ private:
     bool batch_use_tree_ = false;
     long long shape_windows_ = 0, shape_nodes_ = 0, shape_branches_ = 0;
     int output_row_[kWindow]{};
-    cudaEvent_t done_ = nullptr;   // a batched drafter pass, for the other sessions' streams
+    hipEvent_t done_ = nullptr;   // a batched drafter pass, for the other sessions' streams
     bool commit_pending_ = false;  // the GDN commit runs on st_.side, not yet joined to st_.stream
     bool wide_ = false;            // the last settled window kept most of a block (block - 2 rows or more)
     int64_t pend_pos_ = 0;

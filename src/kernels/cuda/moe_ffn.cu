@@ -1,12 +1,14 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/moe_ffn.cu - the routed-expert FFN steps of moe_ffn.hpp (the decode experts' products: moe_tile.cu).
 #include "basalt/kernels/moe_ffn.hpp"
 
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -19,7 +21,7 @@ constexpr int kMaxUsed = 16;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += w32_shfl_xor(0xffffffffu, v, o);
     return v;
 }
 
@@ -37,7 +39,7 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
     float m = -INFINITY;
     for (int i = tid; i < n_expert; i += blockDim.x) m = fmaxf(m, l[i]);
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, o));
     if (lane == 0) red[warp] = m;
     __syncthreads();
     m = red[0];
@@ -66,13 +68,13 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
                 if (p[i] > bv) { bv = p[i]; bi = i; }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                const float ov = w32_shfl_xor(0xffffffffu, bv, o);
+                const int oi = w32_shfl_xor(0xffffffffu, bi, o);
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
             if (lane == 0) { top_v[k] = bv; top_i[k] = bi; p[bi] = -2.0f; }
             sum += bv;
-            __syncwarp();
+            w32_syncwarp();
         }
         if (lane == 0) {
             const float inv = 1.0f / fmaxf(sum, 6.103515625e-5f);
@@ -164,9 +166,9 @@ __global__ void combine_kernel(uint16_t* __restrict__ resid, const Y* __restrict
 }
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "%s: %s", what, hipGetErrorString(e));
         std::abort();
     }
 }
@@ -186,7 +188,7 @@ void router(const float* x, const uint16_t* w, int T, int hidden, int rows, floa
         std::abort();
     }
     // a window's tokens over block rows of about four each, so many rows do not walk one block's tokens in turn
-    launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4)), dim3(256), 0, (cudaStream_t) stream, x, w, T,
+    launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4)), dim3(256), 0, (hipStream_t) stream, x, w, T,
                rows, logits, ld);
     check("moe router");
 }
@@ -197,7 +199,7 @@ void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t
         basalt::log::error("basalt", "moe top_k: %d experts, %d used", n_expert, n_used);
         std::abort();
     }
-    launch_pdl(top_k_kernel, dim3(T), dim3(256), 0, (cudaStream_t) stream, logits, ld, n_expert, n_used, idx, wgt);
+    launch_pdl(top_k_kernel, dim3(T), dim3(256), 0, (hipStream_t) stream, logits, ld, n_expert, n_used, idx, wgt);
     check("moe top_k");
 }
 
@@ -207,21 +209,21 @@ void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds,
         basalt::log::error("basalt", "moe group: %d experts, %d pairs", n_expert, T * n_used);
         std::abort();
     }
-    group_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(idx, T * n_used, n_used, n_expert, bounds, tok, dst, exp);
+    group_kernel<<<1, 1024, 0, (hipStream_t) stream>>>(idx, T * n_used, n_used, n_expert, bounds, tok, dst, exp);
     check("moe group");
 }
 
 void combine(uint16_t* resid, const float* y, const float* wgt, const float* sgate, int ld, const float* shared, int T, int n_used,
              int hidden, void* stream) {
     if (T <= 0) return;
-    combine_kernel<float><<<T, 256, 0, (cudaStream_t) stream>>>(resid, y, wgt, sgate, ld, shared, n_used, hidden);
+    combine_kernel<float><<<T, 256, 0, (hipStream_t) stream>>>(resid, y, wgt, sgate, ld, shared, n_used, hidden);
     check("moe combine");
 }
 
 void combine_f16(uint16_t* resid, const uint16_t* y, const float* wgt, const float* sgate, int ld, const float* shared, int T,
                  int n_used, int hidden, void* stream) {
     if (T <= 0) return;
-    combine_kernel<__half><<<T, 256, 0, (cudaStream_t) stream>>>(resid, reinterpret_cast<const __half*>(y), wgt, sgate, ld, shared, n_used, hidden);
+    combine_kernel<__half><<<T, 256, 0, (hipStream_t) stream>>>(resid, reinterpret_cast<const __half*>(y), wgt, sgate, ld, shared, n_used, hidden);
     check("moe combine");
 }
 

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -58,13 +59,13 @@ bool Prefill::Run::finish() {
     // stage can return while later GPUs are still processing the previous chunk.
     ss.ple_prev[0] = prev[0];
     ss.ple_prev[1] = prev[1];
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
-        err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+    if (hipStreamSynchronize(m.cs) != hipSuccess) {
+        err = std::string("prefill: ") + hipGetErrorString(hipGetLastError());
         return false;
     }
     // an expert copy that failed on the copy stream surfaces here, not in the next request
-    if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
-        err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
+    if (const hipError_t cst = hipStreamSynchronize(m.copy); cst != hipSuccess) {
+        err = std::string("prefill: expert copy stream: ") + hipGetErrorString(cst);
         return false;
     }
     static const bool tp_check = basalt::core::exp_flag("qsa_two_pass_check", 0) != 0 &&

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/ernie55/model.cpp - loads an ERNIE-5.5-Flash .basalt pack: dense/attention/mHC weights to GPU 0,
 // BF16 token embeddings to host RAM, output head BF16->Q8_0 on GPU 0, and MXFP4 routed experts via core::ExpertTier.
 #include "models/ernie55/model.hpp"
@@ -13,7 +14,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstring>
@@ -87,13 +88,13 @@ ErnieModel::~ErnieModel() {
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);   // the tensor was placed on the card of its layer
-        cudaFree(t.ptr);
+        hipFree(t.ptr);
     }
     for (size_t c = 0; c < shared_tier_.size(); ++c) {
         core::OnDevice here(card_device((int) c));   // a card's tier backs its slots on its own device
         shared_tier_[c].tier.reset();
-        if (shared_tier_[c].h_x) cudaFreeHost(shared_tier_[c].h_x);
-        if (shared_tier_[c].h_rows) cudaFreeHost(shared_tier_[c].h_rows);
+        if (shared_tier_[c].h_x) hipHostFree(shared_tier_[c].h_x);
+        if (shared_tier_[c].h_rows) hipHostFree(shared_tier_[c].h_rows);
     }
     if (fd_ >= 0) platform::close_fd(fd_);
 }
@@ -242,7 +243,7 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     for (const model::GpuCards::Card& card : c.cards) {
         core::OnDevice here(card.device);
         size_t free_b = 0, total_b = 0;
-        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == hipSuccess ? free_b : 0;
         split_room_.push_back(r);
         room_total += r;
     }
@@ -341,7 +342,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "ernie55: " + err};
-    cudaGetDevice(&device_);
+    hipGetDevice(&device_);
     const Geometry& g = pack_.geo;
 
     desc_.arch = "ernie55";
@@ -419,10 +420,10 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
         core::OnDevice here(d.device);
         const uint64_t past =
             !t.shape.empty() && prefill::mmq::supported(d.type) ? prefill::mmq::read_past_bytes(d.type, (int64_t) t.shape[0]) : 0;
-        if (cudaMalloc(&d.ptr, d.bytes + past) != cudaSuccess) {
+        if (hipMalloc(&d.ptr, d.bytes + past) != hipSuccess) {
             return {model::Status::Error, "ernie55: out of device memory loading " + name};
         }
-        if (past > 0 && cudaMemset((uint8_t*) d.ptr + d.bytes, 0, past) != cudaSuccess) {
+        if (past > 0 && hipMemset((uint8_t*) d.ptr + d.bytes, 0, past) != hipSuccess) {
             return {model::Status::Error, "ernie55: failed to zero read-past tail of " + name};
         }
         core::LoadItem it;
@@ -470,7 +471,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
             size_t free_b = 0, total_b = 0;
             {
                 core::OnDevice here(card_device(head_card()));
-                if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;   // probe failed: no cache
+                if (basalt::core::gpu_mem_info(&free_b, &total_b) != hipSuccess) free_b = 0;   // probe failed: no cache
             }
             const uint64_t avail = free_b > reserve ? (uint64_t) free_b - reserve : 0;
             gpu_cache = avail >= (72ull << 30) ? 96 : avail >= (48ull << 30) ? 64 : avail >= (20ull << 30) ? 32 : 0;

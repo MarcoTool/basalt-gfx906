@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // DeepSeek-V4.1 prompt-chunk sparse MQA on tensor cores: one block per (chunk of 64 keys, group of 16 heads, token).
 // The key rows are gathered once into shared memory and serve as both K and V. The chunk statistics and the merge with
 // the sink follow the layout of the scalar kernel in attn_mqa.cu.
@@ -26,9 +28,9 @@
 #include "cache_rows.cuh"
 #include "mqa_tc_helpers.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <stdexcept>
@@ -160,13 +162,13 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
             const float sc = valid_lane ? (sp[h * 32 + lane] + sp[(M + h) * 32 + lane]) : -INFINITY;
             float mx = sc;
 #pragma unroll
-            for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            for (int o = 16; o; o >>= 1) mx = fmaxf(mx, w32_shfl_xor(0xffffffffu, mx, o));
             const float nm = fmaxf(m[hh], mx);
             const float alpha = __expf(m[hh] - nm);
             const float p = valid_lane ? __expf(sc - nm) : 0.f;
             float sum = p;
 #pragma unroll
-            for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            for (int o = 16; o; o >>= 1) sum += w32_shfl_xor(0xffffffffu, sum, o);
             l[hh] = l[hh] * alpha + sum;
             m[hh] = nm;
             ph[h * kPLd + lane] = __half_as_ushort(__float2half_rn(p));
@@ -283,8 +285,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 const uint8_t* row = comp_base + (size_t) r * kCompRowBytes;
                 const uint4 q = reinterpret_cast<const uint4*>(row)[l16];
                 const uint16_t sc16 = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
-                const __half2 hs0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 & 0xffu), __NV_E4M3)));
-                const __half2 hs1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 >> 8), __NV_E4M3)));
+                const __half2 hs0 = __half2half2(__half(__hip_cvt_fp8_to_halfraw((__hip_fp8_storage_t) (sc16 & 0xffu), __HIP_E4M3)));
+                const __half2 hs1 = __half2half2(__half(__hip_cvt_fp8_to_halfraw((__hip_fp8_storage_t) (sc16 >> 8), __HIP_E4M3)));
                 *reinterpret_cast<uint4*>(dst) = fp4x8_to_h8(q.x, hs0);
                 *reinterpret_cast<uint4*>(dst + 8) = fp4x8_to_h8(q.y, hs0);
                 *reinterpret_cast<uint4*>(dst + 16) = fp4x8_to_h8(q.z, hs1);
@@ -336,17 +338,18 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
 }
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
 }
 
 template <bool kPacked>
-void launch_fused(const MqaArgs& a, bool sparse, cudaStream_t s) {
+void launch_fused(const MqaArgs& a, bool sparse, hipStream_t s) {
+    BASALT_GFX906_STUB("deepseek41 mqa_tc_fused_kernel (f16 mma.sync + ldmatrix, 77 KB LDS)");   // HIP port M0
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (dev < 0 || dev >= 64 || !attr[dev].load(std::memory_order_acquire)) {
-        cudaFuncSetAttribute(mqa_tc_fused_kernel<kPacked>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(mqa_tc_fused_kernel<kPacked>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes);
         if (dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
     }
     mqa_tc_fused_kernel<kPacked><<<dim3(kAttnHeads / kBlockHeads, a.n_tokens), kThreads, kSmemBytes, s>>>(a, sparse);
@@ -356,15 +359,37 @@ void launch_fused(const MqaArgs& a, bool sparse, cudaStream_t s) {
 }  // namespace
 
 void sparse_mqa_tc(const MqaArgs& a, float* workspace, void* stream) {
-    (void) workspace;
     const bool packed = a.win_type == LatentType::Fp8;
     if (a.n_tokens < 1 || a.n_sel > 512 || a.n_sel < 0 || (a.win_type != LatentType::Fp8 && a.win_type != LatentType::F16) ||
         (a.sel && a.n_sel > 0 && a.comp_type != (packed ? LatentType::Fp4 : LatentType::F16)))
         throw std::invalid_argument("sparse_mqa_tc: arguments");
-    cudaStream_t s = (cudaStream_t) stream;
-    const bool sparse = a.sel != nullptr && a.n_sel > 0;
-    if (packed) launch_fused<true>(a, sparse, s);
-    else launch_fused<false>(a, sparse, s);
+    // HIP port: the gfx906 v_dot2 prompt kernel (prefill_attn_g906.cu, one launch for the whole chunk); the portable
+    // path below when it declines (BASALT_G906_ATTN=0)
+    if (sparse_mqa_g906(a, stream)) return;
+    if (a.head0 != 0 || a.heads != kAttnHeads) throw std::invalid_argument("sparse_mqa_tc: a head range needs the gfx906 kernel");
+    sparse_mqa_tc_portable(a, workspace, stream);
+}
+
+void sparse_mqa_tc_portable(const MqaArgs& a, float* workspace, void* stream) {
+    // HIP port: mqa_tc_fused (fp16 mma + ldmatrix, 77 KB of LDS) is out on gfx906; the prompt's tokens go through the
+    // decode path's portable split-K sparse_mqa in groups of kAttnMaxTokens (same chunk math, fp32 throughout; the
+    // fused kernel rounded the queries and the softmax weights to fp16). `workspace` is sized for one group
+    // (attn_batch.cpp z.mws).
+    for (int t0 = 0; t0 < a.n_tokens; t0 += kAttnMaxTokens) {
+        MqaArgs g = a;
+        g.n_tokens = std::min(kAttnMaxTokens, a.n_tokens - t0);
+        const size_t qo = (size_t) t0 * kAttnHeads * kAttnHeadDim;
+        g.q = a.q + qo;
+        g.out = a.out + qo;
+        g.win_start = a.win_start + t0;
+        g.win_n = a.win_n + t0;
+        g.pos = a.pos + t0;
+        if (a.sel && a.n_sel > 0) {
+            g.sel = a.sel + (size_t) t0 * a.n_sel;
+            g.comp_limit = a.comp_limit + t0;
+        }
+        sparse_mqa(g, workspace, stream);
+    }
 }
 
 }  // namespace basalt::models::deepseek41

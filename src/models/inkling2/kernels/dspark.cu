@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/dspark.cu - the DSpark drafter's own kernels (basalt/models/inkling2/dspark_kernels.hpp).
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 
@@ -7,8 +9,8 @@
 #include "../../../kernels/cuda/philox.cuh"
 #include "basalt/models/inkling2/kernels.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <climits>
 #include <stdexcept>
@@ -29,21 +31,21 @@ constexpr int kQ8Row = kWidth / 32 * kQ8Block;
 static_assert(kWidth % kThreads == 0, "the width splits evenly over a block");
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 dspark ") + what + ": " + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("inkling2 dspark ") + what + ": " + hipGetErrorString(e));
 }
 
 __device__ __forceinline__ float bf16f(uint16_t u) { return __uint_as_float((uint32_t) u << 16); }
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    for (int m = 16; m; m >>= 1) v = fmaxf(v, w32_shfl_xor(0xffffffffu, v, m));
     return v;
 }
 
@@ -460,18 +462,18 @@ __global__ void __launch_bounds__(32 * kTilesPerBlock) head_step_kernel(const ui
     if (real) v = capf(approx[row] + screen_acc<kNw4>(w, s, 0, xi, xs, xdd) + fb, cap);
     float m = v;
 #pragma unroll
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, o));
     float e = v > ninf ? __expf(v - m) : 0.0f;
 #pragma unroll
-    for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+    for (int o = 16; o; o >>= 1) e += w32_shfl_xor(0xffffffffu, e, o);
     if (lane == 0) part[tile] = make_float2(m, e);
     for (int k = 0; k < px::kPer; ++k) {
         float bv = v;
         int bi = lane;
 #pragma unroll
         for (int o = 16; o; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            const float ov = w32_shfl_xor(0xffffffffu, bv, o);
+            const int oi = w32_shfl_xor(0xffffffffu, bi, o);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
         if (lane == 0) cand[tile * px::kPer + k] = make_float2(bv, __int_as_float(tile * 32 + bi));
@@ -523,7 +525,7 @@ __device__ __forceinline__ unsigned long long kth_key_delta(px::Final& f, int n_
             int incl = s;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int v = __shfl_up_sync(0xffffffffu, incl, o);
+                const int v = w32_shfl_up(0xffffffffu, incl, o);
                 if (lane >= o) incl += v;
             }
             const int need = f.need, excl = incl - s;
@@ -552,7 +554,7 @@ __device__ __forceinline__ int collect_tiles(px::Final& f, int n_tiles, const fl
     float m = ninf;
     for (int t = tid; t < n_tiles; t += 512) m = fmaxf(m, __ldcg(&part[t].x));
 #pragma unroll
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, o));
     if (lane == 0) f.wmax[warp] = m;
     __syncthreads();
     m = f.wmax[0];
@@ -856,7 +858,7 @@ __global__ void __launch_bounds__(256) split_rnn_kernel(const uint16_t* __restri
 void dspark_mix(const float* tap, int64_t tap_stride, int rows, const DsMixArgs& a, float* out, int64_t out_stride,
                 const int32_t* pos, float* fr, int fr_cap, int32_t* pos3, void* stream) {
     if (rows <= 0) return;
-    mix_kernel<<<dim3((unsigned) rows, kDsMixes), kThreads, 0, (cudaStream_t) stream>>>(tap, tap_stride, a, out, out_stride, pos, fr,
+    mix_kernel<<<dim3((unsigned) rows, kDsMixes), kThreads, 0, (hipStream_t) stream>>>(tap, tap_stride, a, out, out_stride, pos, fr,
                                                                                          fr_cap, pos3);
     check("mix");
 }
@@ -865,14 +867,14 @@ void dspark_block_inputs(const uint16_t* embedding, const int32_t* meta, const f
                          int block, float* x, int32_t* pos3, int32_t* prev, float* state, const float* fr, int fr_cap, float* fr_out,
                          const uint16_t* w1, uint16_t* w1_row, void* stream) {
     if (block < 3) throw std::runtime_error("inkling2 dspark block inputs: a block of at least three rows");
-    block_inputs_kernel<<<(unsigned) block, kThreads, 0, (cudaStream_t) stream>>>(embedding, meta, embed_norm, eps, mask, x, pos3, prev,
+    block_inputs_kernel<<<(unsigned) block, kThreads, 0, (hipStream_t) stream>>>(embedding, meta, embed_norm, eps, mask, x, pos3, prev,
                                                                                     state, fr, fr_cap, fr_out, w1, w1_row);
     check("block inputs");
 }
 
 void dspark_markov_step(const float* ctx_h, const float* ctx_f, const float* bias, const uint16_t* w_sp, const uint16_t* w1_row,
                         const float* state_in, float* state_out, float* latent, void* stream, void* lat_q8) {
-    markov_step_kernel<<<kStepBlocks, kStepWarps * 32, 0, (cudaStream_t) stream>>>(ctx_h, ctx_f, bias, w_sp, w1_row, state_in,
+    markov_step_kernel<<<kStepBlocks, kStepWarps * 32, 0, (hipStream_t) stream>>>(ctx_h, ctx_f, bias, w_sp, w1_row, state_in,
                                                                                     state_out, latent, static_cast<Q81*>(lat_q8));
     check("Markov step");
 }
@@ -880,8 +882,8 @@ void dspark_markov_step(const float* ctx_h, const float* ctx_f, const float* bia
 size_t dspark_screen_bytes(int n_in, int64_t n_rows) { return px::bytes(n_rows, n_in); }
 
 void dspark_screen_pack(const void* q8_0, int n_in, int64_t n_rows, void* screen, void* stream) {
-    const cudaStream_t s = (cudaStream_t) stream;
-    cudaMemsetAsync(screen, 0, px::bytes(n_rows, n_in), s);   // the last tile's rows past n_rows score as zeros
+    const hipStream_t s = (hipStream_t) stream;
+    hipMemsetAsync(screen, 0, px::bytes(n_rows, n_in), s);   // the last tile's rows past n_rows score as zeros
     const int64_t total = px::tiles(n_rows) * 32 * (n_in / 32);
     const unsigned grid = (unsigned) ((total + 127) / 128);
     uint16_t* sc = px::scales(screen, n_rows, n_in);
@@ -898,7 +900,7 @@ int64_t dspark_screen_rows(int64_t n_vocab) { return px::tiles(n_vocab) * 32; }
 
 void dspark_screen_order(const float* by_token, int64_t n_vocab, float* by_row, void* stream) {
     const int64_t n = dspark_screen_rows(n_vocab);
-    screen_rows_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(by_token, n_vocab, px::tiles(n_vocab), by_row);
+    screen_rows_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (hipStream_t) stream>>>(by_token, n_vocab, px::tiles(n_vocab), by_row);
     check("screen order");
 }
 
@@ -906,7 +908,7 @@ size_t dspark_head_scratch_bytes(int64_t n_vocab) { return px::scratch_bytes(n_v
 
 void dspark_head_base(const DsHead& h, const void* hq, int rows, float* approx, void* stream) {
     if (rows < 1 || rows > kDsDrafts) throw std::runtime_error("inkling2 dspark head: 1 to 7 rows");
-    launch_pdl(head_base_kernel, dim3((unsigned) px::tiles(h.n_vocab)), dim3(128), 0, (cudaStream_t) stream, (const uint4*) h.head_sc,
+    launch_pdl(head_base_kernel, dim3((unsigned) px::tiles(h.n_vocab)), dim3(128), 0, (hipStream_t) stream, (const uint4*) h.head_sc,
                (const uint32_t*) px::scales(const_cast<void*>(h.head_sc), h.n_vocab, kWidth), (const Q81*) hq, rows,
                dspark_screen_rows(h.n_vocab), approx);
     check("head base");
@@ -914,7 +916,7 @@ void dspark_head_base(const DsHead& h, const void* hq, int rows, float* approx, 
 
 void dspark_combine_h(const float* hd_row, const float* latent, const uint16_t* out_w, const float* out_b,
                       void* h_eff_q8, void* stream) {
-    combine_h_kernel<<<dim3(kHeadNb, 1), 256, 0, (cudaStream_t) stream>>>(
+    combine_h_kernel<<<dim3(kHeadNb, 1), 256, 0, (hipStream_t) stream>>>(
         hd_row, latent, out_w, out_b, 0, 1, static_cast<Q81*>(h_eff_q8));
     check("combine h");
 }
@@ -922,7 +924,7 @@ void dspark_combine_h(const float* hd_row, const float* latent, const uint16_t* 
 void dspark_combine_h_batch(const float* hd, const float* latent, const uint16_t* out_w, const float* out_b,
                             int step_i, int n_max, int count, void* h_eff_q8, void* stream) {
     if (count <= 0) return;
-    combine_h_kernel<<<dim3(kHeadNb, (unsigned) count), 256, 0, (cudaStream_t) stream>>>(
+    combine_h_kernel<<<dim3(kHeadNb, (unsigned) count), 256, 0, (hipStream_t) stream>>>(
         hd, latent, out_w, out_b, step_i, n_max, static_cast<Q81*>(h_eff_q8));
     check("combine h batch");
 }
@@ -930,7 +932,7 @@ void dspark_combine_h_batch(const float* hd, const float* latent, const uint16_t
 void dspark_head_pick(const DsHead& h, const void* hq, const void* latq, const float* approx, int i, void* scratch, int32_t* prev,
                       int32_t* ids, float* conf, const uint16_t* w1, uint16_t* w1_row, void* stream,
                       const void* h_eff_q, const DsDrawMeta* draw_meta, int32_t* q_ids, float* q_p) {
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     const int tiles = (int) px::tiles(h.n_vocab);
     float2* cand = (float2*) scratch;
     float2* part = cand + (size_t) tiles * px::kPer;
@@ -946,14 +948,14 @@ void dspark_head_pick(const DsHead& h, const void* hq, const void* latq, const f
 }
 
 void dspark_head_exact(const DsHead& h, const void* hq, const void* latq, int i, float* logits, void* stream) {
-    head_exact_kernel<<<(unsigned) ((h.n_vocab + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+    head_exact_kernel<<<(unsigned) ((h.n_vocab + 7) / 8), 256, 0, (hipStream_t) stream>>>(
         h, (const Q81*) hq + (size_t) i * kHeadNb, h.fold ? (const Q81*) latq : nullptr, logits);
     check("head exact");
 }
 
 void dspark_fold(const void* head_q8_0, int64_t n_rows, const uint16_t* w, const float* b, void* fold_q8_0, float* fold_b,
                  void* stream) {
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     fold_kernel<<<(unsigned) ((n_rows + kFoldRows - 1) / kFoldRows), kDsRank, 0, s>>>(
         static_cast<const uint8_t*>(head_q8_0), n_rows, w, static_cast<uint8_t*>(fold_q8_0));
     check("fold");
@@ -962,7 +964,7 @@ void dspark_fold(const void* head_q8_0, int64_t n_rows, const uint16_t* w, const
 }
 
 void dspark_split_rnn(const uint16_t* w, uint16_t* w_sp, uint16_t* w_h, uint16_t* w_f, void* stream) {
-    split_rnn_kernel<<<kDsRnn, 256, 0, (cudaStream_t) stream>>>(w, w_sp, w_h, w_f);
+    split_rnn_kernel<<<kDsRnn, 256, 0, (hipStream_t) stream>>>(w, w_sp, w_h, w_f);
     check("split");
 }
 
@@ -1005,8 +1007,8 @@ __device__ __forceinline__ void store_kv_row(int64_t row, int d, float k, float 
     float ak = fabsf(k), av = fabsf(v);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, o));
-        av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, o));
+        ak = fmaxf(ak, w32_shfl_xor(0xffffffffu, ak, o));
+        av = fmaxf(av, w32_shfl_xor(0xffffffffu, av, o));
     }
     if ((d & 31) == 0) {
         mk[d >> 5] = ak;
@@ -1415,13 +1417,13 @@ __global__ void __launch_bounds__(kStepThreads) head_step_mma_kernel(const uint4
 #pragma unroll
         for (int o = 16; o; o >>= 1)
 #pragma unroll
-            for (int u = 0; u < kSumm; ++u) m[u] = fmaxf(m[u], __shfl_xor_sync(0xffffffffu, m[u], o));
+            for (int u = 0; u < kSumm; ++u) m[u] = fmaxf(m[u], w32_shfl_xor(0xffffffffu, m[u], o));
 #pragma unroll
         for (int u = 0; u < kSumm; ++u) e[u] = v[u] > ninf ? __expf(v[u] - m[u]) : 0.0f;
 #pragma unroll
         for (int o = 16; o; o >>= 1)
 #pragma unroll
-            for (int u = 0; u < kSumm; ++u) e[u] += __shfl_xor_sync(0xffffffffu, e[u], o);
+            for (int u = 0; u < kSumm; ++u) e[u] += w32_shfl_xor(0xffffffffu, e[u], o);
 #pragma unroll
         for (int u = 0; u < kSumm; ++u)
             if (lane == 0 && bs + u < b1)
@@ -1436,8 +1438,8 @@ __global__ void __launch_bounds__(kStepThreads) head_step_mma_kernel(const uint4
             for (int o = 16; o; o >>= 1)
 #pragma unroll
                 for (int u = 0; u < kSumm; ++u) {
-                    const float ov = __shfl_xor_sync(0xffffffffu, bv[u], o);
-                    const int oi = __shfl_xor_sync(0xffffffffu, bi[u], o);
+                    const float ov = w32_shfl_xor(0xffffffffu, bv[u], o);
+                    const int oi = w32_shfl_xor(0xffffffffu, bi[u], o);
                     if (ov > bv[u] || (ov == bv[u] && oi < bi[u])) { bv[u] = ov; bi[u] = oi; }
                 }
 #pragma unroll
@@ -1516,7 +1518,7 @@ __global__ void __launch_bounds__(512) head_final_batch_kernel(DsHead h, const Q
 void dspark_mix_batch(const float* tap, int64_t tap_stride, int rows, const DsMixArgs& a, float* out, int64_t out_stride,
                       const int32_t* pos, const DsCommitSegs& segs, int fr_cap, void* stream) {
     if (rows <= 0) return;
-    launch_pdl(mix_batch_kernel, dim3((unsigned) rows, kDsMixes), dim3(kThreads), 0, (cudaStream_t) stream, tap, tap_stride, a,
+    launch_pdl(mix_batch_kernel, dim3((unsigned) rows, kDsMixes), dim3(kThreads), 0, (hipStream_t) stream, tap, tap_stride, a,
                out, out_stride, pos, segs, fr_cap);
     check("mix batch");
 }
@@ -1524,7 +1526,7 @@ void dspark_mix_batch(const float* tap, int64_t tap_stride, int rows, const DsMi
 void dspark_kv_commit_batch(const float* kb, const float* vb, const float* k_norm, float eps, float rope_base,
                             const int32_t* pos, int rows, const DsCommitSegs& segs, int64_t cap, void* stream) {
     if (rows <= 0) return;
-    launch_pdl(kv_commit_batch_kernel, dim3((unsigned) rows, kKvHeads), dim3(kHeadDim), 0, (cudaStream_t) stream, kb, vb,
+    launch_pdl(kv_commit_batch_kernel, dim3((unsigned) rows, kKvHeads), dim3(kHeadDim), 0, (hipStream_t) stream, kb, vb,
                k_norm, eps, make_ds_rope(rope_base), pos, segs, cap);
     check("kv commit batch");
 }
@@ -1534,7 +1536,7 @@ void dspark_block_inputs_batch(const uint16_t* embedding, const int32_t* meta, c
                                const DsBatchFr& frs, int fr_cap, float* fr_out, const uint16_t* w1, uint16_t* w1_row,
                                void* stream) {
     if (count <= 0) return;
-    block_inputs_batch_kernel<<<dim3((unsigned) block, (unsigned) count), kThreads, 0, (cudaStream_t) stream>>>(
+    block_inputs_batch_kernel<<<dim3((unsigned) block, (unsigned) count), kThreads, 0, (hipStream_t) stream>>>(
         embedding, meta, embed_norm, eps, mask, block, x, prev, state, frs, fr_cap, fr_out, w1, w1_row);
     check("block inputs batch");
 }
@@ -1544,14 +1546,14 @@ void dspark_block_qk_prep_batch(const float* q, const float* kb, const float* vb
                                 const DsBatchKv& kv, int64_t cap, void* stream) {
     if (count <= 0) return;
     launch_pdl(block_qk_prep_batch_kernel, dim3((unsigned) (count * block), kHeads + kKvHeads), dim3(kHeadDim), 0,
-               (cudaStream_t) stream, q, kb, vb, q_norm, k_norm, eps, make_ds_rope(rope_base), meta, block, q_out, kv, cap);
+               (hipStream_t) stream, q, kb, vb, q_norm, k_norm, eps, make_ds_rope(rope_base), meta, block, q_out, kv, cap);
     check("block qk prep batch");
 }
 
 void dspark_pack_draft_rows(const float* h_chunk, int block, int count_chunk, int slot0, int n_max, float* hd_all,
                             void* stream) {
     if (count_chunk <= 0 || n_max <= 0) return;
-    launch_pdl(pack_draft_rows_kernel, dim3((unsigned) (count_chunk * n_max)), dim3(256), 0, (cudaStream_t) stream, h_chunk,
+    launch_pdl(pack_draft_rows_kernel, dim3((unsigned) (count_chunk * n_max)), dim3(256), 0, (hipStream_t) stream, h_chunk,
                block, slot0, n_max, hd_all);
     check("pack draft rows");
 }
@@ -1564,7 +1566,7 @@ size_t dspark_head_base_cols_bytes(int cols) {
 void dspark_head_base_batch(const DsHead& h, const void* hq, int count, int n_max, void* cols_scratch, float* approx,
                             void* stream) {
     if (count <= 0 || n_max < 1 || n_max > kDsDrafts) return;
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     const int cols = count * n_max, cols_pad = (cols + kMmaCols - 1) / kMmaCols * kMmaCols;
     int* xq = (int*) cols_scratch;
     float* xm = (float*) (xq + (size_t) cols_pad * kHeadNb * 8);
@@ -1581,7 +1583,7 @@ void dspark_markov_step_batch(const float* ctx_h, const float* ctx_f, const floa
                               const uint16_t* w1_row, float* state, int step_i, int n_max, int count, float* latent,
                               void* stream, void* lat_q8) {
     if (count <= 0) return;
-    launch_pdl(markov_step_batch_kernel, dim3(kStepBlocks, (unsigned) count), dim3(kStepWarps * 32), 0, (cudaStream_t) stream,
+    launch_pdl(markov_step_batch_kernel, dim3(kStepBlocks, (unsigned) count), dim3(kStepWarps * 32), 0, (hipStream_t) stream,
                ctx_h, ctx_f, bias, w_sp, w1_row, state, step_i, n_max, latent, static_cast<Q81*>(lat_q8));
     check("Markov step batch");
 }
@@ -1596,14 +1598,14 @@ void dspark_head_pick_batch(const DsHead& h, const void* hq, const void* latq_st
                             const void* h_eff_q_step, const DsDrawMeta* draw_meta, int32_t* q_ids, float* q_p) {
     if (count <= 0) return;
     if (count > kStepSlotsMax) throw std::runtime_error("inkling2 dspark head pick batch: more slots than a call takes");
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     const int tiles = (int) px::tiles(h.n_vocab);
     const int64_t n_pad = dspark_screen_rows(h.n_vocab);
     static bool smem_set[64] = {};
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (!smem_set[dev] && cudaFuncSetAttribute(head_step_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                               (int) sizeof(StepSmem)) != cudaSuccess)
+    hipGetDevice(&dev);
+    if (!smem_set[dev] && hipFuncSetAttribute(reinterpret_cast<const void*>(head_step_mma_kernel), hipFuncAttributeMaxDynamicSharedMemorySize,
+                                               (int) sizeof(StepSmem)) != hipSuccess)
         throw std::runtime_error("inkling2 dspark head pick batch: shared memory");
     smem_set[dev] = true;
     const int cols8 = (count + 7) / 8 * 8;

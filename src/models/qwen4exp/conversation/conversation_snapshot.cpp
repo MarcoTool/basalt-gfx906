@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/core/progress.hpp"
@@ -5,7 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "conversation_checked.hpp"
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <array>
 #include <cstring>
@@ -141,9 +142,9 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
     // Default handles both device allocations and device-mapped host pool aliases.
-    const cudaError_t e = basalt::core::device_copy(dst, src, n, cudaMemcpyDefault);
-    if (e == cudaSuccess) return true;
-    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+    const hipError_t e = basalt::core::device_copy(dst, src, n, hipMemcpyDefault);
+    if (e == hipSuccess) return true;
+    error = std::string("conversation snapshot copy: ") + hipGetErrorString(e);
     return false;
 }
 
@@ -157,10 +158,10 @@ bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* im
     const auto copy2d = [&](size_t first, size_t offset, size_t width, size_t height, size_t done) {
         uint8_t* d = static_cast<uint8_t*>(dev) + first * stride + offset;
         uint8_t* h = static_cast<uint8_t*>(image) + done;
-        const cudaError_t e = to_dev ? cudaMemcpy2D(d, stride, h, page, width, height, cudaMemcpyDefault)
-                                     : cudaMemcpy2D(h, page, d, stride, width, height, cudaMemcpyDefault);
-        if (e == cudaSuccess) return true;
-        error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+        const hipError_t e = to_dev ? hipMemcpy2D(d, stride, h, page, width, height, hipMemcpyDefault)
+                                     : hipMemcpy2D(h, page, d, stride, width, height, hipMemcpyDefault);
+        if (e == hipSuccess) return true;
+        error = std::string("conversation snapshot copy: ") + hipGetErrorString(e);
         return false;
     };
     size_t done = 0;
@@ -337,7 +338,7 @@ ConversationBytes conversation_bytes_over_ring(ConversationBytes base, const voi
         for (uint64_t at = std::max(o, lo), end = std::min(o + n, hi); at < end;) {
             const uint64_t page = at / page_bytes, in = at % page_bytes, c = std::min(end - at, page_bytes - in);
             const uint8_t* from = r + (page % (uint64_t) ring_pages) * pitch + in;
-            if (device_copy(d + (at - o), from, c, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            if (device_copy(d + (at - o), from, c, hipMemcpyDeviceToHost) != hipSuccess) return false;
             at += c;
         }
         return true;
@@ -358,9 +359,9 @@ bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, s
         basalt::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
                                         std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
     }
-    const auto status = cudaGetLastError();
-    if (status == cudaSuccess) return true;
-    error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
+    const auto status = hipGetLastError();
+    if (status == hipSuccess) return true;
+    error = std::string("conversation snapshot residency restore: ") + hipGetErrorString(status);
     return false;
 }
 }  // namespace
@@ -409,7 +410,7 @@ bool conversation_kv_restore(ConversationKvRead& kv, const std::vector<Conversat
         }
     }
     int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess) { error = "conversation snapshot: no current device"; return false; }
+    if (hipGetDevice(&device) != hipSuccess) { error = "conversation snapshot: no current device"; return false; }
     const ConversationKvSink sink = [&](size_t layer, int part, uint64_t offset, const uint8_t* src, uint64_t bytes) {
         if (layer >= n || part < 0 || part >= 5) return false;
         const size_t size = sizes[layer][(size_t) part];
@@ -418,13 +419,13 @@ bool conversation_kv_restore(ConversationKvRead& kv, const std::vector<Conversat
         // the read's threads copy into this device's buffers
         std::string e;   // the sink reports a failed copy alone
         const size_t p = (size_t) part;
-        return cudaSetDevice(device) == cudaSuccess &&
+        return hipSetDevice(device) == hipSuccess &&
                paged_transfer(true, dst[layer][p], page[layer][p], stride[layer][p], const_cast<uint8_t*>(src), bytes,
                               offset, e);
     };
     if (!kv.read(sink, error)) return false;
-    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
-        error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+    if (const hipError_t e = hipDeviceSynchronize(); e != hipSuccess) {
+        error = std::string("conversation snapshot copy: ") + hipGetErrorString(e);
         return false;
     }
     for (size_t j = 0; j < n; ++j)
@@ -455,8 +456,8 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         if (from_stride == page && to_stride == page) {
             if (!transfer(dst[i], src[i], sizes[i], error)) return false;
         } else if (sizes[i]) {   // pages of the shared ranges are apart: the pages copy as one 2-D copy
-            const cudaError_t e = cudaMemcpy2D(dst[i], to_stride, src[i], from_stride, page, sizes[i] / page, cudaMemcpyDefault);
-            if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
+            const hipError_t e = hipMemcpy2D(dst[i], to_stride, src[i], from_stride, page, sizes[i] / page, hipMemcpyDefault);
+            if (e != hipSuccess) { error = std::string("conversation snapshot copy: ") + hipGetErrorString(e); return false; }
         }
     }
     return settle_resident(to, g, upto, error);

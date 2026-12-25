@@ -6,6 +6,9 @@
 #include "basalt/core/conversation_cache.hpp"
 
 #include <cstdint>
+#include <functional>
+#include <cstdlib>
+#include "basalt/core/dprof.hpp"
 #include <memory>
 #include <string>
 
@@ -14,6 +17,10 @@ class ExpertTier;
 }
 
 namespace basalt::models::deepseek41 {
+
+/// gfx906 port, BASALT_LINEAR=1: the decode head's branches (hyper-connection mixes, expert row staging, the attention's
+/// latent/compressor/indexer branches) are queued on the main stream, so a captured head is one chain of kernels.
+inline bool linear_head() { return basalt::dprof::cfg().lin != 0; }
 
 class DsModel;
 
@@ -89,6 +96,9 @@ public:
     virtual void reset() {}
     /// Called once per token, or per window of `n_tokens`, before its layers run.
     virtual void begin_token(int64_t pos, int n_tokens = 1) { (void) pos; (void) n_tokens; }
+    /// gfx906 port, round 7: the device address stage_ids copies a token's ids to (mapped host words), for a router
+    /// launch that writes them itself; null when the ops have none.
+    virtual int32_t* staged_ids_dst() { return nullptr; }
     /// Uploads what the layers read from device memory for the `n_tokens` tokens at `pos` (positions and window bounds),
     /// so the per-layer calls need no host input and can be captured into graphs. Called after begin_token. The rows of
     /// an earlier window before `pos` are kept; the rest are dropped.
@@ -121,6 +131,8 @@ public:
     /// Enqueues the copy of the router's expert ids [n_tokens][k] to pinned host memory: once they land, the host reads
     /// the rows too.
     virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;
+    /// round 3 (BASALT_PRED): the predicted ids of `layer` (computed during the previous layer's head) to pinned memory.
+    virtual void stage_pred(int layer, const int32_t* ids, void* stream) { (void) layer; (void) ids; (void) stream; }
     /// The shared expert over the rows of a window.
     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.
@@ -128,6 +140,10 @@ public:
                                       std::string& err) = 0;
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
+    /// gfx906 port: a hook the next single-token routed experts' call runs once, just before the host blocks on the
+    /// CPU's share (the session launches the next layer's head there, queued behind the layer's join word, so the
+    /// GPU goes on from the sum without waiting for a host launch). The call clears it whether it ran or not.
+    virtual void set_before_join(std::function<bool()> f) { (void) f; }
 };
 
 /// Ops built from the kernel groups' entry points (ops_kernels.cpp). With gpu-mode split, `card` says which card's layers

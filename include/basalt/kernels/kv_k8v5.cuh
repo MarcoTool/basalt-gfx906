@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/kv_k8v5.cuh - the K8V5 block layout and its pack/unpack rules, shared by the model
 // caches (the QSA cache and the dense attention layers).
 //
@@ -33,7 +35,7 @@ static_assert(sizeof(block_q8_0_kv) == 34, "block_q8_0_kv must be 34 bytes");
 static_assert(sizeof(block_q5_1_kv) == 24, "block_q5_1_kv must be 24 bytes");
 
 /// Bytes of `values` (cell x head dim) K codes or V codes in this layout.
-#if defined(__CUDACC__)
+#if defined(__HIPCC__)
 #define KV8_HD __host__ __device__
 #else
 #define KV8_HD
@@ -46,13 +48,13 @@ KV8_HD constexpr uint64_t kv8_value_bytes(uint64_t values) {
 }
 #undef KV8_HD
 
-#if defined(__CUDACC__)
+#if defined(__HIPCC__)
 
 // One 32-value group in one warp (lane = element). ggml Q8_0: d = fp16(amax / 127), q = rn(x / d) in [-127, 127].
 __device__ __forceinline__ int8_t kv8_q8_lane(float x, uint16_t& d) {
     float amax = fabsf(x);
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, o));
     const uint16_t bits = f16_from_f32(amax / 127.0f);
     const float df = f32_from_f16(bits);
     int q = 0;
@@ -71,8 +73,8 @@ __device__ __forceinline__ uint8_t kv8_q5_lane(float x, uint16_t& d, uint16_t& m
     float mn = x, mx = x;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, o));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        mn = fminf(mn, w32_shfl_xor(0xffffffffu, mn, o));
+        mx = fmaxf(mx, w32_shfl_xor(0xffffffffu, mx, o));
     }
     const uint16_t db = f16_from_f32((mx - mn) / 31.0f);
     const uint16_t mb = f16_from_f32(mn);
@@ -82,8 +84,8 @@ __device__ __forceinline__ uint8_t kv8_q5_lane(float x, uint16_t& d, uint16_t& m
         q = __float2int_rn((x - mf) / df);
         q = q < 0 ? 0 : (q > 31 ? 31 : q);
     }
-    qh = __ballot_sync(0xffffffffu, (q & 16) != 0);
-    const int qhi = __shfl_down_sync(0xffffffffu, q, 16);
+    qh = w32_ballot(0xffffffffu, (q & 16) != 0);
+    const int qhi = w32_shfl_down(0xffffffffu, q, 16);
     d = db;
     m = mb;
     return (uint8_t) ((q & 15) | ((qhi & 15) << 4));

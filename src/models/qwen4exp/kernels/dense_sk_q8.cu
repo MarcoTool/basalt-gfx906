@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/dense_sk_q8.cu - wide-window Q8_0 dense projections on int8 tensor cores.
 //
 // Each pipeline stage copies one 256-value super-block per row (8 Q8_0 blocks = 272 bytes, 16-byte aligned and odd in
@@ -10,8 +11,8 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <cstdint>
@@ -326,16 +327,16 @@ dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, i
 
 template <int TREE, int BM, int BN, int WM, int WN, int ST>
 void launch_q8_mma(const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, int n_in,
-                   int ncols, cudaStream_t s) {
+                   int ncols, hipStream_t s) {
     constexpr int bytes = ST * (BM * kSbA + BN * kSbBStride);
     static_assert(bytes <= 99 * 1024, "stages fit CTA shared memory");
     constexpr int kMaxDevices = 16;
     static std::atomic<bool> done[kMaxDevices];
     int dev = 0;
-    (void) cudaGetDevice(&dev);
+    (void) hipGetDevice(&dev);
     if (bytes > 48 * 1024 && (dev < 0 || dev >= kMaxDevices || !done[dev].load(std::memory_order_acquire))) {
-        (void) cudaFuncSetAttribute(dense_sk_q8_mma_kernel<TREE, BM, BN, WM, WN, ST>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        (void) hipFuncSetAttribute(reinterpret_cast<const void*>(dense_sk_q8_mma_kernel<TREE, BM, BN, WM, WN, ST>),
+                                    hipFuncAttributeMaxDynamicSharedMemorySize, bytes);
         if (dev >= 0 && dev < kMaxDevices) done[dev].store(true, std::memory_order_release);
     }
     const int nt0 = (n0 + BM - 1) / BM;
@@ -347,7 +348,7 @@ void launch_q8_mma(const void* w0, float* y0, int n0, const void* w1, float* y1,
 
 template <int TREE>
 void dispatch_q8_tree(const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, int n_in,
-                      int ncols, cudaStream_t s) {
+                      int ncols, hipStream_t s) {
     const int rows = n0 + (w1 != nullptr ? n1 : 0);
     if (rows >= 4096) {
         if (ncols > 32) launch_q8_mma<TREE, 64, 64, 4, 2, 2>(w0, y0, n0, w1, y1, n1, x, n_in, ncols, s);
@@ -370,7 +371,7 @@ bool dense_sk_q8_supported(int n_in, int ncols, int n_out0, int n_out1, const vo
 
 void dense_sk_q8(DenseTcLayout layout, const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1,
                  const void* x_q8_1, int n_in, int ncols, void* stream) {
-    const auto s = (cudaStream_t) stream;
+    const auto s = (hipStream_t) stream;
     switch (layout) {
         case DenseTcLayout::one:
             dispatch_q8_tree<kTreeOne>(w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, s);
@@ -385,9 +386,9 @@ void dense_sk_q8(DenseTcLayout layout, const void* w0, float* y0, int n_out0, co
             dispatch_q8_tree<kTreeTile>(w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, s);
             break;
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "dense_sk_q8: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "dense_sk_q8: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }

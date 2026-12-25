@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/dense/model.hpp - a dense decoder of hybrid layers: each layer a token mixer (gated delta-net or
 // gated grouped-query attention) and a dense SwiGLU FFN, with offset RMS norms, an fp32 residual and an untied head.
 //

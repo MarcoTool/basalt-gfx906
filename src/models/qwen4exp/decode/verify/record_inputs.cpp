@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
@@ -21,8 +22,8 @@ using namespace verify_detail;
 bool Verifier::WindowRecorder::ple_fork() {
     using namespace basalt::kernels;
     try {
-        cudaEventRecord(v_.ev_ple_fork_, cs);
-        cudaStreamWaitEvent(v_.ple_s_, v_.ev_ple_fork_, 0);
+        hipEventRecord(v_.ev_ple_fork_, cs);
+        hipStreamWaitEvent(v_.ple_s_, v_.ev_ple_fork_, 0);
         if (v_.ple_dev_ != nullptr) {
             ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, v_.ple_s_);
         } else {
@@ -31,7 +32,7 @@ bool Verifier::WindowRecorder::ple_fork() {
         }
         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.key_bf16, v_.ple_key_, HC * N, N, HC * N, T, v_.ple_s_);
         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16, v_.ple_val_, N, N, N, T, v_.ple_s_);
-        cudaEventRecord(v_.ev_ple_join_, v_.ple_s_);
+        hipEventRecord(v_.ev_ple_join_, v_.ple_s_);
     } catch (const std::exception& e) {
         err = std::string("verify PLE side: ") + e.what();
         return false;

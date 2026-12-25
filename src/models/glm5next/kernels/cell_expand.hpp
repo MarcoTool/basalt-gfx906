@@ -13,7 +13,7 @@
 // All buffers device pointers. `stream` may be null (the call then synchronises).
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 
@@ -21,7 +21,7 @@ namespace basalt::models::glm5next {
 
 void cell_expand(const int32_t* top_pools, const int32_t* pool_idxs, const int32_t* tail_idxs, int32_t sentinel,
                  int32_t* ids_out, int n_tokens, int n_pool, int kpool, int n_top_pool, bool use_tail,
-                 cudaStream_t stream);
+                 hipStream_t stream);
 
 inline int cell_expand_n_sel(int kpool, int n_top_pool, bool use_tail) {
     return kpool * n_top_pool + (use_tail ? kpool - 1 : 0);

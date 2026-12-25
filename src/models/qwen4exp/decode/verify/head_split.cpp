@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -84,12 +85,12 @@ void Verifier::hs_init() {
         bool ok;
         {
             const OnDevice on(dm_->pdev);
-            ok = cudaMalloc(&hs_w_, (size_t) r1 * rb) == cudaSuccess && cudaMalloc(&hs_xq_, xk) == cudaSuccess &&
-                 cudaMalloc((void**) &hs_y_, (size_t) T * r1 * 4) == cudaSuccess &&
-                 cudaMalloc(&hs_scr_, basalt::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess &&
-                 cudaMemset(hs_scr_, 0, basalt::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess;
-            ok = ok && cudaMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
-                                      (size_t) r1 * rb) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+            ok = hipMalloc(&hs_w_, (size_t) r1 * rb) == hipSuccess && hipMalloc(&hs_xq_, xk) == hipSuccess &&
+                 hipMalloc((void**) &hs_y_, (size_t) T * r1 * 4) == hipSuccess &&
+                 hipMalloc(&hs_scr_, basalt::kernels::q80p_vhead_scratch_bytes()) == hipSuccess &&
+                 hipMemset(hs_scr_, 0, basalt::kernels::q80p_vhead_scratch_bytes()) == hipSuccess;
+            ok = ok && hipMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
+                                      (size_t) r1 * rb) == hipSuccess && hipDeviceSynchronize() == hipSuccess;
             if (ok) basalt::kernels::q80p_vhead_prepare();   // launched behind the peer's persistent window later
         }
         {
@@ -99,7 +100,7 @@ void Verifier::hs_init() {
                  mapped(basalt::kernels::q80p_vhead_input_bytes(N, T), &hs_input_, &d) && mapped(lb, &hs_list_, &d);
         }
         if (!ok) {
-            cudaGetLastError();
+            hipGetLastError();
             hs_free();
             basalt::log::warn("basalt verify", "the head stays whole on CUDA0: no room for the peer's share");
             return;
@@ -116,8 +117,8 @@ void Verifier::hs_init() {
             basalt::kernels::q80p_vhead(hs_w_, hs_xq_, hs_y_, N, r1, T, hs_k_, hs_scr_, dm_->ps, -1, nullptr,
                                         (const unsigned*) hs_link_);
             basalt::kernels::q80p_vhead_list(hs_y_, r1, T, hs_k_, hs_scr_, hs_list_, hs_link_, dm_->ps);
-            if (cudaStreamSynchronize(dm_->ps) != cudaSuccess) {
-                cudaGetLastError();
+            if (hipStreamSynchronize(dm_->ps) != hipSuccess) {
+                hipGetLastError();
                 hs_free();
                 basalt::log::warn("basalt verify", "the head stays whole on CUDA0: the peer's share did not run");
                 return;
@@ -134,22 +135,22 @@ void Verifier::hs_init() {
     bool ok;
     {
         const OnDevice on(dm_->pdev);
-        ok = cudaMalloc(&hs_w_, (size_t) r1 * rb) == cudaSuccess && cudaMalloc(&hs_xq_, xb) == cudaSuccess &&
-             cudaMalloc((void**) &hs_y_, (size_t) max_t_ * r1 * 4) == cudaSuccess &&
-             cudaStreamCreateWithFlags(&hs_s_, cudaStreamNonBlocking) == cudaSuccess &&
-             cudaEventCreateWithFlags(&hs_out_, cudaEventDisableTiming) == cudaSuccess;
-        ok = ok && cudaMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
-                                  (size_t) r1 * rb) == cudaSuccess;
+        ok = hipMalloc(&hs_w_, (size_t) r1 * rb) == hipSuccess && hipMalloc(&hs_xq_, xb) == hipSuccess &&
+             hipMalloc((void**) &hs_y_, (size_t) max_t_ * r1 * 4) == hipSuccess &&
+             hipStreamCreateWithFlags(&hs_s_, hipStreamNonBlocking) == hipSuccess &&
+             hipEventCreateWithFlags(&hs_out_, hipEventDisableTiming) == hipSuccess;
+        ok = ok && hipMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
+                                  (size_t) r1 * rb) == hipSuccess;
     }
     {
         const OnDevice on(device_);
-        ok = ok && cudaMalloc((void**) &hs_y0_, (size_t) max_t_ * rows * 4) == cudaSuccess &&
-             cudaEventCreateWithFlags(&hs_in_, cudaEventDisableTiming) == cudaSuccess &&
-             cudaHostAlloc(&hs_hxq_, xb, cudaHostAllocPortable) == cudaSuccess &&
-             cudaHostAlloc((void**) &hs_hy_, (size_t) max_t_ * r1 * 4, cudaHostAllocPortable) == cudaSuccess;
+        ok = ok && hipMalloc((void**) &hs_y0_, (size_t) max_t_ * rows * 4) == hipSuccess &&
+             hipEventCreateWithFlags(&hs_in_, hipEventDisableTiming) == hipSuccess &&
+             hipHostAlloc(&hs_hxq_, xb, hipHostMallocPortable) == hipSuccess &&
+             hipHostAlloc((void**) &hs_hy_, (size_t) max_t_ * r1 * 4, hipHostMallocPortable) == hipSuccess;
     }
     if (!ok) {
-        cudaGetLastError();
+        hipGetLastError();
         hs_free();
         basalt::log::warn("basalt verify", "the head stays whole on CUDA0: no room for the peer's share");
         return;
@@ -162,16 +163,16 @@ void Verifier::hs_init() {
 void Verifier::hs_free() {
     if (hs_dev_ >= 0 || hs_w_ != nullptr || hs_s_ != nullptr) {
         const OnDevice on(dm_ != nullptr && dm_->pdev >= 0 ? dm_->pdev : hs_dev_);
-        if (hs_s_) { cudaStreamSynchronize(hs_s_); cudaStreamDestroy(hs_s_); }
-        if (dm_ != nullptr && dm_->ps != nullptr) cudaStreamSynchronize(dm_->ps);   // the peer's share of a window
-        if (hs_out_) cudaEventDestroy(hs_out_);
-        for (void* p : {hs_w_, hs_xq_, (void*) hs_y_, hs_scr_}) if (p) cudaFree(p);
+        if (hs_s_) { hipStreamSynchronize(hs_s_); hipStreamDestroy(hs_s_); }
+        if (dm_ != nullptr && dm_->ps != nullptr) hipStreamSynchronize(dm_->ps);   // the peer's share of a window
+        if (hs_out_) hipEventDestroy(hs_out_);
+        for (void* p : {hs_w_, hs_xq_, (void*) hs_y_, hs_scr_}) if (p) hipFree(p);
     }
     {
         const OnDevice on(device_);
-        if (hs_y0_) cudaFree(hs_y0_);
-        if (hs_in_) cudaEventDestroy(hs_in_);
-        for (void* p : {hs_hxq_, (void*) hs_hy_, hs_link_, hs_input_, hs_list_}) if (p) cudaFreeHost(p);
+        if (hs_y0_) hipFree(hs_y0_);
+        if (hs_in_) hipEventDestroy(hs_in_);
+        for (void* p : {hs_hxq_, (void*) hs_hy_, hs_link_, hs_input_, hs_list_}) if (p) hipHostFree(p);
     }
     hs_rows_ = 0; hs_dev_ = -1;
     hs_two_ = false;
@@ -198,8 +199,8 @@ bool Verifier::hs_launch(int T, std::string& err) {
         err = std::string("verify: the peer's share of the head: ") + e.what();
         return false;
     }
-    if (cudaPeekAtLastError() != cudaSuccess) {
-        err = std::string("verify: the peer's share of the head: ") + cudaGetErrorString(cudaGetLastError());
+    if (hipPeekAtLastError() != hipSuccess) {
+        err = std::string("verify: the peer's share of the head: ") + hipGetErrorString(hipGetLastError());
         return false;
     }
     return true;

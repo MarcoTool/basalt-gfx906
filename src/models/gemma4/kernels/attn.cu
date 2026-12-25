@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/gemma4/kernels/attn.cu - the attention's preparation, the rotary tables and the decode attention's merge
 // (basalt/models/gemma4/kernels.hpp; the chunks in attn_mma.cu).
 //
@@ -9,9 +11,9 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <cmath>
 #include <stdexcept>
@@ -23,13 +25,13 @@ namespace {
 namespace bk = basalt::kernels;
 
 void check(const char* what) {
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("gemma4 ") + what + ": " + cudaGetErrorString(e));
+    if (const hipError_t e = hipGetLastError(); e != hipSuccess)
+        throw std::runtime_error(std::string("gemma4 ") + what + ": " + hipGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o; o >>= 1) v += w32_shfl_xor(0xffffffffu, v, o);
     return v;
 }
 
@@ -40,9 +42,9 @@ __device__ __forceinline__ const SegKv& seg_kv(const KvSegs& kv, int row) {
 template <int D>
 __device__ __forceinline__ void store_cell(void* base, KvType t, int64_t off, const float (&v)[D]) {
     if (t == KvType::F8) {
-        auto* p = reinterpret_cast<__nv_fp8_e4m3*>(base) + off;
+        auto* p = reinterpret_cast<__hip_fp8_e4m3_fnuz*>(base) + off;
 #pragma unroll
-        for (int i = 0; i < D; ++i) p[i] = __nv_fp8_e4m3(v[i]);
+        for (int i = 0; i < D; ++i) p[i] = __hip_fp8_e4m3_fnuz(v[i]);
     } else {
         auto* p = reinterpret_cast<__half*>(base) + off;
 #pragma unroll
@@ -56,7 +58,7 @@ template <int D>
 __device__ __forceinline__ void rotate(float (&x)[D], int lane, int hd, int rot, int pos, const RopeTab& t) {
     float other[D];
 #pragma unroll
-    for (int i = 0; i < D; ++i) other[i] = __shfl_xor_sync(0xffffffffu, x[i], 16);
+    for (int i = 0; i < D; ++i) other[i] = w32_shfl_xor(0xffffffffu, x[i], 16);
     const bool hi = lane >= 16;
     const float2* lo_row = reinterpret_cast<const float2*>(t.lo) + (size_t) (pos & 255) * (hd / 2);
     const float2* hi_row = reinterpret_cast<const float2*>(t.hi) + (size_t) (pos >> 8) * (hd / 2);
@@ -168,8 +170,8 @@ __global__ void __launch_bounds__(HD / 4) derive_keys_kernel(SegKv kv, const flo
 #pragma unroll
     for (int c = 0; c < 2; ++c) {
         if (f8) {
-            x[c] = float(reinterpret_cast<const __nv_fp8_e4m3*>(kv.k)[off + i + c]);
-            y[c] = float(reinterpret_cast<const __nv_fp8_e4m3*>(kv.k)[off + i + H + c]);
+            x[c] = float(reinterpret_cast<const __hip_fp8_e4m3_fnuz*>(kv.k)[off + i + c]);
+            y[c] = float(reinterpret_cast<const __hip_fp8_e4m3_fnuz*>(kv.k)[off + i + H + c]);
         } else {
             x[c] = __half2float(reinterpret_cast<const __half*>(kv.k)[off + i + c]);
             y[c] = __half2float(reinterpret_cast<const __half*>(kv.k)[off + i + H + c]);
@@ -209,8 +211,8 @@ void attn_prep(const Prep& p, int rows, void* stream) {
     check_shape(p.sh);
     const int items = p.q_only ? p.sh.n_head : p.sh.n_head + p.sh.n_kv + (p.sh.one ? 0 : p.sh.n_kv);
     const dim3 grid((unsigned) ((items + 3) / 4), (unsigned) rows);
-    if (p.sh.hd == 256) bk::launch_pdl(prep_kernel<8>, grid, dim3(128), 0, (cudaStream_t) stream, p, rows);
-    else bk::launch_pdl(prep_kernel<16>, grid, dim3(128), 0, (cudaStream_t) stream, p, rows);
+    if (p.sh.hd == 256) bk::launch_pdl(prep_kernel<8>, grid, dim3(128), 0, (hipStream_t) stream, p, rows);
+    else bk::launch_pdl(prep_kernel<16>, grid, dim3(128), 0, (hipStream_t) stream, p, rows);
     check("attn_prep");
 }
 
@@ -239,10 +241,10 @@ void derive_keys(const SegKv& kv, const float* k_norm, RopeTab rope, const Layer
     const dim3 grid((unsigned) n, (unsigned) sh.n_kv);
     const bool f8 = kv_type == KvType::F8;
     if (sh.hd == 256)
-        bk::launch_pdl(derive_keys_kernel<256>, grid, dim3(64), 0, (cudaStream_t) stream, kv, k_norm, rope, sh.n_kv, sh.rot, f8,
+        bk::launch_pdl(derive_keys_kernel<256>, grid, dim3(64), 0, (hipStream_t) stream, kv, k_norm, rope, sh.n_kv, sh.rot, f8,
                        (__half*) k16, (__half*) v16);
     else
-        bk::launch_pdl(derive_keys_kernel<512>, grid, dim3(128), 0, (cudaStream_t) stream, kv, k_norm, rope, sh.n_kv, sh.rot, f8,
+        bk::launch_pdl(derive_keys_kernel<512>, grid, dim3(128), 0, (hipStream_t) stream, kv, k_norm, rope, sh.n_kv, sh.rot, f8,
                        (__half*) k16, (__half*) v16);
     check("derive_keys");
 }
@@ -250,7 +252,7 @@ void derive_keys(const SegKv& kv, const float* k_norm, RopeTab rope, const Layer
 void attn_decode(const Attn& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(a.sh);
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     attn_chunks(a, rows, st);
     bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(128), 0, st, a, rows);
     check("attn_merge");

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "common.hpp"
@@ -101,7 +102,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 }
 
 // The window's staging and launch, and the flags that need no host service.
-bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
+bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, hipEvent_t after) {
     using namespace basalt::kernels;
     if (!commit_flush(err)) return false;
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
@@ -157,9 +158,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     // device then knows the epoch); if that does not happen within moments, the window follows the commit on the device
     if (!finisher_on() || (commit_pending_ && !commit_begun()))
         order_after_commit(true);
-    if (after != nullptr) cudaStreamWaitEvent(cs_, after, 0);   // behind another verifier's work on the same state
+    if (after != nullptr) hipStreamWaitEvent(cs_, after, 0);   // behind another verifier's work on the same state
     if (wait_ev_ != nullptr) {
-        cudaStreamWaitEvent(cs_, wait_ev_, 0);
+        hipStreamWaitEvent(cs_, wait_ev_, 0);
         wait_ev_ = nullptr;
     }
     *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
@@ -170,13 +171,13 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
-    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+    const hipError_t le = hipGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);
-    if (le != cudaSuccess) {
+    if (le != hipSuccess) {
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
-        err = std::string("verify: launch: ") + cudaGetErrorString(le);
+        err = std::string("verify: launch: ") + hipGetErrorString(le);
         return false;
     }
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
@@ -205,7 +206,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
-    (void) cudaStreamQuery(cs_);
+    (void) hipStreamQuery(cs_);
     if (taps_hook_) {
         const std::function<void()> f = std::move(taps_hook_);
         taps_hook_ = nullptr;
@@ -289,11 +290,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             const auto now = Clock::now();
             if (now - fl_.last_flush > std::chrono::microseconds(2000)) {
                 fl_.last_flush = now;
-                const cudaError_t q = cudaStreamQuery(cs_);
-                if (q != cudaErrorNotReady && *seq < want) {
+                const hipError_t q = hipStreamQuery(cs_);
+                if (q != hipErrorNotReady && *seq < want) {
                     const bool drained = release_gpu_waits(5000);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
-                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
+                          (q == hipSuccess ? std::string("graph finished") : std::string(hipGetErrorString(q))) + ")" +
                           released_note(drained) + peer_released();
                     return -1;
                 }
@@ -412,7 +413,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
     // outlives the process - which could leave the GPU in a lost state.  The wait itself stays a blocking sync: polling
     // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const hipError_t se = hipStreamSynchronize(cs_);
     gm.mark(-1);
     const bool dm_ok = dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
@@ -420,7 +421,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         err = "verify: the peer's share of the head did not answer; the window is discarded; restart the engine";
         return false;
     }
-    if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    if (se != hipSuccess) { err = std::string("verify: ") + hipGetErrorString(se); return false; }
     if (!basalt::core::cuda_drain_error("the verify window's end")) {
         err = "verify: an error latched at the window's end";
         return false;
@@ -429,7 +430,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     if (fl_.do_ple && ple_dev_ != nullptr) {   // --exp ple_dev=2: the device's rows against the host's
         const size_t nf = (size_t) T * (size_t) g.n_embd;
         std::vector<float> dv(nf);
-        basalt::core::device_copy(dv.data(), ple_, nf * 4, cudaMemcpyDeviceToHost);
+        basalt::core::device_copy(dv.data(), ple_, nf * 4, hipMemcpyDeviceToHost);
         size_t bad = 0, first = nf;
         for (size_t i = 0; i < nf; ++i)
             if (std::memcmp(&dv[i], &h_ple_[i], 4) != 0) { ++bad; if (first == nf) first = i; }
@@ -441,8 +442,8 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     if (tail_on() && dm_->wstat != nullptr && (dm_->wstat_t += T, ++dm_->wstat_windows == wstat_every)) {
         // --wait-stats: the last wstat_every windows' counters
         std::vector<unsigned long long> w((size_t) kDmStatWords);
-        basalt::core::device_copy(w.data(), dm_->wstat, w.size() * 8, cudaMemcpyDeviceToHost);
-        cudaMemset(dm_->wstat, 0, w.size() * 8);
+        basalt::core::device_copy(w.data(), dm_->wstat, w.size() * 8, hipMemcpyDeviceToHost);
+        hipMemset(dm_->wstat, 0, w.size() * 8);
         const double nw = (double) dm_->wstat_windows;
         basalt::log::raw("basalt verify: dm_wait over %lld windows (avg T %.2f):\n%s", (long long) dm_->wstat_windows,
                      dm_->wstat_t / nw, basalt::kernels::dec_moe_stats_text(w.data(), nw).c_str());
@@ -451,7 +452,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     }
     // the window does not retire the commit: whoever reads the session from the host or another stream calls wait_commit(),
     // and a finished event is noticed here at no cost
-    if (commit_pending_ && cudaEventQuery(commit_done_) == cudaSuccess) commit_pending_ = false;
+    if (commit_pending_ && hipEventQuery(commit_done_) == hipSuccess) commit_pending_ = false;
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     gm.mark(0);
     if (prof_on_) collect_profile();   // the window's GPU stage stamps
@@ -473,7 +474,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
             return false;
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
+        if (hipStreamSynchronize(cs_) != hipSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
         }

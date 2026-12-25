@@ -26,7 +26,7 @@ using namespace verify_detail;
 //
 // The stream is ordered pre(0) | post(0) pre(1) | post(1) pre(2) | ...: each layer's mixer and router, then its
 // experts and combine, with the next layer's mixer launched behind them.
-bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+bool Verifier::record_window(int T, hipStream_t cs, std::string& err) {
     WindowRecorder recorder(*this, T, cs, err);
     return recorder.run();
 }
@@ -41,7 +41,7 @@ bool Verifier::WindowRecorder::run() {
         if (!post(l)) return false;
         if (l + 1 < v_.le_ && !pre(l + 1)) return false;
     }
-    if (lz_open) cudaStreamWaitEvent(cs, v_.lz_join_, 0);
+    if (lz_open) hipStreamWaitEvent(cs, v_.lz_join_, 0);
     if (v_.le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = v_.hand_out_;
         copy_from_mapped(hout, v_.R_, (int64_t) T * HC * N, cs);
@@ -54,7 +54,7 @@ bool Verifier::WindowRecorder::run() {
     // (df_taps_event; beside the layers it would slow their full-GPU kernels by as much as it saves)
     if (v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_ && !v_.df_layers_.empty() &&
         std::find(v_.df_layers_.begin(), v_.df_layers_.end(), (int) g.n_layers - 1) == v_.df_layers_.end())
-        cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
+        hipEventRecordWithFlags(v_.df_taps_ev_, cs, hipEventRecordExternal);
     return head();
 }
 

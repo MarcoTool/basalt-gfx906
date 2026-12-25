@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
@@ -176,12 +177,12 @@ void Verifier::gs_init() {
     auto down = [&](const void* d, size_t n) {
         full.resize(n);
         const OnDevice on(device_);
-        ok = ok && basalt::core::device_copy(full.data(), d, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+        ok = ok && basalt::core::device_copy(full.data(), d, n, hipMemcpyDeviceToHost) == hipSuccess;
     };
     size_t own_bytes = 0;
     auto up = [&](size_t n, void** dst, int dev) {
         const OnDevice on(dev);
-        ok = ok && cudaMalloc(dst, n) == cudaSuccess && basalt::core::device_copy(*dst, part.data(), n, cudaMemcpyHostToDevice) == cudaSuccess;
+        ok = ok && hipMalloc(dst, n) == hipSuccess && basalt::core::device_copy(*dst, part.data(), n, hipMemcpyHostToDevice) == hipSuccess;
         (dev == device_ ? own_bytes : peer_bytes) += n;
     };
     auto rows = [&](const void* d, size_t row_bytes, int64_t n_rows, const std::vector<basalt::core::GdnRun>& runs,
@@ -232,19 +233,19 @@ void Verifier::gs_init() {
     const size_t state_bytes = basalt::core::gdn_slice_state_floats(sl, HIST) * 4 * src.size();
     if (ok) {
         const OnDevice on(dm_->pdev);
-        ok = cudaMalloc((void**) &gs_state_, state_bytes) == cudaSuccess && cudaMemset(gs_state_, 0, state_bytes) == cudaSuccess;
+        ok = hipMalloc((void**) &gs_state_, state_bytes) == hipSuccess && hipMemset(gs_state_, 0, state_bytes) == hipSuccess;
         peer_bytes += state_bytes;
         // the mixer doorbell: one per GDN layer's ring
         std::vector<uint8_t> mix((size_t) dm_->rings, 0);
         for (int64_t l = lb_; l < le_; ++l) mix[(size_t) (l - lb_)] = is_qsa_layer(g, l) ? 0 : 1;
-        ok = ok && cudaMalloc((void**) &gs_mix_, mix.size()) == cudaSuccess &&
-             basalt::core::device_copy(gs_mix_, mix.data(), mix.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
-             cudaMalloc(&gs_pxq_, dm_->xq_stride) == cudaSuccess;
+        ok = ok && hipMalloc((void**) &gs_mix_, mix.size()) == hipSuccess &&
+             basalt::core::device_copy(gs_mix_, mix.data(), mix.size(), hipMemcpyHostToDevice) == hipSuccess &&
+             hipMalloc(&gs_pxq_, dm_->xq_stride) == hipSuccess;
         // the peer's scratch: per layer qkv, h, gate, beta (kept for its commit); shared x, z, o, yq
         const int64_t MT = max_t_, C1 = sl.c(), Z1 = sl.zv(), V1 = sl.nv();
         const size_t per = (size_t) (MT * (2 * C1 + 2 * V1)), shared = (size_t) (MT * (N + 2 * Z1) + MT * Z1 / 32 * 9);
         const size_t nl = src.size();
-        ok = ok && cudaMalloc((void**) &gs_pscr_, (per * nl + shared) * 4) == cudaSuccess;
+        ok = ok && hipMalloc((void**) &gs_pscr_, (per * nl + shared) * 4) == hipSuccess;
         peer_bytes += (per * nl + shared) * 4;
         std::vector<basalt::kernels::DmMixLayer> tab((size_t) dm_->rings);
         if (ok) {
@@ -273,17 +274,17 @@ void Verifier::gs_init() {
         gs_ca_.gate = gs_pscr_ + 2 * MT * C1; gs_ca_.beta = gs_ca_.gate + MT * V1;
         gs_ca_.state_stride = basalt::core::gdn_slice_state_floats(sl, HIST); gs_ca_.h_stride = per; gs_ca_.gb_stride = per;
         gs_ca_.C = (int) C1; gs_ca_.h_k = HK - nk0; gs_ca_.h_v = (int) V1; gs_ca_.n_layers = (int) nl;
-        ok = ok && cudaMalloc((void**) &gs_mixl_, tab.size() * sizeof(tab[0])) == cudaSuccess &&
-             basalt::core::device_copy(gs_mixl_, tab.data(), tab.size() * sizeof(tab[0]), cudaMemcpyHostToDevice) == cudaSuccess;
+        ok = ok && hipMalloc((void**) &gs_mixl_, tab.size() * sizeof(tab[0])) == hipSuccess &&
+             basalt::core::device_copy(gs_mixl_, tab.data(), tab.size() * sizeof(tab[0]), hipMemcpyHostToDevice) == hipSuccess;
     }
     ok = ok && mapped((size_t) dm_->rings * dm_->xq_stride, (void**) &gs_h_xq_, (void**) &gs_m_xq_) &&
          mapped((size_t) dm_->rings * dm_->x_stride * 4, (void**) &gs_h_x_, (void**) &gs_m_x_) &&
          mapped((size_t) max_t_ * N * 4, (void**) &gs_h_part_, (void**) &gs_m_part_);
     if (ok) {   // gs_move's staging, pinned so the moves run at the bus rate
         const size_t full_f = (size_t) S * HV * S + (size_t) C * HIST, nl = (size_t) gs_ca_.n_layers;
-        ok = cudaHostAlloc((void**) &gs_h_full_, full_f * nl * 4, cudaHostAllocPortable) == cudaSuccess &&
-             cudaHostAlloc((void**) &gs_h_slice_, basalt::core::gdn_slice_state_floats(sl, HIST) * nl * 4,
-                           cudaHostAllocPortable) == cudaSuccess;
+        ok = hipHostAlloc((void**) &gs_h_full_, full_f * nl * 4, hipHostMallocPortable) == hipSuccess &&
+             hipHostAlloc((void**) &gs_h_slice_, basalt::core::gdn_slice_state_floats(sl, HIST) * nl * 4,
+                           hipHostMallocPortable) == hipSuccess;
     }
     for (const Src& s : src)
         ok = ok && basalt::kernels::dec_moe_mix_type_ok(s.qkv->native_type) &&
@@ -291,12 +292,12 @@ void Verifier::gs_init() {
     if (ok) {
         const OnDevice on(device_);
         const GdnHeadSlice s0{HK, HV, S, 0, nk0};
-        ok = cudaMalloc((void**) &gs_qkv0_, (size_t) max_t_ * s0.c() * 4) == cudaSuccess &&
-             cudaMalloc((void**) &gs_z0_, (size_t) max_t_ * s0.zv() * 4) == cudaSuccess;
+        ok = hipMalloc((void**) &gs_qkv0_, (size_t) max_t_ * s0.c() * 4) == hipSuccess &&
+             hipMalloc((void**) &gs_z0_, (size_t) max_t_ * s0.zv() * 4) == hipSuccess;
         own_bytes += (size_t) max_t_ * (s0.c() + s0.zv()) * 4;
     }
     if (!ok) {
-        cudaGetLastError();
+        hipGetLastError();
         gs_free();
         basalt::log::warn("basalt verify", "the GDN mixer stays whole on CUDA0: no room for the peer's share");
         return;
@@ -313,22 +314,22 @@ void Verifier::gs_free() {
         for (GsLayer& L : gs_layers_)
             for (void* p : {L.wqkv, L.wz, L.wo, (void*) L.conv_w, (void*) L.dt, (void*) L.ssm_a, (void*) L.gamma,
                             (void*) L.wa, (void*) L.wb})
-                if (p) cudaFree(p);
-        if (gs_state_) cudaFree(gs_state_);
-        if (gs_mix_) cudaFree(gs_mix_);
-        if (gs_pxq_) cudaFree(gs_pxq_);
-        if (gs_mixl_) cudaFree(gs_mixl_);
-        if (gs_pscr_) cudaFree(gs_pscr_);
-        if (gs_commit_done_) cudaEventDestroy(gs_commit_done_);
+                if (p) hipFree(p);
+        if (gs_state_) hipFree(gs_state_);
+        if (gs_mix_) hipFree(gs_mix_);
+        if (gs_pxq_) hipFree(gs_pxq_);
+        if (gs_mixl_) hipFree(gs_mixl_);
+        if (gs_pscr_) hipFree(gs_pscr_);
+        if (gs_commit_done_) hipEventDestroy(gs_commit_done_);
         const OnDevice on0(device_);
         for (GsLayer& L : gs_layers_)
             for (void* p : {L.wqkv0, L.wz0, L.wo0})
-                if (p) cudaFree(p);
-        if (gs_qkv0_) cudaFree(gs_qkv0_);
-        if (gs_z0_) cudaFree(gs_z0_);
+                if (p) hipFree(p);
+        if (gs_qkv0_) hipFree(gs_qkv0_);
+        if (gs_z0_) hipFree(gs_z0_);
     }
     for (void* h : {(void*) gs_h_xq_, (void*) gs_h_x_, (void*) gs_h_part_, (void*) gs_h_full_, (void*) gs_h_slice_})
-        if (h) cudaFreeHost(h);
+        if (h) hipHostFree(h);
     gs_h_full_ = gs_h_slice_ = nullptr;
     gs_h_x_ = gs_m_x_ = gs_h_part_ = gs_m_part_ = nullptr;
     gs_mixl_ = nullptr; gs_pscr_ = nullptr; gs_qkv0_ = gs_z0_ = nullptr;
@@ -361,27 +362,27 @@ bool Verifier::gs_move(bool to_peer, std::string& err) {
     bool ok;
     {
         const OnDevice on(device_);
-        ok = cudaStreamSynchronize(cs_) == cudaSuccess && cudaStreamSynchronize(cm_) == cudaSuccess &&
-             basalt::core::device_copy(full, full_d, full_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        ok = hipStreamSynchronize(cs_) == hipSuccess && hipStreamSynchronize(cm_) == hipSuccess &&
+             basalt::core::device_copy(full, full_d, full_n * 4, hipMemcpyDeviceToHost) == hipSuccess;
     }
     if (to_peer) {
         for (size_t i = 0; i < nl; ++i) basalt::core::gdn_slice_state(sl, HIST, full + full_f * i, part + part_f * i);
         const OnDevice on(gs_dev_);
-        ok = ok && cudaStreamSynchronize(dm_->ps) == cudaSuccess &&
-             basalt::core::device_copy(gs_state_, part, part_n * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+        ok = ok && hipStreamSynchronize(dm_->ps) == hipSuccess &&
+             basalt::core::device_copy(gs_state_, part, part_n * 4, hipMemcpyHostToDevice) == hipSuccess;
         gs_ss_ = ss_;
     } else {
         {
             const OnDevice on(gs_dev_);
-            ok = ok && cudaStreamSynchronize(dm_->ps) == cudaSuccess &&
-                 basalt::core::device_copy(part, gs_state_, part_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+            ok = ok && hipStreamSynchronize(dm_->ps) == hipSuccess &&
+                 basalt::core::device_copy(part, gs_state_, part_n * 4, hipMemcpyDeviceToHost) == hipSuccess;
         }
         for (size_t i = 0; i < nl; ++i) basalt::core::gdn_unslice_state(sl, HIST, part + part_f * i, full + full_f * i);
         const OnDevice on(device_);
-        ok = ok && basalt::core::device_copy(full_d, full, full_n * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+        ok = ok && basalt::core::device_copy(full_d, full, full_n * 4, hipMemcpyHostToDevice) == hipSuccess;
     }
     if (!ok) {
-        err = std::string("verify: the GDN state slice did not move: ") + cudaGetErrorString(cudaGetLastError());
+        err = std::string("verify: the GDN state slice did not move: ") + hipGetErrorString(hipGetLastError());
         return false;
     }
     gs_live_ = to_peer;

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/prep.cuh - the decode attention preparation's stages, shared by glue.cu's prepare kernel and
 // attn.cu's fused attention so both make the same bits: a key/value head's convolved, clipped keys and normed values of a
 // row (warps 0 and 1), and its three query heads' clipped queries, relative states and sinks (warps 2 and 3).
@@ -6,19 +8,19 @@
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/models/inkling2/kernels.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
 
 namespace basalt::models::inkling2::prep {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    for (int m = 16; m; m >>= 1) v = fmaxf(v, w32_shfl_xor(0xffffffffu, v, m));
     return v;
 }
 // Two scales per head row: each half-warp covers 64 adjacent channels.
@@ -27,7 +29,7 @@ __device__ __forceinline__ void int8_scales(const float (&v)[4], float f, int la
 #pragma unroll
     for (int u = 0; u < 4; ++u) a = fmaxf(a, fabsf(v[u] * f));
 #pragma unroll
-    for (int m = 8; m; m >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, m));
+    for (int m = 8; m; m >>= 1) a = fmaxf(a, w32_shfl_xor(0xffffffffu, a, m));
     scale[lane >> 4] = __half2float(__float2half_rn(a / 127.f));
 }
 
@@ -168,7 +170,7 @@ __device__ __forceinline__ void store_kv(void* row, bool fp8, bool int8, size_t 
         if (idx == kHeadDim - 1)   // the last channel writes the row padding as zeros
             for (int b = kHeadDim + 4; b < kKvInt8RowBytes; b += 4) *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(row) + b) = 0u;
     } else if (fp8) {
-        __nv_fp8_e4m3 q(v);
+        __hip_fp8_e4m3_fnuz q(v);
         static_cast<uint8_t*>(row)[idx] = *reinterpret_cast<uint8_t*>(&q);
     } else {
         static_cast<__half*>(row)[idx] = __float2half_rn(v);
@@ -189,7 +191,7 @@ __device__ __forceinline__ void hadamard128_warp(float (&v)[4], int lane) {
         const bool hi = (lane & off) != 0;
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
-            const float other = __shfl_xor_sync(0xffffffffu, v[u], off);
+            const float other = w32_shfl_xor(0xffffffffu, v[u], off);
             v[u] = hi ? __fsub_rn(other, v[u]) : __fadd_rn(v[u], other);
         }
     }
@@ -206,8 +208,8 @@ __device__ __forceinline__ void store_kv_nvfp4(void* row, const float (&val)[4],
     for (int u = 0; u < 4; ++u) v[u] = __fmul_rn(val[u], f);
     if (is_key) hadamard128_warp(v, lane);
     float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, 2));
     const uint32_t sc_byte = basalt::kernels::kv4_group_scale(amax);
     const float s = basalt::kernels::kv4_e4m3_value(sc_byte);
     const uint32_t c0 = basalt::kernels::kv4_group_code(v[0], s);

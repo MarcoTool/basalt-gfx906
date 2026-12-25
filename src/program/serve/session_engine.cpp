@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/program/serve/session_engine.cpp - the shared server over a model's ModelSession: one token per window.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "session_engine.hpp"
@@ -47,7 +48,34 @@ struct Block {
     uint64_t hash = 0;
     int n_rows = 0;
     basalt::model::ImageGrid grid;
+    std::string path;   ///< SVL1 (lazy manifest): the picture's .sve, read only when a prefill reaches it
 };
+
+/// SVL1 records name each picture by a content key and its .sve file. The picture's identity (hash) is the key, so a
+/// prompt whose prefix the cache already holds never reads the rows; a read that reaches the picture loads them here.
+bool load_block_rows(Block& b, int64_t n_embd, std::string& err) {
+    if (b.rows) return true;
+    std::FILE* f = basalt::platform::open_file_utf8(b.path, "rb");
+    if (f == nullptr) {
+        err = "lazy picture rows: cannot open " + b.path;
+        return false;
+    }
+    int32_t hdr[5] = {};
+    bool ok = std::fread(hdr, sizeof(int32_t), 5, f) == 5 && hdr[0] == kEmbeddingsMagic && hdr[1] == b.n_rows && hdr[4] >= 1 &&
+              (n_embd <= 0 || (int64_t) hdr[4] == n_embd);
+    std::shared_ptr<std::vector<float>> rows;
+    if (ok) {
+        rows = std::make_shared<std::vector<float>>((size_t) hdr[1] * (size_t) hdr[4]);
+        ok = std::fread(rows->data(), sizeof(float), rows->size(), f) == rows->size();
+    }
+    std::fclose(f);
+    if (!ok) {
+        err = "lazy picture rows: bad or short file " + b.path;
+        return false;
+    }
+    b.rows = std::move(rows);
+    return true;
+}
 
 class SessionRuntime final : public Runtime {
 public:
@@ -286,7 +314,7 @@ public:
             if (session().streams_cells() && !capture_admit(snapshot, floor)) {
                 const auto t0 = Clock::now();
                 std::string se;
-                if (!write_streamed(ids, imgs, cks, cvec, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()), "disk write", se)) return;
+                if (!write_streamed(ids, imgs, cks, cvec, guard_floor, "disk write", se)) return;
                 // between requests the caller goes on while one was written: only what it will not find to write again
                 if (at_exit || disk_has(ids, imgs, cks, cvec)) ++written;
                 if (!at_exit)
@@ -374,7 +402,7 @@ public:
         const size_t cell_est = has_conv ? (session().running_bytes() + session().cells_bytes(positions) +
                                 ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey)) : 0;
         const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20,
-                                         disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
+                                         disk.enabled() ? disk_floor : 0, guard_floor});
         const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
         bool to_ram = keep && conversations->enabled() && capture_admit(
             cell_est - std::min(cell_est, warm_credit) + park_prefault_inflight_bytes(), floor);
@@ -401,7 +429,7 @@ public:
         if (keep && !to_ram && !on_disk && disk.enabled() && positions >= disk_min_floor() && session().streams_cells()) {
             std::string se;
             written_bytes = least_written(positions);
-            written = write_streamed(ids, imgs, cks, cvec, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()), "disk write", se,
+            written = write_streamed(ids, imgs, cks, cvec, guard_floor, "disk write", se,
                                      noted != since);
             on_disk = written;
             if (!written && why_disk.empty()) why_disk = se.empty() ? "the disk tier would not take it" : se;
@@ -767,7 +795,7 @@ public:
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
         // what the disk tier needs held in RAM is only until the writer has it, so it asks the RAM guard's floor, not the
         // RAM tier's
-        const uint64_t guard = std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve());
+        const uint64_t guard = guard_floor;
         // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
         // RAM tier makes room for an image that will not come
         if (disk_wants && session().streams_cells() && !capture_admit(estimate, floor)) {
@@ -962,10 +990,10 @@ public:
         if (from.size() != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};
         std::string e;
         const uint8_t* at = from.data() + rs.head.size();
-        if (!ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e)) return {basalt::model::Status::Error, e};
+        if (!ckd.restore({{at, rs.regions}}, (hipStream_t) rs.stream, e)) return {basalt::model::Status::Error, e};
         if (!rs.peer_regions.empty()) {
             const basalt::core::OnDevice on(rs.peer_device);
-            if (!ckd_peer.restore({{at + rs.regions_bytes(), rs.peer_regions}}, (cudaStream_t) rs.peer_stream, e))
+            if (!ckd_peer.restore({{at + rs.regions_bytes(), rs.peer_regions}}, (hipStream_t) rs.peer_stream, e))
                 return {basalt::model::Status::Error, e};
         }
         size_t skip = rs.head.size() + rs.regions_bytes() + basalt::core::RunningState::sum(rs.peer_regions);
@@ -975,7 +1003,7 @@ public:
             if (fi >= kFurtherCkpt) return {basalt::model::Status::Error, "a layer split runs on at most 8 cards"};
             const basalt::core::OnDevice on(later.device);
             const std::vector<basalt::core::RestoreSegment> later_seg{{from.data() + skip, later.regions}};
-            if (!ckd_further[fi].restore(later_seg, (cudaStream_t) later.stream, e))
+            if (!ckd_further[fi].restore(later_seg, (hipStream_t) later.stream, e))
                 return {basalt::model::Status::Error, e};
             skip += basalt::core::RunningState::sum(later.regions);
             ++fi;
@@ -1053,10 +1081,10 @@ public:
         }
         ckd_further_n = fi;
         // A reserve failure above is handled by its own path; this stops the load only for a fault still pending on the device.
-        if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+        if (const hipError_t e = hipDeviceSynchronize(); e != hipSuccess) {
             basalt::log::error("basalt serve", "startup: the GPU reported %s after the checkpoint pool "
                                "(%llu MiB page-locked, %llu MiB of host RAM free)",
-                               cudaGetErrorString(e), (unsigned long long) (pinned >> 20),
+                               hipGetErrorString(e), (unsigned long long) (pinned >> 20),
                                (unsigned long long) (free_ram >> 20));
             return false;
         }
@@ -1108,7 +1136,7 @@ public:
         const size_t est = session().running_bytes() + session().cells_bytes(tokens) + ids.size() * sizeof(int32_t) +
                            imgs.size() * sizeof(ImgKey);
         const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
-                                         basalt::platform::ram_reserve()});
+                                         guard_floor});
         const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
         const size_t warm_credit = park_warm_credit(tokens, active_slot());
         bool to_ram = keep && capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
@@ -1142,7 +1170,7 @@ public:
         // RAM short and not on disk yet: written straight to the disk tier. A session that streams its cells writes it from
         // the session; any other captures its image, held only until the writer has it. Either needs only the RAM guard's
         // floor, not the RAM tier's.
-        const uint64_t guard = std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve());
+        const uint64_t guard = guard_floor;
         bool to_disk = false, written = false, beside_failed = false;
         const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
         if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_floor()) {
@@ -1363,6 +1391,10 @@ public:
         draws_ = (uint64_t) reply_drawn();
         n_draft_ = 0;
         hybrid_drafts_ = false;
+        gate_drafted_ = gate_paused_ = gate_probe_ = false;
+        gate_miss_ = 0;
+        gate_iv_ = 16;
+        gate_skipped_ = gate_pauses_ = 0;
         drafts_.assign((size_t) max_window(), 0);
         conf_.assign((size_t) max_window(), 0.0f);
         sbuf_.assign((size_t) max_window(), 0);
@@ -1529,10 +1561,14 @@ public:
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
-    bool draft_next(int T, int a, int e0, int, bool, bool, bool will_draft, After& after_launch) {
+    bool draft_next(int T, int a, int e0, int, bool not_own, bool, bool will_draft, After& after_launch) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
+        if (gate_skip(T, a, e0, not_own)) {
+            after_launch();
+            return true;
+        }
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
@@ -1562,6 +1598,7 @@ public:
             runtime_.err = r.message;
             return false;
         }
+        gate_drafted_ = n_draft_ > 0;
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
         // extend the window up to max_window() - 1 using the suffix index.
         if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
@@ -1582,6 +1619,56 @@ public:
         return true;
     }
     bool draft_fatal() const { return false; }
+    // BASALT_SPEC_GATE=1: whether to run the drafter is decided before it runs. After K windows in a row whose own drafts
+    // took nothing (none accepted, or the policy verified none), the drafter pauses for 16 tokens, then drafts one probe
+    // window; a probe that takes nothing doubles the pause (32, 64 at most), a probe with an accepted draft resumes.
+    // Prompt-lookup windows still run while paused (they need no drafter). Off: the drafter runs every window.
+    static int gate_k() {
+        static const int k = [] {
+            const char* e = std::getenv("BASALT_SPEC_GATE");
+            if (!e || e[0] != (char) 49) return 0;
+            const char* kk = std::getenv("BASALT_SPEC_GATE_K");
+            return kk ? std::max(1, std::atoi(kk)) : 3;
+        }();
+        return k;
+    }
+    bool gate_skip(int T, int a, int e0, bool not_own) {
+        if (gate_k() == 0) return false;
+        const int64_t at = p + a + 1;
+        if (gate_drafted_ && !not_own) {
+            const bool hit = T > 1 && a > e0;
+            if (hit) {
+                gate_miss_ = 0;
+                if (gate_probe_) gate_iv_ = 16;
+                gate_probe_ = false;
+            } else if (gate_probe_) {
+                gate_probe_ = false;
+                gate_iv_ = std::min(64, gate_iv_ * 2);
+                gate_paused_ = true;
+                gate_resume_p_ = at + gate_iv_;
+                ++gate_pauses_;
+            } else if (++gate_miss_ >= gate_k()) {
+                gate_iv_ = 16;
+                gate_paused_ = true;
+                gate_resume_p_ = at + gate_iv_;
+                ++gate_pauses_;
+            }
+        }
+        gate_drafted_ = false;
+        if (gate_paused_) {
+            if (at < gate_resume_p_) {
+                ++gate_skipped_;
+                return true;
+            }
+            gate_paused_ = false;
+            gate_probe_ = true;
+            gate_miss_ = 0;
+        }
+        return false;
+    }
+    bool gate_drafted_ = false, gate_paused_ = false, gate_probe_ = false;
+    int gate_miss_ = 0, gate_iv_ = 16;
+    int64_t gate_resume_p_ = 0, gate_skipped_ = 0, gate_pauses_ = 0;
     void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point tw2) {
         const auto msd = [](Clock::time_point x, Clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
         if (basalt::core::DecodeHostTiming::current != nullptr) {
@@ -1976,11 +2063,13 @@ Flow SessionRequest::prepare_image() {
     if (n <= 0) bad = "empty prompt";
     std::FILE* ef = bad.empty() ? basalt::platform::open_file_utf8(emb_path, "rb") : nullptr;
     if (bad.empty() && ef == nullptr) bad = "cannot open " + emb_path;
-    bool manifest = false;
+    bool manifest = false, lazy = false;
     if (ef != nullptr) {
         char magic[5] = {};
-        manifest = std::fread(magic, 1, 5, ef) == 5 && std::memcmp(magic, "SVM1\n", 5) == 0;
-        if (!manifest) std::rewind(ef);
+        const bool got = std::fread(magic, 1, 5, ef) == 5;
+        manifest = got && std::memcmp(magic, "SVM1\n", 5) == 0;
+        lazy = got && std::memcmp(magic, "SVL1\n", 5) == 0;
+        if (!manifest && !lazy) std::rewind(ef);
     }
     const int64_t vpad = runtime_.o.video_pad_id;
     const int64_t expected_embd = rt_.desc().n_embd;
@@ -1989,7 +2078,26 @@ Flow SessionRequest::prepare_image() {
         if (!is_pad(ids[(size_t) i])) { ++i; continue; }
         Block b;
         int32_t hdr[5] = {};
-        if (manifest) {
+        if (lazy) {
+            // "<key> <rows> <grid w> <grid h> <path>\n": identity from the key, rows read when a prefill needs them
+            std::string line;
+            for (int c; (c = std::fgetc(ef)) != EOF && c != '\n';) {
+                if (line.size() >= 4096) { bad = "bad lazy media manifest"; break; }
+                line.push_back((char) c);
+            }
+            if (!bad.empty()) break;
+            char key[129] = {};
+            int rows_n = 0, gw = 0, gh = 0, used = 0;
+            if (std::sscanf(line.c_str(), "%128s %d %d %d %n", key, &rows_n, &gw, &gh, &used) != 4 || rows_n < 1 || used <= 0 ||
+                (size_t) used >= line.size()) { bad = "bad lazy media manifest"; break; }
+            b.path = line.substr((size_t) used);
+            b.n_rows = rows_n;
+            if (gw > 0 && gh > 0 && gw * gh == rows_n) b.grid = {gw, gh};
+            const int64_t grid[3] = {rows_n, gw, gh};
+            b.hash = fnv1a(grid, sizeof grid);
+            b.hash = fnv1a(key, std::strlen(key), b.hash);
+            hdr[1] = rows_n;
+        } else if (manifest) {
             std::string handle;
             for (int c; (c = std::fgetc(ef)) != EOF && c != '\n';) {
                 if (handle.size() >= 256) { bad = "bad media manifest"; break; }
@@ -2006,7 +2114,7 @@ Flow SessionRequest::prepare_image() {
         while (i + run < n && run < hdr[1] && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;
         if (hdr[1] != run || (i + run < n && ids[(size_t) (i + run)] == ids[(size_t) i])) { bad = "the prompt and its images do not match"; break; }
         b.at = i;
-        if (!manifest) {
+        if (!manifest && !lazy) {
             if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
                 bad = "bad embeddings file"; break;
             }
@@ -2023,7 +2131,7 @@ Flow SessionRequest::prepare_image() {
         blocks_.push_back(std::move(b));
         i += run;
     }
-    if (bad.empty() && manifest && std::fgetc(ef) != EOF) bad = "extra media manifest records";
+    if (bad.empty() && (manifest || lazy) && std::fgetc(ef) != EOF) bad = "extra media manifest records";
     if (ef != nullptr) std::fclose(ef);
     if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
     if (!bad.empty()) {
@@ -2100,7 +2208,26 @@ Flow SessionRequest::read_to(int64_t to) {
                                      : 16384;
     const bool cap_span = can_yield || blocks_.size() > 64;
     const bool one_part = to - at < rt_.session().prefill_between_min_rows();
+    // SVL1: rows live in host RAM only while the read is near them. A long re-read of a chat with hundreds of pictures
+    // would otherwise hold every picture at once (2026-12-15: 470 pictures, about 4.7 GB, with 1-2 GB free: the engine's
+    // RAM floor killed it). Pictures the read has passed drop their rows; the ones ahead load one span at a time.
+    const auto lazy_window = [&]() -> bool {
+        for (size_t k = 0; k < next_block_ && k < blocks_.size(); ++k)
+            if (!blocks_[k].path.empty()) blocks_[k].rows.reset();
+        const int64_t horizon = cap_span ? at + mixed_target + 256 : to;
+        for (size_t k = next_block_; k < blocks_.size() && blocks_[k].at < to && (k == next_block_ || blocks_[k].at < horizon); ++k) {
+            if (blocks_[k].path.empty()) continue;
+            std::string lerr;
+            if (!load_block_rows(blocks_[k], rt_.desc().n_embd, lerr)) {
+                basalt::log::error("basalt serve", "%s", lerr.c_str());
+                std::printf("ERR %s\n", lerr.c_str());
+                return false;
+            }
+        }
+        return true;
+    };
     while (at < to) {
+        if (!lazy_window()) return Flow::error;
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
                                        blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
         const bool coalesce_mixed = mixed_capable && has_block_in_span &&

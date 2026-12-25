@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #pragma once
 
 #include "common.hpp"
@@ -34,7 +35,7 @@ struct Prefill::Impl {
     uint32_t* hist = nullptr;                // routed-entry counts per (layer, expert); see route_hist_reset
     int64_t hist_n = 0, hist_tokens = 0;
     bool hist_on = false;
-    cudaStream_t cs = nullptr, copy = nullptr;
+    hipStream_t cs = nullptr, copy = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
@@ -103,8 +104,8 @@ struct Prefill::Impl {
     std::vector<kernels::cpu::ActQ> cpu_actq;
     std::vector<kernels::cpu::ExpertJobMulti> cpu_jobs;
     std::vector<char> cpu_need;
-    cudaStream_t cpu_s = nullptr;
-    cudaEvent_t cpu_ev_in = nullptr, cpu_ev_x = nullptr, cpu_gev[2] = {};
+    hipStream_t cpu_s = nullptr;
+    hipEvent_t cpu_ev_in = nullptr, cpu_ev_x = nullptr, cpu_gev[2] = {};
     // The share of the streamed experts the CPU computes. Fixed, not timing-driven: the CPU and the GPU round
     // differently, so a share that moved with timing would change the output from run to run.
     double cpu_share_now = 0.6;
@@ -120,13 +121,13 @@ struct Prefill::Impl {
     // The dequantizer runs on its own stream: `dq_done[s]` is recorded when slot s's fp16 weights are made, and the
     // compute stream waits on it before the slot's first GEMM; `dq_free[s]` is recorded after the slot's last GEMM, and
     // the dequantizer waits on it before writing s again.
-    cudaStream_t dq_s = nullptr;
-    cudaEvent_t dq_done[DQ] = {}, dq_free[DQ] = {};
+    hipStream_t dq_s = nullptr;
+    hipEvent_t dq_done[DQ] = {}, dq_free[DQ] = {};
     bool dq_live = false;
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     std::unique_ptr<Stager> stager;          // the unpinned experts' host copies
-    cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
+    hipEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
     bool stage_live[RING_MAX] = {};
     // the event that releases each ring slot: its own `used`, or - when an MMQ group is gathered in one launch - the
     // `used` of the last slot gathered with it, recorded once for all of them (a later record only waits longer)
@@ -140,13 +141,13 @@ struct Prefill::Impl {
     std::vector<int32_t> guess_rows;
     std::vector<int32_t> ahead_slot[2];
     int64_t ahead_layer[2] = {-1, -1};
-    cudaEvent_t ahead_ev = nullptr;          // where on the compute stream the copies ahead may start
+    hipEvent_t ahead_ev = nullptr;          // where on the compute stream the copies ahead may start
     // PLE
     float* ple_emb = nullptr;
     std::vector<float> ple_pageable[2];      // the fallback when no more RAM can be pinned
     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
-    cudaEvent_t ple_go = nullptr;            // the compute stream's point the side upload of the rows starts after
-    cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
+    hipEvent_t ple_go = nullptr;            // the compute stream's point the side upload of the rows starts after
+    hipEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
     std::vector<uint32_t> ple_rows[2];
     float* ple_norm = nullptr;
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)

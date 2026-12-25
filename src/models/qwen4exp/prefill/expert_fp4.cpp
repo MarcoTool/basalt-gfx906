@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "experts.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -70,13 +71,13 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         if (tma) b.dm16 = reinterpret_cast<uint16_t*>(m.Dm);
         if (k > k0) {
             wait_issued(k - 1);
-            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+            hipStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
         }
         core::progress_beat();
         fp4::run_batch(b, m.cs);
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
-            cudaEventRecord(m.used[rel], m.cs);
+            hipEventRecord(m.used[rel], m.cs);
             for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
             consumed = k;
             give_back(consumed);
@@ -87,7 +88,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
 
 void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     if (fp4_n == 0) return;
-    if (gg_nslots > 0) cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
+    if (gg_nslots > 0) hipStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
     const Fp4Ptrs fp = fp4_ptrs(m.Xq, m.Hq, m.T, m.g->n_expert);
     // runs of consecutive experts of at most the rows H holds: H indexes a run's own rows, the
     // layer's Dm and row -> token table the absolute ones
@@ -105,7 +106,7 @@ void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
-        cudaEventRecord(m.used[rel_slot], m.cs);
+        hipEventRecord(m.used[rel_slot], m.cs);
         for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel_slot;
         gg_nslots = 0;
     }

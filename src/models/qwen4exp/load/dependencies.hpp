@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #pragma once
 
 #include "engine_local.hpp"
@@ -92,7 +93,7 @@
 #include <cerrno>
 #include <cstddef>   // std::ptrdiff_t
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <array>
 #include <chrono>

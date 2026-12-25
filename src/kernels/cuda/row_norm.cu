@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // Row norms: a weighted RMSNorm over one fp32 row per block, and the same norm fused behind the
 // hyper-connection collapse (hc_pre), so the collapsed row never makes a round trip through memory before it is
 // normalised.
@@ -5,7 +7,7 @@
 
 #include "basalt/kernels/mhc.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <stdexcept>
 
@@ -17,7 +19,7 @@ constexpr int kMaxVec = 8;    // float4 per thread: n <= 4 * kMaxVec * kThreads
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
@@ -131,23 +133,23 @@ void check_geometry(int n) {
 
 void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {
     check_geometry(n);
-    rms_norm_rows_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    rms_norm_rows_kernel<<<n_tokens, kThreads, 0, (hipStream_t) stream>>>(x, w, n, eps, out);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
                      float* cur, float* out, void* stream) {
     check_geometry(n);
-    hc_pre_rms_norm_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, w, n, eps, cur, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    hc_pre_rms_norm_kernel<<<n_tokens, kThreads, 0, (hipStream_t) stream>>>(x, pre, pre_stride, w, n, eps, cur, out);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 void layernorm_affine_rows(const float* x, const float* w, const float* b, int n_tokens, int n, float eps, float* out,
                            void* stream) {
     if (n <= 0 || n > 4096) throw std::invalid_argument("layernorm: unsupported width");
     const int threads = 128, blocks = (n_tokens + threads - 1) / threads;
-    layernorm_affine_rows_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(x, w, b, n_tokens, n, eps, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    layernorm_affine_rows_kernel<<<blocks, threads, 0, (hipStream_t) stream>>>(x, w, b, n_tokens, n, eps, out);
+    if (!stream) hipStreamSynchronize(nullptr);
 }
 
 }  // namespace basalt::kernels

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/glm5next/session.cpp - one glm5-next conversation's state: the three caches, a CUDA stream and the
 // logits buffer, and the forward pass the session runs a request through.
 //
@@ -20,7 +21,7 @@
 #include "models/glm5next/prefill_plan.hpp"
 #include "models/glm5next/prompt_moe.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstring>
@@ -34,18 +35,18 @@ namespace basalt::models::glm5next {
 
 GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context, int n_seq, std::string& err)
     : model_(model), device_(model.device()), dims_(dims), context_(context), n_seq_(n_seq), n_vocab_(model.desc().n_vocab) {
-    if (cudaStreamCreate(&stream_) != cudaSuccess) {
+    if (hipStreamCreate(&stream_) != hipSuccess) {
         err = "glm5next session: cannot create CUDA stream";
         return;
     }
     if (!caches_.alloc(dims, context, n_seq, err)) return;
     const size_t n_logits = (size_t) n_vocab_;
-    const cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&logits_), n_logits * sizeof(float));
-    if (e != cudaSuccess) {
+    const hipError_t e = hipMalloc(reinterpret_cast<void**>(&logits_), n_logits * sizeof(float));
+    if (e != hipSuccess) {
         err = "glm5next session: out of device memory for logits";
         return;
     }
-    if (cudaMalloc(reinterpret_cast<void**>(&pick_), (size_t) kExpertRows * sizeof(int32_t)) != cudaSuccess) {
+    if (hipMalloc(reinterpret_cast<void**>(&pick_), (size_t) kExpertRows * sizeof(int32_t)) != hipSuccess) {
         err = "glm5next session: out of device memory for the sampled pick";
         return;
     }
@@ -55,12 +56,12 @@ GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context,
 
 GlmSession::~GlmSession() {
     forward_.reset();   // the pass queues on this session's stream, so it goes before the stream does
-    if (logits_) cudaFree(logits_);
-    if (pick_) cudaFree(pick_);
-    if (d_bias_) cudaFree(d_bias_);
-    if (d_resample_bias_) cudaFree(d_resample_bias_);
-    if (d_mask_) cudaFree(d_mask_);
-    if (stream_) cudaStreamDestroy(stream_);
+    if (logits_) hipFree(logits_);
+    if (pick_) hipFree(pick_);
+    if (d_bias_) hipFree(d_bias_);
+    if (d_resample_bias_) hipFree(d_resample_bias_);
+    if (d_mask_) hipFree(d_mask_);
+    if (stream_) hipStreamDestroy(stream_);
     caches_.free();
 }
 
@@ -126,7 +127,7 @@ int GlmSession::window_cap() {
     const uint64_t one = window_cost(g, context_, 1);
     for (int pass = 0;; ++pass) {
         size_t free_now = 0, total_bytes = 0;
-        if (basalt::core::gpu_mem_info(&free_now, &total_bytes) != cudaSuccess) return std::numeric_limits<int>::max();
+        if (basalt::core::gpu_mem_info(&free_now, &total_bytes) != hipSuccess) return std::numeric_limits<int>::max();
         const uint64_t free_bytes = (uint64_t) free_now + scratch;
         const int cap = fit_window(g, context_, free_bytes > own ? free_bytes - own : 0);
         if (cap > 0) return cap;
@@ -178,12 +179,12 @@ model::Result GlmSession::set_logit_bias(const float* bias) {
     const size_t bytes = (size_t) n_vocab_ * sizeof(float);
     if (!d_bias_) {
         void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess)
+        if (hipMalloc(&v, bytes) != hipSuccess)
             return {model::Status::Error, "glm5next: out of device memory for a logit bias"};
         d_bias_ = (float*) v;
     }
     // on this session's stream: a plain cudaMemcpy does not order against it, so a draw could read the previous bias
-    if (cudaMemcpyAsync(d_bias_, bias, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+    if (hipMemcpyAsync(d_bias_, bias, bytes, hipMemcpyHostToDevice, stream_) != hipSuccess)
         return {model::Status::Error, "glm5next: the logit bias upload failed"};
     host_bias_.assign(bias, bias + n_vocab_);
     return {};
@@ -207,23 +208,23 @@ model::Result GlmSession::resample_row(int row, const uint32_t* allow_mask, cons
         const size_t bytes = (((size_t) n_vocab_ + 31u) / 32u) * sizeof(uint32_t);
         if (!d_mask_) {
             void* v = nullptr;
-            if (cudaMalloc(&v, bytes) != cudaSuccess)
+            if (hipMalloc(&v, bytes) != hipSuccess)
                 return {model::Status::Error, "glm5next: out of device memory for a grammar mask"};
             d_mask_ = (uint32_t*) v;
         }
         // on this session's stream, as set_logit_bias does: the draw below reads what this uploads
-        if (cudaMemcpyAsync(d_mask_, allow_mask, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        if (hipMemcpyAsync(d_mask_, allow_mask, bytes, hipMemcpyHostToDevice, stream_) != hipSuccess)
             return {model::Status::Error, "glm5next: the grammar mask upload failed"};
     }
     if (bias) {
         const size_t bytes = (size_t) n_vocab_ * sizeof(float);
         if (!d_resample_bias_) {
             void* v = nullptr;
-            if (cudaMalloc(&v, bytes) != cudaSuccess)
+            if (hipMalloc(&v, bytes) != hipSuccess)
                 return {model::Status::Error, "glm5next: out of device memory for a resample bias"};
             d_resample_bias_ = (float*) v;
         }
-        if (cudaMemcpyAsync(d_resample_bias_, bias, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        if (hipMemcpyAsync(d_resample_bias_, bias, bytes, hipMemcpyHostToDevice, stream_) != hipSuccess)
             return {model::Status::Error, "glm5next: the resample bias upload failed"};
     }
     kernels::SamplerParams sp = sampling_;
@@ -232,8 +233,8 @@ model::Result GlmSession::resample_row(int row, const uint32_t* allow_mask, cons
     sp.counter = draws_++;   // a fresh draw, so the row does not pick what its undrawn draw already picked
     kernels::sample_tokens(src, 1, n_vocab_, nullptr, 0, sp, pick_, stream_);
     int32_t got = -1;
-    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess ||
-        cudaMemcpy(&got, pick_, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (hipGetLastError() != hipSuccess || hipStreamSynchronize(stream_) != hipSuccess ||
+        hipMemcpy(&got, pick_, sizeof(int32_t), hipMemcpyDeviceToHost) != hipSuccess)
         return {model::Status::Error, "glm5next: the masked draw failed"};
     token = got;
     return {};
@@ -321,10 +322,10 @@ model::Result GlmSession::copy_logits(int row, float* out) {
     if (row < 0 || row >= rows)
         return {model::Status::Error, "glm5next: row " + std::to_string(row) +
                                           " is outside the last window's " + std::to_string(rows) + " rows of logits"};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+    if (hipStreamSynchronize(stream_) != hipSuccess)
         return {model::Status::Error, "glm5next: the logits read could not wait for the window"};
     if (rows == 1) {
-        if (cudaMemcpy(out, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+        if (hipMemcpy(out, logits_, (size_t) n_vocab_ * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
             return {model::Status::Error, "glm5next: the head logits copy failed"};
         return {};
     }
@@ -373,17 +374,17 @@ model::Result GlmSession::decode_window(const model::DecodeRequest& r) {
         sp.counter = draws_++;
         sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
         kernels::sample_tokens(rows > 1 ? f->row_logits() : logits_, rows, n_vocab_, nullptr, 0, sp, pick_, stream_);
-        if (cudaGetLastError() != cudaSuccess ||
-            cudaMemcpyAsync(picks.data(), pick_, (size_t) rows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) !=
-                cudaSuccess ||
-            core::window_sync::host_sync(stream_) != cudaSuccess) {
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(picks.data(), pick_, (size_t) rows * sizeof(int32_t), hipMemcpyDeviceToHost, stream_) !=
+                hipSuccess ||
+            core::window_sync::host_sync(stream_) != hipSuccess) {
             return {model::Status::Error, "glm5next: the sampled pick failed"};
         }
         // The engine may still want the row's logits; they are only worth copying when it does. A drafted window kept
         // its rows in the pass's own buffer, not the session's single-row one.
         if (r.logits) {
             const float* src = rows == 1 ? logits_ : f->row_logits() + (size_t) (rows - 1) * n_vocab_;
-            if (cudaMemcpy(r.logits, src, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+            if (hipMemcpy(r.logits, src, (size_t) n_vocab_ * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
                 return {model::Status::Error, "glm5next: the logits copy failed"};
         }
     } else {
@@ -477,13 +478,13 @@ int64_t GlmSession::disk_row_cells() const { return std::max(1, caches_.dims().k
 model::Result GlmSession::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     const CacheDims& d = caches_.dims();
     if (positions < 0 || (uint64_t) positions > context_) return {model::Status::Error, "glm5next: positions past the context"};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "glm5next: the window before a save failed"};
+    if (hipStreamSynchronize(stream_) != hipSuccess) return {model::Status::Error, "glm5next: the window before a save failed"};
     kv.clear();
     const size_t rb = (size_t) d.kv_lora * sizeof(float), pb = (size_t) d.idx_dim * sizeof(float);
     const int64_t pools = pooled_rows_for(d, context_, positions);
     const auto down = [&](const float* dev, core::ConversationBuffer& to, size_t bytes) {
         return to.visit(0, bytes, [&](uint8_t* p, size_t n, size_t at) {
-            return basalt::core::device_copy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+            return basalt::core::device_copy(p, (const uint8_t*) dev + at, n, hipMemcpyDeviceToHost) == hipSuccess;
         });
     };
     const auto layer = [&](const float* latent, const float* pooled) {
@@ -523,12 +524,12 @@ model::Result GlmSession::restore_cells(const std::vector<core::ConversationKv>&
     if (positions < 0 || (uint64_t) positions > context_) return {model::Status::Error, "glm5next: positions past the context"};
     if (kv.size() != (size_t) (d.n_mla + d.n_mla_draft))
         return {model::Status::Error, "glm5next: a parked conversation has other caches"};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "glm5next: the window before a restore failed"};
+    if (hipStreamSynchronize(stream_) != hipSuccess) return {model::Status::Error, "glm5next: the window before a restore failed"};
     const size_t rb = (size_t) d.kv_lora * sizeof(float), pb = (size_t) d.idx_dim * sizeof(float);
     const int64_t pools = pooled_rows_for(d, context_, positions);
     const auto up = [&](float* dev, const core::ConversationBuffer& from, size_t bytes) {
         return from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-            return basalt::core::device_copy((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+            return basalt::core::device_copy((uint8_t*) dev + at, p, n, hipMemcpyHostToDevice) == hipSuccess;
         });
     };
     for (size_t i = 0; i < kv.size(); ++i) {

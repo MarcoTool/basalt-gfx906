@@ -2,12 +2,14 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/core/dprof.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include "basalt/platform/compiler.hpp"
@@ -16,6 +18,40 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+
+// round 10 (BASALT_DPROF): a native multi batch's phases, summed over the run and printed at exit. t0 the start, first the
+// first task claimed, gu the last expert's gate/up quantized, last the last task done, host the host's arrival at finish,
+// end the finish returning; busy the tasks' summed time; workers the threads that ran at least one task.
+namespace {
+struct PoolProf {
+    std::atomic<int64_t> first{0}, gu{0}, last{0}, busy{0};
+    std::atomic<uint32_t> who{0};
+    int64_t t0 = 0;
+    double s_wake = 0, s_gu = 0, s_down = 0, s_host = 0, s_tail = 0, s_span = 0, s_busy = 0, s_workers = 0, s_threads = 0;
+    double s_experts = 0, s_rows = 0, s_hostwait = 0;
+    long jobs = 0;
+    long hist[4] = {};   // jobs by experts 1, 2, 3, 4+
+    ~PoolProf() {
+        if (jobs == 0) return;
+        const double j = (double) jobs, us = 1e-3;
+        std::fprintf(stderr,
+                     "POOLPROF jobs %ld (experts 1/2/3/4+: %ld %ld %ld %ld), experts/job %.2f rows/job %.2f | per job us: wake %.1f "
+                     "gu %.1f down %.1f (span first->last %.1f) host_arrive %.1f host_wait %.1f tail %.1f | workers %.1f of %.1f, "
+                     "utilisation %.1f%%\n",
+                     jobs, hist[0], hist[1], hist[2], hist[3], s_experts / j, s_rows / j, s_wake / j * us, s_gu / j * us,
+                     s_down / j * us, s_span / j * us, s_host / j * us, s_hostwait / j * us, s_tail / j * us,
+                     s_workers / j, s_threads / j, 100.0 * s_busy * j / std::max(1.0, s_span * s_threads));
+    }
+} g_pp;
+inline int64_t pp_now() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+inline void pp_max(std::atomic<int64_t>& a, int64_t v) {
+    int64_t c = a.load(std::memory_order_relaxed);
+    while (c < v && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
+}
+}  // namespace
+
 
 namespace basalt::kernels::cpu {
 
@@ -133,6 +169,17 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
+    }
+    // gfx906 port, BASALT_POOL_PIN=1: worker i on logical CPU i + 1, skipping CPU 0 and its SMT sibling (the host
+    // loop's core), so no two workers share a core until every other core has one (Linux numbers siblings n apart).
+    if (const char* pe = std::getenv("BASALT_POOL_PIN"); pe && pe[0] == '1') {
+        const int nl = (int) std::thread::hardware_concurrency(), phys = nl / 2;
+        for (int i = 0; i < n_ && nl > 2; ++i) {
+            int c = 1 + i;
+            if (c >= phys) c += 1;
+            if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], {c % nl}))
+                basalt::log::warn("basalt", "expert pool: cannot pin worker %d", i);
+        }
     }
 }
 
@@ -473,6 +520,13 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
+        const bool pp = mode_ == 8 && dprof::on();
+        const int64_t pp_a = pp ? pp_now() : 0;
+        if (pp) {
+            int64_t z = 0;
+            g_pp.first.compare_exchange_strong(z, pp_a, std::memory_order_relaxed);
+            g_pp.who.fetch_or(1u << (id < 0 ? 31 : (id & 31)), std::memory_order_relaxed);
+        }
         if (mode_ == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
         } else {
@@ -486,6 +540,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     native_quantize(e);
                     fe.ready.store(1, std::memory_order_release);
+                    if (pp) pp_max(g_pp.gu, pp_now());
                 }
             } else {
                 const int k = (int) i - n * pg, e = k / pd, part = k % pd;
@@ -501,6 +556,11 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 }
                 native_down_range(e, r0, r1);
             }
+        }
+        if (pp) {
+            const int64_t b = pp_now();
+            g_pp.busy.fetch_add(b - pp_a, std::memory_order_relaxed);
+            pp_max(g_pp.last, b);
         }
         done_.fetch_add(1, std::memory_order_release);
     }
@@ -799,8 +859,22 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     return nb * (fused_gu_parts_ + fused_d_parts_);
 }
 
+
 bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return false;
+    if (dprof::on()) {
+        g_pp.first.store(0, std::memory_order_relaxed);
+        g_pp.gu.store(0, std::memory_order_relaxed);
+        g_pp.last.store(0, std::memory_order_relaxed);
+        g_pp.busy.store(0, std::memory_order_relaxed);
+        g_pp.who.store(0, std::memory_order_relaxed);
+        g_pp.t0 = pp_now();
+        int rows = 0;
+        for (int e = 0; e < n; ++e) rows += jobs[e].nt;
+        g_pp.s_experts += n;
+        g_pp.s_rows += rows;
+        ++g_pp.hist[n >= 4 ? 3 : n - 1];
+    }
     // One driver at a time (a pool shared by the split's two tiers): the gate is ours until finish. A layer that runs
     // whole in start ends the batch there, and with it the hold. pend_tasks_ is only written under the gate so a
     // waiting driver never clears an active batch's count before acquiring.
@@ -854,14 +928,37 @@ void ExpertPool::finish_split_multi_native() {
     if (!batch_held_.load(std::memory_order_acquire)) return;
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     if (pend_tasks_ > 0) {
+        const int64_t pp_host = dprof::on() ? pp_now() : 0;
         drain(-1, pend_epoch_);
+        const int64_t pp_hd = dprof::on() ? pp_now() : 0;
         wait_done(pend_tasks_);
+        if (dprof::on() && mode_ == 8) {
+            const int64_t end = pp_now(), t0 = g_pp.t0;
+            const int64_t fi = g_pp.first.load(), gu = g_pp.gu.load(), la = g_pp.last.load();
+            if (fi > 0 && la > 0) {
+                g_pp.s_wake += (double) (fi - t0);
+                g_pp.s_gu += (double) ((gu > 0 ? gu : la) - fi);
+                g_pp.s_down += (double) (la - (gu > 0 ? gu : la));
+                g_pp.s_span += (double) (la - fi);
+                g_pp.s_host += (double) (pp_host - t0);
+                g_pp.s_hostwait += (double) (end - pp_hd);
+                g_pp.s_tail += (double) (end - la);
+                g_pp.s_busy += (double) g_pp.busy.load();
+                g_pp.s_workers += (double) __builtin_popcount(g_pp.who.load());
+                g_pp.s_threads += (double) (active_.load(std::memory_order_relaxed) + 1);
+                ++g_pp.jobs;
+            }
+        }
         hstate_.store(kIdle, std::memory_order_relaxed);
         hstate_ms_.store(now_ms(), std::memory_order_relaxed);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
         ms_multi_gu += ms * pend_gu_share_;
         ms_multi_down += ms * (1.0 - pend_gu_share_);
         multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
+        if (dprof::on()) {
+            dprof::g_ns[dprof::cpu_job] += (int64_t) (ms * 1e6);
+            dprof::g_cnt[dprof::cpu_bytes] += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
+        }
         mode_ = 0;
         pend_tasks_ = 0;
     }

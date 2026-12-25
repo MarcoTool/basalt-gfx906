@@ -1,5 +1,6 @@
+#include "hip/hip_runtime.h"
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -177,8 +178,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the expert tier, so such a peer holds experts and no prompt layers
     for (const int d : o.peer_devices) {
         int major = 0, minor = 0;
-        if (split_want && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+        if (split_want && hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, d) == hipSuccess &&
+            hipDeviceGetAttribute(&minor, hipDeviceAttributeComputeCapabilityMinor, d) == hipSuccess &&
             !basalt::core::cuda_cc_is_ours(major, minor)) {
             basalt::core::log_prompt_split_off("basalt generate", "CUDA" + std::to_string(d) + " is sm_" +
                                                                       std::to_string(major * 10 + minor) +

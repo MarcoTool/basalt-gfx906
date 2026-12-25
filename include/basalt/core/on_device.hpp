@@ -3,7 +3,7 @@
 // streams, graphs and buffers on one device (a verify stage, the drafter) wraps its public calls in this, so the
 // caller's thread may be on any device.  A negative device, or the device already current, does nothing.
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 namespace basalt::core {
 
@@ -11,10 +11,10 @@ struct OnDevice {
     int previous = -1;
     explicit OnDevice(int device) {
         int cur = 0;
-        if (device >= 0 && cudaGetDevice(&cur) == cudaSuccess && cur != device && cudaSetDevice(device) == cudaSuccess)
+        if (device >= 0 && hipGetDevice(&cur) == hipSuccess && cur != device && hipSetDevice(device) == hipSuccess)
             previous = cur;
     }
-    ~OnDevice() { if (previous >= 0) cudaSetDevice(previous); }
+    ~OnDevice() { if (previous >= 0) hipSetDevice(previous); }
     OnDevice(const OnDevice&) = delete;
     OnDevice& operator=(const OnDevice&) = delete;
 };

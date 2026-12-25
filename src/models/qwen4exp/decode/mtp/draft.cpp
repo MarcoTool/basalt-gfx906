@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "basalt/core/spin_wait.hpp"
@@ -11,8 +12,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                        float* probs, int* n_drafts) {
     if (relay_src_ != nullptr && T >= 1 && T <= max_t_) {
         const OnDevice on_device(device_);
-        if (cudaMemcpyAsync(own_R_, relay_src_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+        if (hipMemcpyAsync(own_R_, relay_src_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
+                            hipMemcpyDeviceToDevice, cs_) != hipSuccess) {
             err = "mtp: relaying the window rows failed";
             return false;
         }
@@ -48,8 +49,8 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     }
     const Clock::time_point t0 = Clock::now();
     if (cs_busy_) {
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        if (hipStreamSynchronize(cs_) != hipSuccess) {
+            err = std::string("mtp draft: ") + hipGetErrorString(hipGetLastError());
             return false;
         }
         cs_busy_ = false;
@@ -93,14 +94,14 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     int n = 0;
     if (max_steps > 0) {
         decode_gaps().mark(6);
-        const cudaGraphExec_t first = cond ? cond_exec_[tier_][T] : round_exec_[tier_][T];
+        const hipGraphExec_t first = cond ? cond_exec_[tier_][T] : round_exec_[tier_][T];
         decode_events().record(DecodeEvents::kDraftPre, cs_);
-        if (cudaGraphLaunch(first, cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        if (hipGraphLaunch(first, cs_) != hipSuccess) {
+            err = std::string("mtp draft: ") + hipGetErrorString(hipGetLastError());
             return false;
         }
         decode_events().record(DecodeEvents::kDraftPost, cs_);
-        (void) cudaStreamQuery(cs_);
+        (void) hipStreamQuery(cs_);
         decode_gaps().mark(7);
         run_launch_hook();
         prefetch_ple(tokens[a]);
@@ -115,7 +116,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
                     spin();
                     // the stream is the fallback when the graph ends without writing the step: query it more often
                     // once the wait yields, since each check then takes a scheduler round trip
-                    if ((++spins & (spin.yielding() ? 63u : 1023u)) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+                    if ((++spins & (spin.yielding() ? 63u : 1023u)) == 0 && hipStreamQuery(cs_) != hipErrorNotReady) break;
                 }
                 basalt::platform::load_fence();   // the token was seen: its probability is read after it
             };
@@ -135,12 +136,12 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
             chain_steps_ = max_steps;
             for (int j = 1; j < max_steps && keep(pr, j - 1); ++j) {
                 if (!cond) {   // the conditional graph runs step j on the device by the same comparison
-                    if (cudaGraphLaunch(step_exec_[tier_][j], cs_) != cudaSuccess) {
+                    if (hipGraphLaunch(step_exec_[tier_][j], cs_) != hipSuccess) {
                         cs_busy_ = true;
-                        err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
+                        err = std::string("mtp draft step: ") + hipGetErrorString(hipGetLastError());
                         return false;
                     }
-                    (void) cudaStreamQuery(cs_);
+                    (void) hipStreamQuery(cs_);
                 }
                 prefetch_ple(drafts[j - 1]);
                 wait_step(j);
@@ -160,8 +161,8 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
             // the skipped steps' nodes finish beside the next window; the profile stamps and the logits copy need the end
             const bool sync = !arrived || gstamp_ != nullptr || diag_ != nullptr;
             if (sync) {
-                if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-                    err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+                if (hipStreamSynchronize(cs_) != hipSuccess) {
+                    err = std::string("mtp draft: ") + hipGetErrorString(hipGetLastError());
                     return false;
                 }
                 cs_busy_ = false;
@@ -177,7 +178,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     decode_gaps().mark(9);
     if (gstamp_ != nullptr && !async_) {   // --profile: the GPU's idle time before the round and the draft's span
         unsigned long long st[2] = {0, 0};
-        basalt::core::device_copy(st, gstamp_, 16, cudaMemcpyDeviceToHost);
+        basalt::core::device_copy(st, gstamp_, 16, hipMemcpyDeviceToHost);
         DecodeGaps& dg = decode_gaps();
         if (dg.verify_end != 0 && st[0] > dg.verify_end && st[1] > st[0]) {
             dg.v2d += (double) (st[0] - dg.verify_end);
@@ -195,10 +196,10 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
 // The drafts the device made past the ones draft() waited for: its conditional graph runs the chain on while the host
 // does other work.  Those that have arrived are taken; the host never waits here, because a window on this card may be
 // holding its SMs until the host serves its rings, and the chain's kernels would wait behind it.
-cudaEvent_t MtpDrafter::done_event() {
+hipEvent_t MtpDrafter::done_event() {
     const OnDevice on_device(device_);
-    if (ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) return nullptr;
-    cudaEventRecord(ev_done_, cs_);
+    if (ev_done_ == nullptr && hipEventCreateWithFlags(&ev_done_, hipEventDisableTiming) != hipSuccess) return nullptr;
+    hipEventRecord(ev_done_, cs_);
     return ev_done_;
 }
 
@@ -218,9 +219,9 @@ bool MtpDrafter::stage_rows(const float* R_rows, int n, const float** staged, st
     if (relay_ == nullptr) return true;
     if (n < 1 || n > kRelayRows) { err = "mtp: staging rows out of range"; return false; }
     const OnDevice on_device(device_);
-    if (cudaMemcpyAsync(relay_, R_rows, (size_t) n * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-        cudaStreamSynchronize(cs_) != cudaSuccess) {
+    if (hipMemcpyAsync(relay_, R_rows, (size_t) n * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
+                        hipMemcpyDeviceToDevice, cs_) != hipSuccess ||
+        hipStreamSynchronize(cs_) != hipSuccess) {
         err = "mtp: staging the window rows failed";
         return false;
     }
@@ -232,8 +233,8 @@ bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, i
                             std::string& err, float* probs, int* n_drafts) {
     if (R_rows != window_R_) {
         const OnDevice on_device(device_);
-        if (cudaMemcpyAsync((void*) window_R_, R_rows, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+        if (hipMemcpyAsync((void*) window_R_, R_rows, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
+                            hipMemcpyDeviceToDevice, cs_) != hipSuccess) {
             err = "mtp: staging the window rows failed";
             return false;
         }
@@ -248,7 +249,7 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
     const int64_t HCN = g_->hc * g_->n_embd;
     for (int t = 0; t < T; ++t)
         if (basalt::core::device_copy((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
-                       cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                       hipMemcpyDeviceToDevice) != hipSuccess) {
             err = "mtp: staging the first residual failed";
             return false;
         }

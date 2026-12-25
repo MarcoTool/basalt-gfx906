@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include "models/glm5next/pack.hpp"
 

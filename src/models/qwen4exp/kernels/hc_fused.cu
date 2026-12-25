@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/hc_fused.cu - see include/basalt/models/qwen4exp/kernels/hc_fused.hpp.
 //
 // Built WITHOUT fast math, like fused_gr.cu, so the hc arithmetic below is fused_gr.cu's expressions compiled the
@@ -12,11 +14,11 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 
-#include <cooperative_groups.h>
-#include <cuda.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_cooperative_groups.h>
+#include <hip/hip_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstring>
@@ -84,8 +86,8 @@ __device__ __forceinline__ void hc_q8_1_store(float xi, HcQ81* __restrict__ y, i
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, o));
+        sum += w32_shfl_xor(0xffffffffu, sum, o);
     }
     const float d = q8_1_finite(amax / 127.0f);
     y[ib].qs[lane] = q8_1_quant(xi, d, amax);
@@ -102,7 +104,7 @@ __device__ __forceinline__ int8_t hc_q8_code(float xi, float inv) {
 __device__ __forceinline__ void hc_q8_1_store_i8(float xi, HcQ81* __restrict__ y, int ib, int lane) {
     float amax = fabsf(xi);
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, o));
     const float d = q8_1_finite(amax / 127.0f);
     y[ib].qs[lane] = hc_q8_code(xi, hc_q8_inv(d));
     if (lane == 0) y[ib].ds = q8_1_ds(d, 0.0f);   // (the sum: no reader)
@@ -118,8 +120,8 @@ __device__ __forceinline__ void hc_q8_1_store_native(float xi, HcQ81* __restrict
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, o));
+        sum += w32_shfl_xor(0xffffffffu, sum, o);
     }
     const float d = q8_1_finite(div_approx_ftz(amax, 127.0f));
     int8_t q = 0;
@@ -353,19 +355,19 @@ __device__ __forceinline__ float rcp_ftz(float a) {
 __device__ __forceinline__ float expf_fast(float x) { return ex2_ftz(mul_ftz(x, 1.4426950216293335f)); }
 __device__ __forceinline__ float warp_sum_ftz(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = add_ftz(v, __shfl_xor_sync(0xffffffffu, v, o, 32));
+    for (int o = 16; o > 0; o >>= 1) v = add_ftz(v, w32_shfl_xor(0xffffffffu, v, o, 32));
     return v;
 }
 __device__ __forceinline__ float warp_max_ftz(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = max_ftz(v, __shfl_xor_sync(0xffffffffu, v, o, 32));
+    for (int o = 16; o > 0; o >>= 1) v = max_ftz(v, w32_shfl_xor(0xffffffffu, v, o, 32));
     return v;
 }
 
 // fused_gr.cu's operations
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += w32_shfl_xor(0xffffffffu, v, o);
     return v;
 }
 // The 32-lane xor tree of `warp_sum`, for 16 values at once: four halving steps (offsets 16, 8, 4, 2) each send half
@@ -379,10 +381,10 @@ __device__ __forceinline__ float warp_sum16(float (&v)[16], int lane) {
 #pragma unroll
         for (int j = 0; j < n; ++j) {
             const float keep = h ? v[j + n] : v[j], send = h ? v[j] : v[j + n];
-            v[j] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+            v[j] = keep + w32_shfl_xor(0xffffffffu, send, o);
         }
     }
-    return v[0] + __shfl_xor_sync(0xffffffffu, v[0], 1);
+    return v[0] + w32_shfl_xor(0xffffffffu, v[0], 1);
 }
 
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -553,9 +555,9 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
             if constexpr (QM != 0) {   // block e4 / 8: lanes 8 m .. 8 m + 7 (whole blocks a warp: CN_W / 4 a multiple of 8)
                 if (THREADS * j < CN_W / 4) {   // a warp-uniform test: the warps past the half-stream's float4 skip it
                     float amax = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+                    amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, 1));
+                    amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, 2));
+                    amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, 4));
                     const float d = q8_1_finite(amax / 127.0f), inv = hc_q8_inv(d);
                     const uint32_t q = (uint32_t) (uint8_t) hc_q8_code(xv.x, inv) | (uint32_t) (uint8_t) hc_q8_code(xv.y, inv) << 8 |
                                        (uint32_t) (uint8_t) hc_q8_code(xv.z, inv) << 16 | (uint32_t) (uint8_t) hc_q8_code(xv.w, inv) << 24;
@@ -668,8 +670,8 @@ __device__ void cn_dot_i8(const HcFusedArgs& a, const CnRows& w, int tid, const 
     }
 #pragma unroll
     for (int i = 0; i < TH; ++i) {
-        const float s01 = __fadd_rn(acc[i], __shfl_xor_sync(0xffffffffu, acc[i], 1));   // c0 + c1 at c = 0, c2 + c3 at c = 2
-        const float tot = __fadd_rn(s01, __shfl_xor_sync(0xffffffffu, s01, 2));
+        const float s01 = __fadd_rn(acc[i], w32_shfl_xor(0xffffffffu, acc[i], 1));   // c0 + c1 at c = 0, c2 + c3 at c = 2
+        const float tot = __fadd_rn(s01, w32_shfl_xor(0xffffffffu, s01, 2));
         const int k = 2 * i + h;
         if (c == 0 && k < T) cnp[((size_t) k * CN_HS + w.hs) * CN_ROWS + row] = __fmul_rn(tot, dw);
     }
@@ -946,10 +948,10 @@ __device__ __forceinline__ float warp_sum16_ftz(float (&v)[16], int lane) {
 #pragma unroll
         for (int j = 0; j < n; ++j) {
             const float keep = h ? v[j + n] : v[j], send = h ? v[j] : v[j + n];
-            v[j] = add_ftz(keep, __shfl_xor_sync(0xffffffffu, send, o));
+            v[j] = add_ftz(keep, w32_shfl_xor(0xffffffffu, send, o));
         }
     }
-    return add_ftz(v[0], __shfl_xor_sync(0xffffffffu, v[0], 1));
+    return add_ftz(v[0], w32_shfl_xor(0xffffffffu, v[0], 1));
 }
 
 // Router rows [e0, e1) (at most RT_MAX_ROWS, their weights at wsm): bf16_f32_mmvf_multi_kernel<256, *>'s per-row
@@ -1081,14 +1083,14 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     int rank = 0;
 #pragma unroll
     for (int m = 0; m < 32; ++m) {
-        const float ov = __shfl_sync(0xffffffffu, bv, m);
-        const int oe = __shfl_sync(0xffffffffu, be, m);
+        const float ov = w32_shfl(0xffffffffu, bv, m);
+        const int oe = w32_shfl(0xffffffffu, be, m);
         rank += before(ov, oe, bv, be) ? 1 : 0;
     }
-    const unsigned at9 = __ballot_sync(0xffffffffu, rank == KT - 1);
+    const unsigned at9 = w32_ballot(0xffffffffu, rank == KT - 1);
     const int src = __ffs(at9) - 1;
-    const float tv = __shfl_sync(0xffffffffu, bv, src);
-    const int te = __shfl_sync(0xffffffffu, be, src);
+    const float tv = w32_shfl(0xffffffffu, bv, src);
+    const int te = w32_shfl(0xffffffffu, be, src);
     // the candidates (not before theta is false), compacted into shared memory as (value bits, expert)
     unsigned mine = 0;
 #pragma unroll
@@ -1098,10 +1100,10 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     int off = cnt;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, off, o);
+        const int y = w32_shfl_up(0xffffffffu, off, o);
         if (lane >= o) off += y;
     }
-    const int total = __shfl_sync(0xffffffffu, off, 31);
+    const int total = w32_shfl(0xffffffffu, off, 31);
     off -= cnt;
 #pragma unroll
     for (int i = 0; i < 16; ++i)
@@ -1110,7 +1112,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
             cand[2 * off + 1] = (uint32_t) (lane + 32 * i);
             ++off;
         }
-    __syncwarp();
+    w32_syncwarp();
     stamp<DBG>(dbg, b, 13, lane);
     // rank every candidate; ranks 0..9 are the selection in order
     float* top_v = reinterpret_cast<float*>(cand + 2 * NE);
@@ -1122,7 +1124,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
         for (int d = 0; d < total; ++d) r += before(__uint_as_float(cand[2 * d]), (int) cand[2 * d + 1], v, e) ? 1 : 0;
         if (r < KT) { top_v[r] = v; top_e[r] = e; }
     }
-    __syncwarp();
+    w32_syncwarp();
     stamp<DBG>(dbg, b, 14, lane);
     // route's sums: lane L adds, in rank order, the selected values of its experts (expert & 31 == L)
     float selected_sum = 0.0f;
@@ -1608,7 +1610,7 @@ __global__ void __launch_bounds__(256) hc_wide_upmix_kernel(const __grid_constan
         for (int r = 0; r < 4; ++r)
 #pragma unroll
             for (int cc = 0; cc < 4; ++cc) {
-                const float x = __shfl_sync(0xffffffffu, v[r], (4 * q + cc) * 4 + t4);
+                const float x = w32_shfl(0xffffffffu, v[r], (4 * q + cc) * 4 + t4);
                 if (c == r) lg[cc] = x;
             }
         const int tl = 8 * nt + 2 * t4 + (c & 1), k = n0 + tl, dl = 4 * warp + 2 * (c >> 1) + q, d = d0 + dl;
@@ -1663,7 +1665,7 @@ std::mutex g_dev_mu;
 
 const DevInfo& dev_info() {
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (dev < 0 || dev >= 16) {
         static DevInfo none;
         return none;
@@ -1673,28 +1675,28 @@ const DevInfo& dev_info() {
         std::lock_guard<std::mutex> lk(g_dev_mu);
         if (!d.checked.load(std::memory_order_relaxed)) {
             int major = 0, minor = 0, sms = 0, optin = 0;
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, dev);
+            hipDeviceGetAttribute(&minor, hipDeviceAttributeComputeCapabilityMinor, dev);
+            hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
+            hipDeviceGetAttribute(&optin, hipDeviceAttributeSharedMemPerBlockOptin, dev);
             d.sms = sms;
             d.ok = basalt::core::cuda_cc_is_ours(major, minor) && optin >= SMEM + 1024 &&
-                   cudaMalloc((void**) &d.t10, ((size_t) NE + (size_t) sms * 2 * KT) * 4) == cudaSuccess &&
-                   cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == cudaSuccess &&
-                   cudaMalloc((void**) &d.wide, (size_t) kWideSlots * kWideSlotBytes) == cudaSuccess &&
-                   cudaMalloc((void**) &d.lg, (size_t) NSLOT * MAXT * NE * 8) == cudaSuccess &&
-                   cudaMemset(d.lg, 0, (size_t) NSLOT * MAXT * NE * 8) == cudaSuccess;
+                   hipMalloc((void**) &d.t10, ((size_t) NE + (size_t) sms * 2 * KT) * 4) == hipSuccess &&
+                   hipMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == hipSuccess &&
+                   hipMalloc((void**) &d.wide, (size_t) kWideSlots * kWideSlotBytes) == hipSuccess &&
+                   hipMalloc((void**) &d.lg, (size_t) NSLOT * MAXT * NE * 8) == hipSuccess &&
+                   hipMemset(d.lg, 0, (size_t) NSLOT * MAXT * NE * 8) == hipSuccess;
             if (d.ok) {   // distinct logits with a few ties, so the dry run takes the usual path
                 std::vector<float> f(NE);
                 for (int e = 0; e < NE; ++e) f[e] = (float) (((e * 389) % NE) / 64.0 - 4.0 + (e % 97 == 0 ? 0.0 : 0.001));
-                d.ok = basalt::core::device_copy(d.t10, f.data(), NE * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+                d.ok = basalt::core::device_copy(d.t10, f.data(), NE * 4, hipMemcpyHostToDevice) == hipSuccess;
             }
             for (int t = 0; t < MAXT && d.ok; ++t) {
                 for (int f = 0; f < 4 && d.ok; ++f)
-                    d.ok = cudaFuncSetAttribute(kKernels[f >> 1][f & 1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
-                d.ok = d.ok && cudaFuncSetAttribute(kWideX[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
+                    d.ok = hipFuncSetAttribute(reinterpret_cast<const void*>(kKernels[f >> 1][f & 1][t], hipFuncAttributeMaxDynamicSharedMemorySize, SMEM)) == hipSuccess;
+                d.ok = d.ok && hipFuncSetAttribute(reinterpret_cast<const void*>(kWideX[t]), hipFuncAttributeMaxDynamicSharedMemorySize, SMEM) == hipSuccess;
             }
-            cudaGetLastError();
+            hipGetLastError();
             d.checked.store(true, std::memory_order_release);
         }
     }
@@ -1728,7 +1730,7 @@ __global__ void hc8_quant_kernel(const uint16_t* w, int64_t groups, int gpr, int
     if (err != nullptr)
         for (int k = 0; k < 2; ++k) {
             double v = e[k];
-            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            for (int o = 16; o > 0; o >>= 1) v += w32_shfl_xor(0xffffffffu, v, o);
             if ((threadIdx.x & 31) == 0) atomicAdd(&err[k], v);
         }
 }
@@ -1746,28 +1748,28 @@ size_t g_hc8_bytes = 0;
 // The copies are carved out of large allocations: one cudaMalloc per matrix rounds each up to the allocator's
 // granularity, which costs a fraction of a MiB per matrix.  Offsets stay 256-byte aligned, as separate allocations are.
 // Copies are never returned, so a chunk is never freed.
-cudaError_t hc8_alloc(void** out, size_t bytes) {
+hipError_t hc8_alloc(void** out, size_t bytes) {
     constexpr size_t kChunk = (size_t) 32 << 20, kAlign = 256;
     static char* bases[16] = {};
     static size_t lefts[16] = {};
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 16) return cudaMalloc(out, bytes);
+    hipGetDevice(&dev);
+    if (dev < 0 || dev >= 16) return hipMalloc(out, bytes);
     char*& base = bases[dev];
     size_t& left = lefts[dev];
     bytes = (bytes + kAlign - 1) / kAlign * kAlign;
     if (bytes > left) {
-        if (bytes > kChunk / 2) return cudaMalloc(out, bytes);
+        if (bytes > kChunk / 2) return hipMalloc(out, bytes);
         void* p = nullptr;
-        const cudaError_t e = cudaMalloc(&p, kChunk);
-        if (e != cudaSuccess) return e;
+        const hipError_t e = hipMalloc(&p, kChunk);
+        if (e != hipSuccess) return e;
         base = (char*) p;
         left = kChunk;
     }
     *out = base;
     base += bytes;
     left -= bytes;
-    return cudaSuccess;
+    return hipSuccess;
 }
 
 // the copy of the bf16 matrix w (device memory of the current card); false when there is no VRAM for it
@@ -1778,15 +1780,15 @@ bool hc8_make(const uint16_t* w, int rows, int cols, Hc8Copy& c) {
     c.rows = rows;
     c.cols = cols;
     c.srow = srow;
-    if (hc8_alloc((void**) &c.q, c.bytes) != cudaSuccess) {
-        cudaGetLastError();
+    if (hc8_alloc((void**) &c.q, c.bytes) != hipSuccess) {
+        hipGetLastError();
         basalt::log::error("basalt hc8", "no VRAM for an 8-bit copy (%zu bytes)", c.bytes);
         return false;
     }
     c.s = reinterpret_cast<uint16_t*>(c.q + n);
-    cudaMemset(c.s, 0, (size_t) rows * srow * 2);
+    hipMemset(c.s, 0, (size_t) rows * srow * 2);
     hc8_quant_kernel<<<(unsigned) ((groups + 255) / 256), 256>>>(w, groups, gpr, srow, c.q, c.s, nullptr);
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     return true;
 }
 
@@ -1820,10 +1822,10 @@ void hc8_prepare(const uint16_t* w, int rows, int cols) {
     std::lock_guard<std::mutex> lk(g_hc8_mu);
     if (g_hc8.count(w)) return;
     int dev = 0;
-    cudaPointerAttributes pa{};
-    cudaGetDevice(&dev);
-    if (cudaPointerGetAttributes(&pa, w) != cudaSuccess || pa.type != cudaMemoryTypeDevice || pa.device != dev) {
-        cudaGetLastError();
+    hipPointerAttribute_t pa{};
+    hipGetDevice(&dev);
+    if (hipPointerGetAttributes(&pa, w) != hipSuccess || pa.type != hipMemoryTypeDevice || pa.device != dev) {
+        hipGetLastError();
         return;   // another card's matrix: its reads stay bf16
     }
     Hc8Copy c;
@@ -1855,8 +1857,8 @@ const void* hc8_register(const uint16_t* w, int rows, int cols, int8_t** q, uint
     c.cols = cols;
     c.srow = ((cols / G8) + 7) & ~7;
     c.bytes = (size_t) n + (size_t) rows * c.srow * 2;
-    if (hc8_alloc((void**) &c.q, c.bytes) != cudaSuccess) {
-        cudaGetLastError();
+    if (hc8_alloc((void**) &c.q, c.bytes) != hipSuccess) {
+        hipGetLastError();
         basalt::log::error("basalt hc8", "no VRAM for an 8-bit copy (%zu bytes)", c.bytes);
         return nullptr;
     }
@@ -1892,7 +1894,7 @@ bool hc8_view(const void* w, Hc8View& v) {
 void hc8_dequant_bf16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, void* stream) {
     if (n <= 0) return;
     const int64_t units = n * v.cols / 8;
-    hc8_dequant_bf16_kernel<<<(unsigned) ((units + 255) / 256), 256, 0, (cudaStream_t) stream>>>(v.q, v.s, v.cols, v.srow,
+    hc8_dequant_bf16_kernel<<<(unsigned) ((units + 255) / 256), 256, 0, (hipStream_t) stream>>>(v.q, v.s, v.cols, v.srow,
                                                                                               row0, n, out);
 }
 
@@ -1921,16 +1923,16 @@ void hc_fused_set_debug(unsigned long long* dbg) {
 namespace {
 #endif
 // cuTensorMapEncodeTiled from the driver; the maps of a read's 8-bit matrices, kept per q_down.
-using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
+using EncodeFn = hipError_t (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 EncodeFn encode_fn() {
     static const EncodeFn f = [] {
         void* p = nullptr;
-        cudaDriverEntryPointQueryResult q{};
-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &q) != cudaSuccess ||
-            q != cudaDriverEntryPointSuccess) {
-            cudaGetLastError();
+        hipDriverEntryPointQueryResult q{};
+        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, hipEnableDefault, &q) != hipSuccess ||
+            q != hipDriverEntryPointSuccess) {
+            hipGetLastError();
             return (EncodeFn) nullptr;
         }
         return reinterpret_cast<EncodeFn>(p);
@@ -1944,7 +1946,7 @@ bool tmap(CUtensorMap* m, const void* base, CUtensorMapDataType ty, int rank, co
     if (f == nullptr || base == nullptr) return false;
     const cuuint32_t es[5] = {1, 1, 1, 1, 1};
     return f(m, ty, (cuuint32_t) rank, const_cast<void*>(base), dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
-             CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+             CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == hipSuccess;
 }
 // A row-major [rows][cols] matrix (row stride `stride` bytes), box [box_r][box_c].
 bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t cols, uint64_t rows, uint64_t stride,
@@ -2046,10 +2048,10 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
     std::memcpy(L.tm, maps, sizeof L.tm);
     L.nu = a.xq != nullptr && a.w_router == nullptr ? CN_MIN_NU : 0;   // whole q8_1 blocks
     launch_pdl(kKernels[a.i8_down != nullptr ? 1 : 0][g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
-               (cudaStream_t) stream, L);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "hc_fused_read: %s", cudaGetErrorString(e));
+               (hipStream_t) stream, L);
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "hc_fused_read: %s", hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -2057,7 +2059,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
 // A wide window in the int8-row form (HcFusedArgs::i8_down): the stages as kernels over the whole window (hc_wide_*).
 static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
     const DevInfo& d = dev_info();
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     if (!d.ok || a.T > kHcMaxWindow || !a.R || !a.R_out || !a.w_norm || !a.lo || !a.rs || !a.mixed || !a.xn ||
         (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) || (a.apply && a.inj_prev == a.inject_out)) {
         basalt::log::error("basalt", "hc_fused_read: invalid arguments for a wide int8-row read");
@@ -2106,9 +2108,9 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
                                                std::min(kUpCols, T - c0), stream);
         launch_pdl(hc_wide_mix_kernel, dim3((unsigned) T, N / THREADS), dim3(THREADS), (size_t) 0, s, L);
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "hc_fused_read (wide): %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "hc_fused_read (wide): %s", hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -2201,8 +2203,8 @@ __global__ void hold_sms_kernel(volatile int* go, int* started) {
 }  // namespace
 void hc_test_hold_sms(int k, int* go, int* started, void* stream) {
     constexpr int bytes = 64 * 1024;
-    cudaFuncSetAttribute(hold_sms_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-    hold_sms_kernel<<<k, 32, bytes, (cudaStream_t) stream>>>(go, started);
+    hipFuncSetAttribute(reinterpret_cast<const void*>(hold_sms_kernel), hipFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    hold_sms_kernel<<<k, 32, bytes, (hipStream_t) stream>>>(go, started);
 }
 #endif
 

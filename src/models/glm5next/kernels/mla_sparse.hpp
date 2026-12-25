@@ -16,7 +16,7 @@
 // `stream` may be null (the call then synchronises). n_head must be 8 or 16 divisible (64 works); n_sel >= 1.
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -24,7 +24,7 @@
 namespace basalt::models::glm5next {
 
 void mla_sparse(const float* q_abs, const float* latent, const int32_t* ids, const int32_t* cache_len, float* out,
-                float scale, int n_tokens, int n_head, int n_sel, float* workspace, cudaStream_t stream);
+                float scale, int n_tokens, int n_head, int n_sel, float* workspace, hipStream_t stream);
 
 size_t mla_sparse_workspace_floats(int n_tokens, int n_head, int n_sel);
 

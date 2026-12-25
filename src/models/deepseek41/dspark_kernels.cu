@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/deepseek41/dspark_kernels.cu - device kernels of the DSpark drafter (see dspark_kernels.hpp).
 #include "models/deepseek41/dspark_kernels.hpp"
 
@@ -5,8 +7,8 @@
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "../../kernels/cuda/philox.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <stdexcept>
 #include <string>
@@ -65,7 +67,7 @@ __device__ __forceinline__ int e2m1x4(uint32_t q) {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
@@ -362,8 +364,8 @@ __global__ void k_argmax_batch(const float* __restrict__ col_batch, int n_vocab,
         if (argmax_better(v, i, bv, bi)) bv = v, bi = i;
     }
     for (int o = 16; o; o >>= 1) {
-        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        const float ov = w32_shfl_down(0xffffffffu, bv, o);
+        const int oi = w32_shfl_down(0xffffffffu, bi, o);
         if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
     }
     if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = bv, si[threadIdx.x >> 5] = bi;
@@ -373,8 +375,8 @@ __global__ void k_argmax_batch(const float* __restrict__ col_batch, int n_vocab,
         bv = (int) threadIdx.x < nw ? sv[threadIdx.x] : -INFINITY;
         bi = (int) threadIdx.x < nw ? si[threadIdx.x] : 0x7fffffff;
         for (int o = 16; o; o >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+            const float ov = w32_shfl_down(0xffffffffu, bv, o);
+            const int oi = w32_shfl_down(0xffffffffu, bi, o);
             if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
         }
         if (threadIdx.x == 0) {
@@ -395,16 +397,16 @@ __global__ void k_argmax_batch(const float* __restrict__ col_batch, int n_vocab,
         if (argmax_better(v, i, bv, bi)) bv = v, bi = i;
     }
     for (int o = 16; o; o >>= 1) {
-        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        const float ov = w32_shfl_down(0xffffffffu, bv, o);
+        const int oi = w32_shfl_down(0xffffffffu, bi, o);
         if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
     }
     if (threadIdx.x == 0) dtok_batch[(size_t) s * tok_stride + dst_offset] = bi;
 }
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
 }
 
 }  // namespace
@@ -418,7 +420,7 @@ void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff
     const dim3 grid(n_ff / (kGateUpRowGroups * (kRowsPerBlock / 2)), n_tokens * k);
     const int iters = (n_in / kMxfp4BlockElems + 31) / 32;
     auto kern = iters <= 3 ? k_gate_up<3> : iters <= 5 ? k_gate_up<5> : k_gate_up<6>;
-    kern<<<grid, 256, smem, (cudaStream_t) stream>>>((const unsigned char*) gate_w, (const unsigned char*) up_w, n_in,
+    kern<<<grid, 256, smem, (hipStream_t) stream>>>((const unsigned char*) gate_w, (const unsigned char*) up_w, n_in,
                                                     n_ff, (const Q81*) x_q8_1, ids, k, clamp, live_rows, live_stride,
                                                     static_cast<kernels::Q81Fm*>(h_q8_1));
     check("dspark_moe_gate_up");
@@ -431,7 +433,7 @@ void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1
     const dim3 grid(n_out / (kRowGroups * kRowsPerBlock), n_tokens * k);
     const int iters = (n_ff / kMxfp4BlockElems + 31) / 32;
     auto kern = iters <= 3 ? k_down<3> : iters <= 5 ? k_down<5> : k_down<6>;
-    kern<<<grid, 256, smem, (cudaStream_t) stream>>>((const unsigned char*) down_w, n_ff, n_out, (const Q81*) h_q8_1, ids, k,
+    kern<<<grid, 256, smem, (hipStream_t) stream>>>((const unsigned char*) down_w, n_ff, n_out, (const Q81*) h_q8_1, ids, k,
                                                     live_rows, live_stride, d);
     check("dspark_moe_down");
 }
@@ -439,13 +441,13 @@ void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1
 void dspark_moe_combine(const float* d, const float* w, const float* shared, int n_tokens, int k, int n, float* out,
                         void* stream) {
     const dim3 grid((n + 255) / 256, n_tokens);
-    k_combine<<<grid, 256, 0, (cudaStream_t) stream>>>(d, w, shared, k, n, out);
+    k_combine<<<grid, 256, 0, (hipStream_t) stream>>>(d, w, shared, k, n, out);
     check("dspark_moe_combine");
 }
 
 void dspark_kv_rope(const float* raw, const float* norm_w, const int32_t* pos, int n_tokens, float eps,
                     const float* rope_freq, float* kv_out, uint16_t* ring, int ring_slots, void* stream) {
-    k_kv_rope<<<n_tokens, kLatentW, 0, (cudaStream_t) stream>>>(raw, norm_w, pos, eps, rope_freq, kv_out,
+    k_kv_rope<<<n_tokens, kLatentW, 0, (hipStream_t) stream>>>(raw, norm_w, pos, eps, rope_freq, kv_out,
                                                                  reinterpret_cast<__half*>(ring), ring_slots);
     check("dspark_kv_rope");
 }
@@ -527,7 +529,7 @@ __global__ void k_commit_rows(const uint4* __restrict__ staged, int stage_slots,
 void dspark_block_inputs(const int32_t* meta, int n_meta, const float* emb, const float* mask, int n, int rows,
                          int32_t* dmeta, float* x, float* cur, void* stream) {
     const int n4 = n / 4;
-    k_block_inputs<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
+    k_block_inputs<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) rows), 256, 0, (hipStream_t) stream>>>(
         meta, n_meta, reinterpret_cast<const float4*>(emb), reinterpret_cast<const float4*>(mask), n4, dmeta,
         reinterpret_cast<float4*>(x), reinterpret_cast<float4*>(cur));
     check("dspark_block_inputs");
@@ -538,7 +540,7 @@ void dspark_block_inputs_batch(const int32_t* meta, int meta_stride, int n_slots
                                int32_t* dlive_slot, int32_t* dtok_batch, float* x, float* cur, void* stream) {
     const int n4 = n / 4;
     const int total_rows = n_slots * rows_per_slot;
-    k_block_inputs_batch<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), 256, 0, (cudaStream_t) stream>>>(
+    k_block_inputs_batch<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), 256, 0, (hipStream_t) stream>>>(
         meta, meta_stride, reinterpret_cast<const float4*>(emb), reinterpret_cast<const float4*>(mask), n4,
         rows_per_slot, dmeta, dpos_flat, dsel_flat, dlive_slot, dtok_batch, reinterpret_cast<float4*>(x),
         reinterpret_cast<float4*>(cur));
@@ -549,47 +551,47 @@ void dspark_compact_rows(const float* src, int n_slots, int src_rows_per_slot, i
                          float* dst, void* stream) {
     const int n4 = n / 4;
     const int total_rows = n_slots * dst_rows_per_slot;
-    k_compact_rows<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), 256, 0, (cudaStream_t) stream>>>(
+    k_compact_rows<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), 256, 0, (hipStream_t) stream>>>(
         reinterpret_cast<const float4*>(src), src_rows_per_slot, dst_rows_per_slot, n4, reinterpret_cast<float4*>(dst));
     check("dspark_compact_rows");
 }
 
 void dspark_fill_positions(int32_t* pos, int64_t pos0, int n, void* stream) {
     if (n <= 0) return;
-    k_fill_positions<<<1, 1024, 0, (cudaStream_t) stream>>>(pos, pos0, n);
+    k_fill_positions<<<1, 1024, 0, (hipStream_t) stream>>>(pos, pos0, n);
     check("dspark_fill_positions");
 }
 
 void dspark_commit_rows(const uint16_t* staged, int stage_slots, uint16_t* ring0, uint16_t* ring1, uint16_t* ring2,
                         int ring_slots, int64_t pos0, int n, void* stream) {
     if (n <= 0) return;
-    k_commit_rows<<<dim3((unsigned) n, 3), kLatentW * 2 / 16, 0, (cudaStream_t) stream>>>(
+    k_commit_rows<<<dim3((unsigned) n, 3), kLatentW * 2 / 16, 0, (hipStream_t) stream>>>(
         reinterpret_cast<const uint4*>(staged), stage_slots, reinterpret_cast<uint4*>(ring0), reinterpret_cast<uint4*>(ring1),
         reinterpret_cast<uint4*>(ring2), ring_slots, pos0);
     check("dspark_commit_rows");
 }
 
 void dspark_hc_mean(const float* x, int n_rows, int n, float* out, int out_stride, void* stream) {
-    k_hc_mean<<<dim3((n + 255) / 256, n_rows), 256, 0, (cudaStream_t) stream>>>(x, n, out, out_stride);
+    k_hc_mean<<<dim3((n + 255) / 256, n_rows), 256, 0, (hipStream_t) stream>>>(x, n, out, out_stride);
     check("dspark_hc_mean");
 }
 
 void dspark_markov_gather(const uint16_t* w1, const int32_t* tok, float* out, void* stream) {
-    k_markov_gather<<<1, kMarkovRank, 0, (cudaStream_t) stream>>>(w1, tok, out);
+    k_markov_gather<<<1, kMarkovRank, 0, (hipStream_t) stream>>>(w1, tok, out);
     check("dspark_markov_gather");
 }
 
 void dspark_markov_gather_batch(const uint16_t* w1, const int32_t* dtok_batch, int tok_stride, int step_i, int n_slots,
                                 float* out, void* stream) {
     if (n_slots <= 0) return;
-    k_markov_gather_batch<<<(unsigned) n_slots, kMarkovRank, 0, (cudaStream_t) stream>>>(w1, dtok_batch, tok_stride,
+    k_markov_gather_batch<<<(unsigned) n_slots, kMarkovRank, 0, (hipStream_t) stream>>>(w1, dtok_batch, tok_stride,
                                                                                          step_i, out);
     check("dspark_markov_gather_batch");
 }
 
 void dspark_markov_bias(const uint16_t* w2, const float* w1p, const float* logits, int n_vocab, float* col,
                         void* stream) {
-    k_markov_bias<<<(n_vocab * 32 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(w2, w1p, logits, n_vocab, col);
+    k_markov_bias<<<(n_vocab * 32 + 255) / 256, 256, 0, (hipStream_t) stream>>>(w2, w1p, logits, n_vocab, col);
     check("dspark_markov_bias");
 }
 
@@ -597,20 +599,20 @@ void dspark_markov_bias_batch(const uint16_t* w2, const float* w1p_batch, const 
                               int slot_logit_rows, int step_i, float* col_batch, void* stream) {
     if (n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
         throw std::invalid_argument("dspark_markov_bias_batch: n_slots");
-    k_markov_bias_batch<<<(n_vocab * 32 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(
+    k_markov_bias_batch<<<(n_vocab * 32 + 255) / 256, 256, 0, (hipStream_t) stream>>>(
         w2, w1p_batch, logits, n_vocab, n_slots, slot_logit_rows, step_i, col_batch);
     check("dspark_markov_bias_batch");
 }
 
 void dspark_conf(const float* w, const float* h, const float* w1p, int n_hidden, float* out, void* stream) {
-    k_conf<<<1, 256, 0, (cudaStream_t) stream>>>(w, h, w1p, n_hidden, out);
+    k_conf<<<1, 256, 0, (hipStream_t) stream>>>(w, h, w1p, n_hidden, out);
     check("dspark_conf");
 }
 
 void dspark_conf_batch(const float* w, const float* hcout, int h_rows_per_slot, int step_i, const float* w1p_batch,
                        int n_hidden, int n_slots, int conf_stride, float* dconf_batch, void* stream) {
     if (n_slots <= 0) return;
-    k_conf_batch<<<(unsigned) n_slots, 256, 0, (cudaStream_t) stream>>>(w, hcout, h_rows_per_slot, step_i, w1p_batch,
+    k_conf_batch<<<(unsigned) n_slots, 256, 0, (hipStream_t) stream>>>(w, hcout, h_rows_per_slot, step_i, w1p_batch,
                                                                         n_hidden, conf_stride, dconf_batch);
     check("dspark_conf_batch");
 }
@@ -624,7 +626,7 @@ void dspark_argmax_batch(const float* col_batch, int n_vocab, int n_slots, int32
     if (n_slots <= 0 || n_vocab <= 0) throw std::invalid_argument("dspark_argmax_batch: shape");
     int blocks = (n_vocab + 255) / 256;
     if (blocks > kBatchArgmaxBlocks) blocks = kBatchArgmaxBlocks;
-    k_argmax_batch<<<dim3((unsigned) blocks, (unsigned) n_slots), 256, 0, (cudaStream_t) stream>>>(
+    k_argmax_batch<<<dim3((unsigned) blocks, (unsigned) n_slots), 256, 0, (hipStream_t) stream>>>(
         col_batch, n_vocab, dtok_batch, tok_stride, dst_offset, static_cast<BatchArgmaxWs*>(workspace));
     check("dspark_argmax_batch");
 }
@@ -653,8 +655,8 @@ __device__ __forceinline__ void ds_take_first(float& bv, int& bi, float ov, int 
 __device__ __forceinline__ void ds_warp_first(float& bv, int& bi) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-        const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        const float ov = w32_shfl_xor(0xffffffffu, bv, off);
+        const int oi = w32_shfl_xor(0xffffffffu, bi, off);
         ds_take_first(bv, bi, ov, oi);
     }
 }
@@ -762,7 +764,7 @@ __device__ __forceinline__ void dspark_sample_merge_dev(const int2* __restrict__
     for (int b = 0; b < n_blocks; ++b) {
         for (int r = lane; r < k; r += 32) lists[b * kDsparkQMax + r] = cand[(size_t) b * kDsparkQMax + r];
     }
-    __syncwarp();
+    w32_syncwarp();
 
     int n_valid = 0;
     ds_warp_merge_lists(lists, n_blocks, kDsparkQMax, k, n_vocab, [&](int i, float v, int id) {
@@ -781,7 +783,7 @@ __device__ __forceinline__ void dspark_sample_merge_dev(const int2* __restrict__
         }
         n_valid = 1;
     }
-    __syncwarp();
+    w32_syncwarp();
 
     if (!(m.temperature > 0.0f)) {
         for (int i = lane; i < kDsparkQMax; i += 32) {
@@ -796,15 +798,15 @@ __device__ __forceinline__ void dspark_sample_merge_dev(const int2* __restrict__
     const float mx = sel_logit[0];
     if (m.top_p < 1.0f && n_keep > 1) {
         for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
-        __syncwarp();
+        w32_syncwarp();
         double sum = 0.0;
         if (lane == 0) {
             for (int i = 0; i < n_keep; ++i) sum += ex[i];
         }
-        sum = __shfl_sync(0xffffffffu, sum, 0);
-        __syncwarp();
+        sum = w32_shfl(0xffffffffu, sum, 0);
+        w32_syncwarp();
         for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
-        __syncwarp();
+        w32_syncwarp();
         int cut = n_keep;
         if (lane == 0) {
             double cum = 0.0;
@@ -813,11 +815,11 @@ __device__ __forceinline__ void dspark_sample_merge_dev(const int2* __restrict__
                 if (cum >= (double) m.top_p) { cut = i + 1; break; }
             }
         }
-        cut = __shfl_sync(0xffffffffu, cut, 0);
+        cut = w32_shfl(0xffffffffu, cut, 0);
         const int mk = m.min_keep > 1 ? (int) m.min_keep : 1;
         if (cut < mk) cut = mk < n_keep ? mk : n_keep;
         if (cut < n_keep) n_keep = cut;
-        __syncwarp();
+        w32_syncwarp();
     }
     if (m.min_p > 0.0f && n_keep > 1) {
         const float thresh = mx + logf(m.min_p);
@@ -828,19 +830,19 @@ __device__ __forceinline__ void dspark_sample_merge_dev(const int2* __restrict__
     const float inv_t = 1.0f / m.temperature;
     if (inv_t != 1.0f) {
         for (int i = lane; i < n_keep; i += 32) sel_logit[i] *= inv_t;
-        __syncwarp();
+        w32_syncwarp();
     }
     const float smx = sel_logit[0];
     for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) sel_logit[i] - (double) smx);
-    __syncwarp();
+    w32_syncwarp();
     double sum = 0.0;
     if (lane == 0) {
         for (int i = 0; i < n_keep; ++i) sum += ex[i];
     }
-    sum = __shfl_sync(0xffffffffu, sum, 0);
-    __syncwarp();
+    sum = w32_shfl(0xffffffffu, sum, 0);
+    w32_syncwarp();
     for (int i = lane; i < n_keep; i += 32) ex[i] = sum > 0.0 ? ex[i] / sum : (i == 0 ? 1.0 : 0.0);
-    __syncwarp();
+    w32_syncwarp();
 
     for (int i = lane; i < kDsparkQMax; i += 32) {
         q_ids_out[i] = i < n_keep ? sel_ids[i] : -1;
@@ -907,9 +909,9 @@ void dspark_sample_row(const float* logits, int n_vocab, const DsparkDrawMeta* m
     const int n_blocks = (n_vocab + kSampleBlockSpan - 1) / kSampleBlockSpan;
     if (n_blocks > kSampleMaxBlocks) throw std::invalid_argument("dspark_sample_row: vocab exceeds 262144");
     auto* cand = static_cast<int2*>(workspace);
-    k_dspark_sample_part<<<(unsigned) n_blocks, kSampleWarps * 32, 0, (cudaStream_t) stream>>>(logits, n_vocab, meta,
+    k_dspark_sample_part<<<(unsigned) n_blocks, kSampleWarps * 32, 0, (hipStream_t) stream>>>(logits, n_vocab, meta,
                                                                                                cand);
-    k_dspark_sample_merge<<<1, 32, 0, (cudaStream_t) stream>>>(cand, n_blocks, n_vocab, meta, step_i, pick_out,
+    k_dspark_sample_merge<<<1, 32, 0, (hipStream_t) stream>>>(cand, n_blocks, n_vocab, meta, step_i, pick_out,
                                                                q_ids_out, q_p_out);
     check("dspark_sample_row");
 }
@@ -922,8 +924,8 @@ void dspark_sample_batch(const float* col_batch, int n_vocab, const DsparkDrawMe
     if (n_blocks > kSampleMaxBlocks) throw std::invalid_argument("dspark_sample_batch: vocab exceeds 262144");
     auto* cand = static_cast<int2*>(workspace);
     k_dspark_sample_part_batch<<<dim3((unsigned) n_blocks, (unsigned) n_slots), kSampleWarps * 32, 0,
-                                 (cudaStream_t) stream>>>(col_batch, n_vocab, meta_batch, cand);
-    k_dspark_sample_merge_batch<<<(unsigned) n_slots, 32, 0, (cudaStream_t) stream>>>(
+                                 (hipStream_t) stream>>>(col_batch, n_vocab, meta_batch, cand);
+    k_dspark_sample_merge_batch<<<(unsigned) n_slots, 32, 0, (hipStream_t) stream>>>(
         cand, n_blocks, n_vocab, meta_batch, step_i, dtok_batch, tok_stride, q_rows_per_slot, q_ids_batch, q_p_batch);
     check("dspark_sample_batch");
 }

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/glm5next/kernels/head_transpose.cu - see head_transpose.hpp.
 //
 // The MLA's per-head weights ([kv_lora][v_dim][n_head] and [qk_dim][kv_lora][n_head]) are one matrix a head, so the
@@ -31,14 +32,14 @@ __global__ void head_store_kernel(const float4* __restrict__ src, float4* __rest
 
 }  // namespace
 
-void head_major(const float* x, float* xt, int n_tok, int n_head, int width, cudaStream_t stream) {
+void head_major(const float* x, float* xt, int n_tok, int n_head, int width, hipStream_t stream) {
     if (width % 4 || n_tok <= 0 || n_head <= 0) return;
     const int total = n_tok * n_head * (width / 4);
     head_major_kernel<<<(total + 255) / 256, 256, 0, stream>>>((const float4*) x, (float4*) xt, n_tok, n_head,
                                                                 width / 4);
 }
 
-void head_store(const float* src, float* y, int n_tok, int n_head, int head, int width, cudaStream_t stream) {
+void head_store(const float* src, float* y, int n_tok, int n_head, int head, int width, hipStream_t stream) {
     if (width % 4 || n_tok <= 0 || n_head <= 0 || head < 0 || head >= n_head) return;
     const int total = n_tok * (width / 4);
     head_store_kernel<<<(total + 255) / 256, 256, 0, stream>>>((const float4*) src, (float4*) y, n_tok, n_head, head,

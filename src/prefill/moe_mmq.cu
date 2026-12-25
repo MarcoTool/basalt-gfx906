@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/prefill/moe_mmq.cu - see include/basalt/prefill/moe_mmq.hpp.  llama.cpp's MMQ (ggml-cuda, MIT) lives in
 // src/prefill/mmq/; mmq_host.cu supplies the host symbols it references.
 #include "basalt/prefill/moe_mmq.hpp"
@@ -5,17 +6,25 @@
 #include "mmq/mmq.cuh"
 #include "mmq/quantize.cuh"
 
+#include <algorithm>
 #include <cstdio>
+#include <hip/hip_fp16.h>
 #include <cstdlib>
 #include <type_traits>
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::mmq {
+// HIP port: the gfx906 items kernels (mmq_g906.cu) behind Context::run, for the types they cover
+namespace g906 {
+bool supported(int t);
+bool run(const Product& p, void* stream);
+void release_scratch();   // round 4
+}  // namespace g906
 namespace {
 
-void ck(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "prefill mmq: %s: %s", what, cudaGetErrorString(e));
+void ck(hipError_t e, const char* what) {
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "prefill mmq: %s: %s", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -180,7 +189,38 @@ void with_type(ggml_type t, F&& f) {
     }
 }
 
+__global__ void rows_to_f16_kernel(const float4* __restrict__ x, ushort4* __restrict__ y, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const float4 v = x[i];
+        auto h = [](float f) {
+            f = fminf(fmaxf(f, -65504.0f), 65504.0f);
+            return __half_as_ushort(__float2half_rn(f));
+        };
+        y[i] = make_ushort4(h(v.x), h(v.y), h(v.z), h(v.w));
+    }
+}
+__global__ void rows_from_f16_kernel(const ushort4* __restrict__ x, float4* __restrict__ y, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const ushort4 v = x[i];
+        y[i] = make_float4(__half2float(__ushort_as_half(v.x)), __half2float(__ushort_as_half(v.y)),
+                           __half2float(__ushort_as_half(v.z)), __half2float(__ushort_as_half(v.w)));
+    }
+}
+
 }  // namespace
+
+void rows_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
+    const int64_t n4 = n / 4;
+    if (n4 <= 0) return;
+    const int blocks = (int) std::min<int64_t>((n4 + 255) / 256, 4096);
+    rows_to_f16_kernel<<<blocks, 256, 0, (hipStream_t) stream>>>((const float4*) x, (ushort4*) y, n4);
+}
+void rows_from_f16(const uint16_t* x, float* y, int64_t n, void* stream) {
+    const int64_t n4 = n / 4;
+    if (n4 <= 0) return;
+    const int blocks = (int) std::min<int64_t>((n4 + 255) / 256, 4096);
+    rows_from_f16_kernel<<<blocks, 256, 0, (hipStream_t) stream>>>((const ushort4*) x, (float4*) y, n4);
+}
 
 bool built() { return true; }
 
@@ -205,6 +245,7 @@ bool supported(int t) {
 
 bool fits(int t, int64_t w_rows) {
     if (!supported(t)) return false;
+    if (g906::supported(t)) return true;   // HIP port: no shared-memory tile to fit
     // mul_mat_q_case's choice: the "fallback" configs when the rows are not a multiple of 128; then
     // mul_mat_q_switch_J's loop - a tile size whose config exists for this card and fits its shared memory
     const bool fallback = w_rows % 128 != 0;
@@ -258,19 +299,32 @@ int64_t q8_blocks(int64_t cols) { return pad512(cols) / (4 * QK8_1); }
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream) {
     if (rows <= 0) return;
     quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
-                           (cudaStream_t) stream);
-    ck(cudaGetLastError(), "quantize");
+                           (hipStream_t) stream);
+    ck(hipGetLastError(), "quantize");
 }
 
 Context::Context() {
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     ctx_ = new ggml_backend_cuda_context(dev);
 }
-Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
+Context::~Context() {
+    // round 4: the Q6_K int8 copies' scratch of this context's card goes with it
+    const int dev = ((ggml_backend_cuda_context*) ctx_)->device;
+    int prev = 0;
+    hipGetDevice(&prev);
+    if (prev != dev) hipSetDevice(dev);
+    g906::release_scratch();
+    if (prev != dev) hipSetDevice(prev);
+    delete (ggml_backend_cuda_context*) ctx_;
+}
 
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
+    if (g906::run(p, stream)) {   // HIP port: gfx906 items kernels
+        ck(hipGetLastError(), "mmq g906");
+        return;
+    }
     const ggml_type t = (ggml_type) p.type;
     const int64_t qk = ggml_blck_size(t), bpr = p.w_cols / qk;
     // the grid always covers max_rows; opt_rows only picks the tile width
@@ -281,9 +335,9 @@ void Context::run(const Product& p, void* stream) {
                         1, 1, 0, 0, 0,
                         p.max_rows, opt, (const char* const*) p.w_ptrs};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     with_type(t, [&](auto c) { mul_mat_q_case<decltype(c)::value>(ctx, a, s); });
-    ck(cudaGetLastError(), "mul_mat_q");
+    ck(hipGetLastError(), "mul_mat_q");
 }
 
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
@@ -292,21 +346,22 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
     const ClampedTails t = tails ? *tails : ClampedTails{};
     if (exact_exp) {
         swiglu_clamped_quantize_exact_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
-                                                    t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
+                                                    t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (hipStream_t) stream);
     } else {
         swiglu_clamped_quantize_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
-                                              t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
+                                              t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (hipStream_t) stream);
     }
-    ck(cudaGetLastError(), "swiglu_clamped_quantize");
+    ck(hipGetLastError(), "swiglu_clamped_quantize");
 }
 
 void load(int t, int64_t w_rows) {
+    if (g906::supported(t)) return;   // HIP port: nothing to load / raise
     with_type((ggml_type) t, [&](auto c) { mul_mat_q_load<decltype(c)::value>(w_rows); });
 }
 
 void gather_native(const void* gate, const void* up, size_t gate_bytes, const void* down, size_t d_bytes,
                    void* gu_dst, void* d_dst, void* stream, const void* tail, void* tail_dst, size_t up_bytes) {
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     if (tail_dst == nullptr) tail = nullptr;
     if (up_bytes == 0) up_bytes = gate_bytes;
     const bool a16 = ((uintptr_t) gate | (uintptr_t) up | (uintptr_t) down | (uintptr_t) gu_dst | (uintptr_t) d_dst |
@@ -322,7 +377,7 @@ void gather_native(const void* gate, const void* up, size_t gate_bytes, const vo
                                                               (uint8_t*) gu_dst, (const uint8_t*) down, nc, (uint8_t*) d_dst,
                                                               (const uint8_t*) tail, (uint8_t*) tail_dst);
     }
-    ck(cudaGetLastError(), "gather_native");
+    ck(hipGetLastError(), "gather_native");
 }
 
 bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes, size_t down_off, size_t d_bytes,
@@ -343,9 +398,9 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes,
     ga.tail_off = (int64_t) tail_off / 16;
     ga.tail_dst = (uint4*) tail_dst;
     const int64_t na = (int64_t) gate_bytes / 16, nb = (int64_t) up_bytes / 16, nc = (int64_t) d_bytes / 16;
-    copy16_group_kernel<<<dim3(blocks(na + nb + nc + 1), (unsigned) (g.n - g.first)), 256, 0, (cudaStream_t) stream>>>(
+    copy16_group_kernel<<<dim3(blocks(na + nb + nc + 1), (unsigned) (g.n - g.first)), 256, 0, (hipStream_t) stream>>>(
         ga, g.first, na, nb, nc, (uint4*) gu_dst, (uint4*) d_dst);
-    ck(cudaGetLastError(), "gather_native_group");
+    ck(hipGetLastError(), "gather_native_group");
     return true;
 }
 
@@ -369,22 +424,22 @@ void point_group(const GatherGroup& g, size_t up_off, size_t down_off, const voi
     if (g.n <= g.first) return;
     PointArgs pa{};
     for (int q = g.first; q < g.n; ++q) pa.blob[q] = g.blob[q];
-    point_group_kernel<<<1, kGatherGroupMax, 0, (cudaStream_t) stream>>>(pa, g.first, g.n, up_off, down_off, ptrs, tail_off,
+    point_group_kernel<<<1, kGatherGroupMax, 0, (hipStream_t) stream>>>(pa, g.first, g.n, up_off, down_off, ptrs, tail_off,
                                                                          (uint8_t*) tail_dst);
-    ck(cudaGetLastError(), "point_group");
+    ck(hipGetLastError(), "point_group");
 }
 
 void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream) {
-    q2_kernel<<<blocks(1280LL * 40 + 2560LL * 10), 256, 0, (cudaStream_t) stream>>>(blob, (uint16_t*) gu_dst,
+    q2_kernel<<<blocks(1280LL * 40 + 2560LL * 10), 256, 0, (hipStream_t) stream>>>(blob, (uint16_t*) gu_dst,
                                                                                          (uint16_t*) d_dst);
-    ck(cudaGetLastError(), "gather_q2");
+    ck(hipGetLastError(), "gather_q2");
 }
 
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, const float* tail,
             const int32_t* bounds, int n, const SwigluForm& form) {
     if (rows <= 0) return;
     if (form.row_expert == nullptr && (bounds == nullptr || n <= 0)) tail = nullptr;
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     const size_t ts = form.tail_stride ? form.tail_stride : sizeof(float4);
     if (form.gate_softcap > 0.0f || form.up_softcap > 0.0f)
         swiglu_kernel<true><<<blocks(rows * n_ff), 256, 0, s>>>(gu, h, rows, n_ff, interleaved, (const float4*) tail, bounds, n,
@@ -392,22 +447,22 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
     else
         swiglu_kernel<false><<<blocks(rows * n_ff), 256, 0, s>>>(gu, h, rows, n_ff, interleaved, (const float4*) tail, bounds, n,
                                                                  0.0f, 0.0f, form.row_expert, ts);
-    ck(cudaGetLastError(), "swiglu");
+    ck(hipGetLastError(), "swiglu");
 }
 
 void gather_q8(const void* xq, int64_t src_rows, const int32_t* ids, void* dst, int64_t rows, int64_t cols, void* stream) {
     if (rows <= 0) return;
     static_assert(sizeof(block_q8_1_mmq) % sizeof(uint4) == 0, "q8_1 blocks are whole 16-byte words");
     const int64_t words = pad512(cols) / (4 * QK8_1) * (int64_t) (sizeof(block_q8_1_mmq) / sizeof(uint4));
-    gather_q8_kernel<<<dim3((unsigned) rows, (unsigned) ((words + 127) / 128)), 128, 0, (cudaStream_t) stream>>>(
+    gather_q8_kernel<<<dim3((unsigned) rows, (unsigned) ((words + 127) / 128)), 128, 0, (hipStream_t) stream>>>(
         (const uint4*) xq, src_rows, ids, (uint4*) dst, rows, words);
-    ck(cudaGetLastError(), "gather_q8");
+    ck(hipGetLastError(), "gather_q8");
 }
 
 void iota(int32_t* dst, int64_t n, void* stream) {
     if (n <= 0) return;
-    iota_kernel<<<blocks(n), 256, 0, (cudaStream_t) stream>>>(dst, n);
-    ck(cudaGetLastError(), "iota");
+    iota_kernel<<<blocks(n), 256, 0, (hipStream_t) stream>>>(dst, n);
+    ck(hipGetLastError(), "iota");
 }
 
 }  // namespace basalt::prefill::mmq

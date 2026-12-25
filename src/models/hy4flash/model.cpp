@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/hy4flash/model.cpp - loads a Hy4-flash pack: the dense tensors to the main card, the embedding to host memory,
 // the routed experts to RAM.
 #include "basalt/models/vram_reserve.hpp"
@@ -18,7 +19,7 @@
 #include "basalt/platform/memory.hpp"
 #include "models/hy4flash/context_policy.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -84,11 +85,11 @@ Hy4Model::~Hy4Model() {
         scratch_[(size_t) c].reset();
         shared_tier_[(size_t) c].tier.reset();
         if (shared_tier_[(size_t) c].h_x) {
-            cudaFreeHost(shared_tier_[(size_t) c].h_x);
+            hipHostFree(shared_tier_[(size_t) c].h_x);
             shared_tier_[(size_t) c].h_x = nullptr;
         }
         if (shared_tier_[(size_t) c].h_rows) {
-            cudaFreeHost(shared_tier_[(size_t) c].h_rows);
+            hipHostFree(shared_tier_[(size_t) c].h_rows);
             shared_tier_[(size_t) c].h_rows = nullptr;
         }
     }
@@ -96,7 +97,7 @@ Hy4Model::~Hy4Model() {
         void* p = t.q8_planes_base ? (t.q8_planes_row0 == 0 ? t.q8_planes_base : nullptr) : t.ptr;
         if (p) {
             const core::OnDevice dev(t.device >= 0 ? t.device : device_);
-            cudaFree(p);
+            hipFree(p);
         }
     }
     if (fd_ >= 0) platform::close_fd(fd_);
@@ -230,12 +231,12 @@ uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
 class OnDevice {
 public:
     explicit OnDevice(int dev) : dev_(dev) {
-        got_ = cudaGetDevice(&prev_) == cudaSuccess;
-        if (got_ && prev_ != dev_) (void) cudaSetDevice(dev_);
+        got_ = hipGetDevice(&prev_) == hipSuccess;
+        if (got_ && prev_ != dev_) (void) hipSetDevice(dev_);
     }
     OnDevice(const OnDevice&) = delete;
     OnDevice& operator=(const OnDevice&) = delete;
-    ~OnDevice() { if (got_ && prev_ != dev_) (void) cudaSetDevice(prev_); }
+    ~OnDevice() { if (got_ && prev_ != dev_) (void) hipSetDevice(prev_); }
 
 private:
     int prev_ = -1, dev_;
@@ -277,7 +278,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     for (const model::GpuCards::Card& card : c.cards) {
         OnDevice here(card.device);
         size_t free_b = 0, total_b = 0;
-        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == hipSuccess ? free_b : 0;
         split_room_.push_back(r);
         room_total += r;
     }
@@ -387,7 +388,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "hy4flash: " + err};
-    cudaGetDevice(&device_);
+    hipGetDevice(&device_);
     const Geometry& g = pack_.geo;
     tier_lo_ = {g.n_dense, g.n_dense};
     tier_n_ = {g.n_layers - g.n_dense, g.n_layers - g.n_dense};
@@ -473,9 +474,9 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         // the prompt products (MMQ) read the last row of a matrix whose rows are not a multiple of 256 values on to the next
         // multiple: zeros past the end, so the read stays inside the allocation wherever it lies
         const uint64_t past = !t.shape.empty() && prefill::mmq::supported(d.type) ? prefill::mmq::read_past_bytes(d.type, (int64_t) t.shape[0]) : 0;
-        if (cudaMalloc(&d.ptr, d.bytes + past) != cudaSuccess) return {model::Status::Error, "hy4flash: out of device memory loading " + name};
-        if (past > 0 && cudaMemset((uint8_t*) d.ptr + d.bytes, 0, past) != cudaSuccess) {
-            cudaFree(d.ptr);
+        if (hipMalloc(&d.ptr, d.bytes + past) != hipSuccess) return {model::Status::Error, "hy4flash: out of device memory loading " + name};
+        if (past > 0 && hipMemset((uint8_t*) d.ptr + d.bytes, 0, past) != hipSuccess) {
+            hipFree(d.ptr);
             return {model::Status::Error, "hy4flash: cannot clear the tail of " + name};
         }
         core::LoadItem it;
@@ -567,7 +568,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     const auto card_free = [&](int c, uint64_t& free_b) {
         OnDevice here(card_device(c));
         size_t f = 0, t = 0;
-        if (basalt::core::gpu_mem_info(&f, &t) != cudaSuccess) {
+        if (basalt::core::gpu_mem_info(&f, &t) != hipSuccess) {
             r = {model::Status::Error, "hy4flash: cannot query the free device memory"};
             return false;
         }
@@ -628,8 +629,8 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
             if (max_b == 0) continue;
             OnDevice here(dev_id);
             void* tmp = nullptr;
-            if (cudaMalloc(&tmp, (size_t) max_b) != cudaSuccess) {
-                cudaGetLastError();
+            if (hipMalloc(&tmp, (size_t) max_b) != hipSuccess) {
+                hipGetLastError();
                 return {model::Status::Error, "hy4flash: out of device memory converting Q8_0 projections to planes"};
             }
             auto pack_pair = [&](const std::string& na, const std::string& nb) -> model::Result {
@@ -645,27 +646,27 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
                 const size_t codes_a = (size_t) n_a * (size_t) n_in, codes_b = (size_t) n_b * (size_t) n_in;
                 const size_t sc_a = (size_t) n_a * (size_t) (n_in / 32) * 2, sc_b = (size_t) n_b * (size_t) (n_in / 32) * 2;
                 void* packed = nullptr;
-                if (cudaMalloc(&packed, (size_t) (a.bytes + b.bytes)) != cudaSuccess) {
-                    cudaGetLastError();
+                if (hipMalloc(&packed, (size_t) (a.bytes + b.bytes)) != hipSuccess) {
+                    hipGetLastError();
                     return {};   // fall back to standalone in-place conversion on tight VRAM
                 }
                 auto* dst = static_cast<uint8_t*>(packed);
                 auto* src = static_cast<const uint8_t*>(tmp);
                 kernels::wgemm::q8_planes(a.ptr, n_a, n_in, tmp, nullptr);
-                bool ok = basalt::core::device_copy(dst, src, codes_a, cudaMemcpyDeviceToDevice) == cudaSuccess &&
-                          basalt::core::device_copy(dst + codes_a + codes_b, src + codes_a, sc_a, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                bool ok = basalt::core::device_copy(dst, src, codes_a, hipMemcpyDeviceToDevice) == hipSuccess &&
+                          basalt::core::device_copy(dst + codes_a + codes_b, src + codes_a, sc_a, hipMemcpyDeviceToDevice) == hipSuccess;
                 if (ok) {
                     kernels::wgemm::q8_planes(b.ptr, n_b, n_in, tmp, nullptr);
-                    ok = basalt::core::device_copy(dst + codes_a, src, codes_b, cudaMemcpyDeviceToDevice) == cudaSuccess &&
-                         basalt::core::device_copy(dst + codes_a + codes_b + sc_a, src + codes_b, sc_b, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                    ok = basalt::core::device_copy(dst + codes_a, src, codes_b, hipMemcpyDeviceToDevice) == hipSuccess &&
+                         basalt::core::device_copy(dst + codes_a + codes_b + sc_a, src + codes_b, sc_b, hipMemcpyDeviceToDevice) == hipSuccess;
                 }
                 if (!ok) {
-                    cudaFree(packed);
+                    hipFree(packed);
                     return {model::Status::Error, "hy4flash: device copy failed packing " + na + " + " + nb};
                 }
-                cudaDeviceSynchronize();
-                cudaFree(a.ptr);
-                cudaFree(b.ptr);
+                hipDeviceSynchronize();
+                hipFree(a.ptr);
+                hipFree(b.ptr);
                 a.ptr = dst;
                 a.q8_planes = true;
                 a.q8_planes_base = packed;
@@ -683,14 +684,14 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
             for (int l = 0; l < pack_.geo.n_layers; ++l) {
                 const std::string p = "blk." + std::to_string(l) + ".";
                 if (auto r = pack_pair(p + "attn_q_a.weight", p + "attn_kv_a_mqa.weight"); !r.ok()) {
-                    cudaFree(tmp);
+                    hipFree(tmp);
                     return r;
                 }
                 const auto [ga, ub] = l < pack_.geo.n_dense
                     ? std::pair<std::string, std::string>{p + "ffn_gate.weight", p + "ffn_up.weight"}
                     : std::pair<std::string, std::string>{p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"};
                 if (auto r = pack_pair(ga, ub); !r.ok()) {
-                    cudaFree(tmp);
+                    hipFree(tmp);
                     return r;
                 }
             }
@@ -698,14 +699,14 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
                 if (d.device != dev_id || !eligible(name, d)) continue;
                 const int64_t n_in = (int64_t) d.shape[0], n_out = (int64_t) d.shape[1];
                 kernels::wgemm::q8_planes(d.ptr, n_out, n_in, tmp, nullptr);
-                if (basalt::core::device_copy(d.ptr, tmp, (size_t) d.bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
-                    cudaFree(tmp);
+                if (basalt::core::device_copy(d.ptr, tmp, (size_t) d.bytes, hipMemcpyDeviceToDevice) != hipSuccess) {
+                    hipFree(tmp);
                     return {model::Status::Error, "hy4flash: device copy failed converting " + name + " to planes"};
                 }
                 d.q8_planes = true;
             }
-            cudaDeviceSynchronize();
-            cudaFree(tmp);
+            hipDeviceSynchronize();
+            hipFree(tmp);
         }
     }
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers

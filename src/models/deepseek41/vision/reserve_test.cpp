@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // The DeepSeek-V4.1 image encoder when the card is short of room, on random weights (no model file).
 //
 //   ds41_vision_reserve_test
@@ -10,7 +11,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -151,25 +152,25 @@ struct Fill {
         size_t chunk = (size_t) 256 << 20;
         for (;;) {
             size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
+            hipMemGetInfo(&free_b, &total_b);
             if (basalt::core::current_device_integrated())
                 free_b = std::min(total_b, std::max<size_t>(free_b, (size_t) basalt::platform::available_memory()));
             free_after = free_b;
             if (free_b <= left) break;
             const size_t want = std::min(chunk, free_b - left);
             void* p = nullptr;
-            if (want >= ((size_t) 1 << 20) && cudaMalloc(&p, want) == cudaSuccess) {
+            if (want >= ((size_t) 1 << 20) && hipMalloc(&p, want) == hipSuccess) {
                 held.push_back(p);
                 continue;
             }
-            cudaGetLastError();
+            hipGetLastError();
             if (chunk <= ((size_t) 2 << 20) || want < ((size_t) 1 << 20)) break;
             chunk /= 2;
         }
-        cudaGetLastError();
+        hipGetLastError();
     }
     ~Fill() {
-        for (void* p : held) cudaFree(p);
+        for (void* p : held) hipFree(p);
     }
 };
 
@@ -184,7 +185,7 @@ bool finite(const std::vector<float>& a) {
 }  // namespace
 
 int main() {
-    if (cudaFree(nullptr) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
+    if (hipFree(nullptr) != hipSuccess) { std::printf("no CUDA device\n"); return 77; }
     const char* path = "ds41_vision_reserve_test.gguf";
     write_projector(path);
     std::string err;
@@ -219,10 +220,10 @@ int main() {
         const bool reserved = enc.reserve(large.plan, err);
         check("large picture's work buffers are refused" + (reserved ? std::string() : ": " + err),
               !reserved && err.find("work buffers") != std::string::npos);
-        check("no CUDA error left behind by the refusal", cudaGetLastError() == cudaSuccess);
+        check("no CUDA error left behind by the refusal", hipGetLastError() == hipSuccess);
         err.clear();
         check("small picture still reserves in the room left", enc.reserve(small.plan, err));
-        check("no CUDA error left behind", cudaGetLastError() == cudaSuccess);
+        check("no CUDA error left behind", hipGetLastError() == hipSuccess);
     }
     {
         const Fill fill((size_t) 8 << 20);   // below the projector's weights
@@ -231,7 +232,7 @@ int main() {
         err.clear();
         const bool loaded = late.init(mp, blas, err);
         check("projector upload is refused" + (loaded ? std::string() : ": " + err), !loaded && !err.empty());
-        check("no CUDA error left behind by the refusal", cudaGetLastError() == cudaSuccess);
+        check("no CUDA error left behind by the refusal", hipGetLastError() == hipSuccess);
     }
     // the room is back: the same encoder grows its buffers again and encodes as a fresh one does
     err.clear();
@@ -240,7 +241,7 @@ int main() {
     err.clear();
     const bool ok_small = enc.encode(small.rows, small.plan, out, err);
     check("small picture after the large one" + (ok_small ? std::string() : ": " + err), ok_small && same(out, ref_small));
-    check("no CUDA error at the end", cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess);
+    check("no CUDA error at the end", hipDeviceSynchronize() == hipSuccess && hipGetLastError() == hipSuccess);
     std::remove(path);
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
     return g_fail ? 1 : 0;

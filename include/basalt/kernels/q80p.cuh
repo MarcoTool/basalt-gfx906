@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/q80p.cuh - the bit-plane layout of a Q8_0 head row, as the verify head and its screen read it.
 //
 // A row of NB blocks (n_in 32 NB) keeps its 34 NB bytes: the NB fp16 scales, then per block 16 bytes of bits 2..5 of
@@ -6,7 +7,7 @@
 // 16h + j, 16h + 4 + j, 16h + 8 + j, 16h + 12 + j from its low bits up).
 #pragma once
 
-#include <cuda_fp16.h>
+#include <hip/hip_fp16.h>
 #include <cstdint>
 
 namespace basalt::kernels::q80p {

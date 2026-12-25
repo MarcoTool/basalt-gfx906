@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/gemma4/prompt.cpp - the prompt path of a Gemma 4 session (prompt.hpp).
 #include "models/gemma4/prompt.hpp"
 
@@ -86,34 +87,34 @@ uint64_t PromptPath::bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, 
 
 PromptPath::~PromptPath() {
     end();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], pace_[0], pace_[1]})
-        if (e) cudaEventDestroy(e);
-    if (copy_) cudaStreamDestroy(copy_);
-    if (beside_) cudaStreamDestroy(beside_);
-    if (staged_) cudaEventDestroy(staged_);
-    if (io_h_) cudaFreeHost(io_h_);
-    if (base_) cudaFree(base_);
+    for (hipEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], pace_[0], pace_[1]})
+        if (e) hipEventDestroy(e);
+    if (copy_) hipStreamDestroy(copy_);
+    if (beside_) hipStreamDestroy(beside_);
+    if (staged_) hipEventDestroy(staged_);
+    if (io_h_) hipHostFree(io_h_);
+    if (base_) hipFree(base_);
 }
 
 bool PromptPath::init(const Gemma4Model& m, std::string& err) {
     m_ = &m;
-    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
-        cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&copied_[0], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&copied_[1], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&done_[0], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&done_[1], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipHostMalloc((void**) &io_h_, 2 * (size_t) kChunk * 4) != hipSuccess ||
+        hipEventCreateWithFlags(&staged_, hipEventDisableTiming) != hipSuccess ||
+        hipStreamCreateWithFlags(&copy_, hipStreamNonBlocking) != hipSuccess ||
+        hipEventCreateWithFlags(&copied_[0], hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&copied_[1], hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&done_[0], hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&done_[1], hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&pace_[0], hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&pace_[1], hipEventDisableTiming) != hipSuccess) {
+        hipGetLastError();
         err = "out of memory for the prompt path\x27s staging";
         return false;
     }
     int lo = 0, hi = 0;
-    cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, hi) != cudaSuccess) {
-        cudaGetLastError();
+    hipDeviceGetStreamPriorityRange(&lo, &hi);
+    if (hipStreamCreateWithPriority(&beside_, hipStreamNonBlocking, hi) != hipSuccess) {
+        hipGetLastError();
         err = "cannot create the prompt path\x27s stream";
         return false;
     }
@@ -122,7 +123,7 @@ bool PromptPath::init(const Gemma4Model& m, std::string& err) {
 
 void PromptPath::park() {
     if (!base_) return;
-    cudaFree(base_);
+    hipFree(base_);
     base_ = nullptr;
 }
 
@@ -131,19 +132,19 @@ bool PromptPath::unpark(std::string& err) {
     const Gemma4Model& m = *m_;
     Carve c;
     layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
-    if (cudaMalloc(&base_, c.at) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipMalloc(&base_, c.at) != hipSuccess) {
+        hipGetLastError();
         base_ = nullptr;
         err = "out of memory for the prompt path\x27s buffers";
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
-    if (h16_) cudaMemset(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2);   // the pad columns stay zero
+    if (h16_) hipMemset(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2);   // the pad columns stay zero
     return true;
 }
 
-bool PromptPath::begin(cudaStream_t st, std::string& err) {
+bool PromptPath::begin(hipStream_t st, std::string& err) {
     const Gemma4Model& m = *m_;
     const Geometry& g = m.geo();
     core::ExpertTier* tier = m.tier();
@@ -171,8 +172,8 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         stage_n_ = most;
         // zeroed bytes after the last blob: the products' last loads read past it
         const size_t bytes = 2 * (size_t) most * m.stage_slot() + 4096;
-        if (cudaMalloc((void**) &staging_, bytes) != cudaSuccess || cudaMemset(staging_, 0, bytes) != cudaSuccess) {
-            cudaGetLastError();
+        if (hipMalloc((void**) &staging_, bytes) != hipSuccess || hipMemset(staging_, 0, bytes) != hipSuccess) {
+            hipGetLastError();
             staging_ = nullptr;
             if (m.stage_experts() > 0) tier->grow();
             err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
@@ -193,9 +194,9 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
             ram_[(size_t) l].push_back({k++, tier->host_blob(l, e), m.layer(l).blob_bytes});
         }
     }
-    if (cudaMemcpyAsync(tabs_, tab.data(), tab.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipMemcpyAsync(tabs_, tab.data(), tab.size() * sizeof(unsigned long long), hipMemcpyHostToDevice, st) != hipSuccess ||
+        hipStreamSynchronize(st) != hipSuccess) {
+        hipGetLastError();
         err = "cannot write the prompt's expert tables";
         return false;
     }
@@ -206,8 +207,8 @@ void PromptPath::end() {
     if (!began_) return;
     began_ = false;
     if (staging_) {
-        cudaStreamSynchronize(copy_);
-        cudaFree(staging_);
+        hipStreamSynchronize(copy_);
+        hipFree(staging_);
         staging_ = nullptr;
         stage_n_ = 0;
     }
@@ -216,37 +217,37 @@ void PromptPath::end() {
 
 void PromptPath::issue(int l) {
     const int b = l & 1;
-    cudaStreamWaitEvent(copy_, done_[b], 0);
+    hipStreamWaitEvent(copy_, done_[b], 0);
     for (const Staged& x : ram_[(size_t) l])
-        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * m_->stage_slot(), x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
-    cudaEventRecord(copied_[b], copy_);
+        hipMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * m_->stage_slot(), x.host, x.bytes, hipMemcpyHostToDevice, copy_);
+    hipEventRecord(copied_[b], copy_);
 }
 
-void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
-    cudaEventSynchronize(staged_);
+void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, hipStream_t st) {
+    hipEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         if (tokens) io_h_[i] = tokens[i];
         io_h_[kChunk + i] = (int32_t) (pos0 + i);
     }
-    if (tokens) cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    if (tokens) hipMemcpyAsync(io_, io_h_, (size_t) rows * 4, hipMemcpyHostToDevice, st);
+    hipMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, hipMemcpyHostToDevice, st);
+    hipEventRecord(staged_, st);
 }
 
-void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
+void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, hipStream_t st, bool paced) {
     const Geometry& g = m_->geo();
     stage(tokens, rows, pos0, st);
     embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
     layers(rows, pos0, false, caches, st, paced);
 }
 
-void PromptPath::picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st) {
+void PromptPath::picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, hipStream_t st) {
     stage(nullptr, rows, pos0, st);
-    cudaMemcpyAsync(x_, emb, (size_t) rows * m_->geo().n_embd * sizeof(float), cudaMemcpyHostToDevice, st);
+    hipMemcpyAsync(x_, emb, (size_t) rows * m_->geo().n_embd * sizeof(float), hipMemcpyHostToDevice, st);
     layers(rows, pos0, true, caches, st);
 }
 
-void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
+void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, hipStream_t st, bool paced) {
     const Gemma4Model& m = *m_;
     const Geometry& g = m.geo();
     const int E = g.n_embd;
@@ -259,7 +260,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     for (int l = 0; l < g.n_layers; ++l) {
         if (paced && l % kSlice == 0) {   // the slice's share of the step budget: its rows times its part of the layers
             const int i = l / kSlice;
-            if (i >= 2) cudaEventSynchronize(pace_[i % 2]);   // the slice before the last has run
+            if (i >= 2) hipEventSynchronize(pace_[i % 2]);   // the slice before the last has run
             model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
         }
         const LayerWeights& w = m.layer(l);
@@ -319,7 +320,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             bk::rms_norm_rows(x_, w.pre_ffw2, rows, E, eps, xn_, st);
             bk::moe_sort(ids_, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
             const unsigned long long* blobs = tabs_ + (size_t) l * NE;
-            if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+            if (staging_) hipStreamWaitEvent(st, copied_[l & 1], 0);
             const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, Fe);
             if (w.gu_type == kTypeMxfp8) {   // E4M3 activations per 32 values; H rounded to fp16 between the products
                 const int64_t Fk = (Fe + 127) / 128 * 128;   // the down rows' padded width: H's columns past Fe stay zero
@@ -350,13 +351,13 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
                 fp4::run(dn, st);
             }
             if (staging_) {   // the buffer is free for the layer after the next
-                cudaEventRecord(done_[l & 1], st);
+                hipEventRecord(done_[l & 1], st);
                 if (l + 2 < g.n_layers) issue(l + 2);
             }
             fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
         }
         ffn_end(fe, rows, E, st);
-        if (paced && (l % kSlice == kSlice - 1 || l + 1 == g.n_layers)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+        if (paced && (l % kSlice == kSlice - 1 || l + 1 == g.n_layers)) hipEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }
 

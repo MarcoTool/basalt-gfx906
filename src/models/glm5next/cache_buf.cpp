@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/glm5next/cache_buf.cpp - allocating and addressing the three caches.
 #include "models/glm5next/cache_buf.hpp"
 
@@ -7,8 +8,8 @@ namespace basalt::models::glm5next {
 
 namespace {
 bool alloc_f32(float** out, size_t floats, const char* what, std::string& err) {
-    const cudaError_t e = cudaMalloc(reinterpret_cast<void**>(out), floats * sizeof(float));
-    if (e != cudaSuccess) {
+    const hipError_t e = hipMalloc(reinterpret_cast<void**>(out), floats * sizeof(float));
+    if (e != hipSuccess) {
         err = std::string("out of device memory for the ") + what + " cache";
         return false;
     }
@@ -54,8 +55,8 @@ bool GlmCaches::alloc(const CacheDims& d, uint64_t context, int n_seq, std::stri
     bytes_ = (uint64_t)(f_state + f_conv + f_latent + f_dlat + f_pooled + f_pend) * sizeof(float);
 
     // a fresh sequence: the recurrent state and conv history start empty
-    cudaMemset(state_, 0, f_state * sizeof(float));
-    if (conv_stride_) cudaMemset(conv_, 0, f_conv * sizeof(float));
+    hipMemset(state_, 0, f_state * sizeof(float));
+    if (conv_stride_) hipMemset(conv_, 0, f_conv * sizeof(float));
     return true;
 
 fail:
@@ -64,26 +65,26 @@ fail:
 }
 
 void GlmCaches::free() {
-    cudaFree(state_);
-    cudaFree(conv_);
-    cudaFree(latent_);
-    cudaFree(dlat_);
-    cudaFree(pooled_);
-    cudaFree(pend_);
+    hipFree(state_);
+    hipFree(conv_);
+    hipFree(latent_);
+    hipFree(dlat_);
+    hipFree(pooled_);
+    hipFree(pend_);
     state_ = conv_ = latent_ = dlat_ = pooled_ = pend_ = nullptr;
     context_ = 0;
     n_seq_ = 0;
     bytes_ = 0;
 }
 
-void GlmCaches::reset(int seq, cudaStream_t stream) {
+void GlmCaches::reset(int seq, hipStream_t stream) {
     if (!state_ || seq < 0 || seq >= n_seq_) return;
     const size_t f_state = (size_t) dims_.n_kda * state_stride_;    // one sequence's state, all its KDA layers
     const size_t f_conv = (size_t) dims_.n_kda * conv_stride_;
-    if (cudaMemsetAsync(state_ + (size_t) seq * f_state, 0, f_state * sizeof(float), stream) != cudaSuccess ||
-        (f_conv && cudaMemsetAsync(conv_ + (size_t) seq * f_conv, 0, f_conv * sizeof(float), stream) != cudaSuccess)) {
+    if (hipMemsetAsync(state_ + (size_t) seq * f_state, 0, f_state * sizeof(float), stream) != hipSuccess ||
+        (f_conv && hipMemsetAsync(conv_ + (size_t) seq * f_conv, 0, f_conv * sizeof(float), stream) != hipSuccess)) {
         basalt::log::warn("basalt glm5next caches", "reset of sequence %d did not run: %s", seq,
-                          cudaGetErrorString(cudaGetLastError()));
+                          hipGetErrorString(hipGetLastError()));
     }
 }
 

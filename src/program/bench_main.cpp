@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // basalt-bench: the standard benchmark. It starts the engine as a child process and drives it over its
 // stdin/stdout protocol (GEN requests, T / DONE lines) with pre-tokenized fixtures, so the tokenizer and the
 // chat template cannot move the numbers. Decode fixtures run in a fixed order (draft state carries across

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "startup.hpp"
 #include "arguments.hpp"
 #include "help.hpp"

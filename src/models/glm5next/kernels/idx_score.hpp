@@ -13,7 +13,7 @@
 // All buffers fp32 device pointers. `stream` may be null (the call then synchronises).
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 
@@ -26,6 +26,6 @@ namespace basalt::models::glm5next {
 ///   pos     [n_tokens] int32             each token's position
 ///   scores  [n_tokens][n_pool]           score, or -INFINITY where the pool is not visible
 void idx_score(const float* iq, const float* w, const float* pooled, const int32_t* pos, float* scores, int n_tokens,
-               int n_pool, int n_head, int head_dim, int pool, float w_scale, cudaStream_t stream);
+               int n_pool, int n_head, int head_dim, int pool, float w_scale, hipStream_t stream);
 
 }  // namespace basalt::models::glm5next

@@ -171,7 +171,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
 }
 
 uint64_t Runtime::untiered_park_floor() const {
-    return std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, basalt::platform::ram_reserve());
+    return std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, guard_floor);
 }
 
 size_t Runtime::park_recycle_limit(std::optional<size_t> full_segments) {

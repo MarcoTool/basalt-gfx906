@@ -176,6 +176,63 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
     return slot_window_end(b, w);
 }
 
+// Round 9 (BASALT_SPEC_GATE, default on): whether the drafter runs for the next window is decided before it runs. After K windows in a
+// row whose own drafts took nothing (none accepted, or the policy verified none; K = BASALT_SPEC_GATE_K, default 3), the
+// slot drafts nothing for 16 tokens, then drafts one probe window: a probe that takes nothing doubles the pause (32, then
+// 64 at most), a probe with an accepted draft resumes. Prompt-lookup windows run while paused (they need no drafter).
+// Only the windows change: every pick is still the target model's. Off: the drafter runs every window.
+namespace {
+int spec_gate_k() {
+    static const int k = [] {
+        // on by default (r9: fixed-bench decode request 25.3/26.2 -> 29.5-33.0 tok/s server tg, realistic code/zh/en level);
+        // BASALT_SPEC_GATE=0: the drafter runs every window
+        const char* e = std::getenv("BASALT_SPEC_GATE");
+        if (e && e[0] == '0') return 0;
+        const char* kk = std::getenv("BASALT_SPEC_GATE_K");
+        return kk ? std::max(1, std::atoi(kk)) : 3;
+    }();
+    return k;
+}
+}  // namespace
+
+void Runtime::spec_gate(BSlot& sl, SlotWin& w, int T, int a) {
+    const int K = spec_gate_k();
+    if (K == 0) return;
+    BSlot::SpecGate& g = sl.gate;
+    // BASALT_SPEC_GATE_KEEP=1: a probe that hits halves the pause instead of resetting it to 16, and a run of misses
+    // pauses for the pause the slot had (a text whose drafts rarely land pays fewer re-learning windows)
+    static const bool keep_iv = [] { const char* e = std::getenv("BASALT_SPEC_GATE_KEEP"); return e && e[0] == 0x31; }();
+    if (g.drafted && !w.from_sfx && !w.from_grammar) {
+        if (T > 1 && a > 0) {
+            g.miss = 0;
+            if (g.probe) g.iv = keep_iv ? std::max(16, g.iv / 2) : 16;
+            g.probe = false;
+        } else if (g.probe) {
+            g.probe = false;
+            g.iv = std::min(64, g.iv * 2);
+            g.paused = true;
+            g.resume = sl.p + g.iv;
+        } else if (++g.miss >= K) {
+            if (!keep_iv) g.iv = 16;
+            g.paused = true;
+            g.resume = sl.p + g.iv;
+        }
+    }
+    g.drafted = false;
+    if (w.want <= 0) return;
+    if (g.paused) {
+        if (sl.p < g.resume) {
+            w.want = 0;
+            ++gate_skipped;
+            return;
+        }
+        g.paused = false;
+        g.probe = true;
+        g.miss = 0;
+    }
+    g.drafted = true;
+}
+
 // The window's accepted drafts, grammar, logprobs and tokens; the rows it keeps (w.kept); whether drafts follow (w.want).
 bool Runtime::slot_window_accept(int b, SlotWin& w) {
     if (w.reading) {   // every row stays; the slot's next token is the prompt's next one
@@ -343,6 +400,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m) >= 0.90)
             w.want = 0;
     }
+    spec_gate(sl, w, T, a);
     w.drafting = false;
     return true;
 }

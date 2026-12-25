@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/gemma4/session.cpp - one conversation of Gemma 4: its caches (a window ring per sliding-window layer, a cell
 // per position for each full layer) and the forward of a decode window, replayed from a CUDA graph per window shape.
 //
@@ -27,7 +28,7 @@
 #include "models/gemma4/model.hpp"
 #include "models/gemma4/prompt.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -80,7 +81,7 @@ struct Shared {
     std::vector<void*> bufs;
     ~Shared() {
         if (owner) owner->set_prompt(nullptr);
-        for (void* p : bufs) cudaFree(p);
+        for (void* p : bufs) hipFree(p);
     }
     bool init(const Gemma4Model& m, int rows, bool main, std::string& err) {
         R = rows;
@@ -95,7 +96,7 @@ struct Shared {
         bool ok = true;
         auto a = [&](size_t bytes) -> void* {
             void* p = nullptr;
-            if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 256)) != cudaSuccess) {
+            if (!ok || hipMalloc(&p, std::max<size_t>(bytes, 256)) != hipSuccess) {
                 ok = false;
                 return nullptr;
             }
@@ -115,7 +116,7 @@ struct Shared {
         if (ws.tickets_n) {
             ws.partial = f((int64_t) ws.partial_floats);
             ws.tickets = (int32_t*) a(ws.tickets_n * 4);
-            if (ok && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
+            if (ok && hipMemset(ws.tickets, 0, ws.tickets_n * 4) != hipSuccess) ok = false;
         }
         if (g.moe()) {
             const int64_t P = R * g.n_used;
@@ -131,7 +132,7 @@ struct Shared {
             ex_rows = f(P * E);
         }
         if (!ok) {
-            cudaGetLastError();
+            hipGetLastError();
             err = "out of device memory for the forward's scratch";
             return false;
         }
@@ -170,17 +171,17 @@ class Session final : public model::BatchSession {
 public:
     explicit Session(Gemma4Model& m) : m_(m), g_(m.geo()) {}
     ~Session() override {
-        if (stream_) cudaStreamSynchronize(stream_);
+        if (stream_) hipStreamSynchronize(stream_);
         graphs_.clear();
-        for (void* p : bufs_) cudaFree(p);
-        for (void* p : pinned_) cudaFreeHost(p);
-        for (cudaEvent_t e : stage_ev_)
-            if (e) cudaEventDestroy(e);
-        if (stream_) cudaStreamDestroy(stream_);
+        for (void* p : bufs_) hipFree(p);
+        for (void* p : pinned_) hipHostFree(p);
+        for (hipEvent_t e : stage_ev_)
+            if (e) hipEventDestroy(e);
+        if (stream_) hipStreamDestroy(stream_);
     }
 
     bool init(std::string& err) {
-        if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        if (hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking) != hipSuccess) {
             err = "cannot create a stream";
             return false;
         }
@@ -258,21 +259,21 @@ public:
             ds_.attn_scr = f((int64_t) attn_scratch_floats(1, dw->layers[0].sh.n_head, std::max(g_.hd_swa, g_.hd_full)));
             ds_.act = alloc(wg::act_bytes(std::max({2 * E, qmax, F})), ok);
             ds_.io = (int32_t*) alloc((2 + kRows + 1) * 4, ok);
-            if (ok && cudaMallocHost((void**) &ds_.io_h, (2 + kRows + 1) * 4) != cudaSuccess) ok = false;
+            if (ok && hipHostMalloc((void**) &ds_.io_h, (2 + kRows + 1) * 4) != hipSuccess) ok = false;
             else if (ok) pinned_.push_back(ds_.io_h);
-            if (ok && cudaMallocHost((void**) &ds_.lp_h, (size_t) kRows * bk::kLogprobStride * 4) != cudaSuccess) ok = false;
+            if (ok && hipHostMalloc((void**) &ds_.lp_h, (size_t) kRows * bk::kLogprobStride * 4) != hipSuccess) ok = false;
             else if (ok) pinned_.push_back(ds_.lp_h);
         }
         pick_ = (int32_t*) alloc(4 * 32, ok);
         lp_ = (float*) alloc((bk::row_logprobs_scratch_floats(kRows, g_.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4, ok);
-        if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
+        if (ok && hipHostMalloc((void**) &pick_h_, 4 * 32) != hipSuccess) ok = false;
         else if (ok) pinned_.push_back(pick_h_);
-        if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
+        if (ok && hipHostMalloc((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != hipSuccess) ok = false;
         else if (ok) pinned_.push_back(io_h_);
-        for (cudaEvent_t& e : stage_ev_)
-            if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+        for (hipEvent_t& e : stage_ev_)
+            if (ok && hipEventCreateWithFlags(&e, hipEventDisableTiming) != hipSuccess) ok = false;
         if (!ok) {
-            cudaGetLastError();
+            hipGetLastError();
             err = "out of device memory for the session";
             return false;
         }
@@ -305,19 +306,19 @@ public:
             win_pos_ = r.pos + t0;
             win_rows_ = n;
             if (!want) {
-                if (TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && core::window_sync::host_sync(stream_) != cudaSuccess)
+                if (TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && core::window_sync::host_sync(stream_) != hipSuccess)
                     return {model::Status::Error, "gemma4: the window failed"};
                 continue;
             }
             const int32_t* p = draw(r, t0, head, err, stream_);
-            if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the pick failed"};
+            if (!p || core::window_sync::host_sync(stream_) != hipSuccess) return {model::Status::Error, "gemma4: the pick failed"};
             if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
             if (last && r.next_token) *r.next_token = p[head - 1];
             if (last && r.logits &&
-                core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+                core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, hipMemcpyDeviceToHost) != hipSuccess)
                 return {model::Status::Error, "gemma4: copying the logits failed"};
         }
-        if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the window failed"};
+        if (core::window_sync::host_sync(stream_) != hipSuccess) return {model::Status::Error, "gemma4: the window failed"};
         return {};
     }
 
@@ -328,7 +329,7 @@ protected:
     const char* batch_name() const override { return "gemma4"; }
     int64_t batch_context() const override { return m_.context(); }
     model::BatchShared& batch_shared() override { return sh_->batch; }
-    cudaStream_t batch_stream() const override { return stream_; }
+    hipStream_t batch_stream() const override { return stream_; }
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override {
         if (stale_) {
             err = stale().message;
@@ -366,11 +367,11 @@ protected:
         win_pos_ = r.pos;
         win_rows_ = r.n_tokens;
         if (tap_)
-            cudaMemcpyAsync(tap_, sh_->xn + (size_t) sg.row0 * g_.n_embd, (size_t) sg.rows * g_.n_embd * 4, cudaMemcpyDeviceToDevice,
+            hipMemcpyAsync(tap_, sh_->xn + (size_t) sg.row0 * g_.n_embd, (size_t) sg.rows * g_.n_embd * 4, hipMemcpyDeviceToDevice,
                             v.stream);
         if (h == 0) return;
-        cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
-        if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
+        hipMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, hipMemcpyDeviceToDevice, v.stream);
+        if (r.logits) hipMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, hipMemcpyDeviceToHost, v.stream);
     }
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
@@ -391,8 +392,8 @@ public:
         hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
         stale_ = true;   // until the rows are in (an error or an exception leaves it set)
         std::string err;
-        const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
-        if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
+        const hipStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
+        if (r.beside) hipStreamSynchronize(stream_);   // after the session's own work
         int windows = 0;
         for (int t0 = 0; t0 < r.n_tokens;) {
             if (r.stop && r.stop()) break;
@@ -410,7 +411,7 @@ public:
                     return {model::Status::Error, std::string("gemma4: the prompt: ") + e.what()};
                 }
                 if (!check(err)) return {model::Status::Error, "gemma4: " + err};
-                if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+                if (hipStreamSynchronize(ps) != hipSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
                 hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
                 win_rows_ = 0;     // no drafter state and no logits for these rows
                 head_rows_ = 0;
@@ -420,7 +421,7 @@ public:
                 const int64_t keys = stage(r.tokens + t0, n, at, nullptr);
                 body(n, 0, keys, logits_, tap_);
                 x_ = sh_.get();
-                if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+                if (!check(err) || hipStreamSynchronize(stream_) != hipSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
                 hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
                 win_pos_ = at;
                 win_rows_ = n;
@@ -433,11 +434,11 @@ public:
             }
             t0 += n;
             if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
-                cudaStreamSynchronize(stream_);
+                hipStreamSynchronize(stream_);
                 r.progress(t0);
             }
         }
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+        if (hipStreamSynchronize(stream_) != hipSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
         stale_ = false;
         return {};
     }
@@ -476,7 +477,7 @@ public:
         hist_.insert(hist_.end(), (size_t) n_rows, g_.image_token);
         win_rows_ = 0;     // no drafter state and no logits for these rows
         head_rows_ = 0;
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the picture failed"};
+        if (hipStreamSynchronize(stream_) != hipSuccess) return {model::Status::Error, "gemma4: the picture failed"};
         stale_ = false;
         return {};
     }
@@ -501,7 +502,7 @@ public:
         bk::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab,
                           history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr, history_len_, sp, pick_ + 24, stream_);
         int32_t t = 0;
-        if (cudaMemcpyAsync(&t, pick_ + 24, 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
+        if (hipMemcpyAsync(&t, pick_ + 24, 4, hipMemcpyDeviceToHost, stream_) != hipSuccess || hipStreamSynchronize(stream_) != hipSuccess)
             return {model::Status::Error, "gemma4: the masked draw failed"};
         token = t;
         return {};
@@ -511,10 +512,10 @@ public:
         if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "gemma4: the session keeps the last window's logits only"};
         float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
         int32_t* d_pick = pick_ + 16;
-        cudaMemcpyAsync(d_pick, picks, (size_t) n * 4, cudaMemcpyHostToDevice, stream_);
+        hipMemcpyAsync(d_pick, picks, (size_t) n * 4, hipMemcpyHostToDevice, stream_);
         bk::row_logprobs(logits_ + (size_t) row0 * g_.n_vocab, n, g_.n_vocab, d_pick, top, d_out, lp_, stream_);
-        if (cudaMemcpyAsync(out, d_out, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-            cudaStreamSynchronize(stream_) != cudaSuccess)
+        if (hipMemcpyAsync(out, d_out, (size_t) n * bk::kLogprobStride * 4, hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+            hipStreamSynchronize(stream_) != hipSuccess)
             return {model::Status::Error, "gemma4: the log probabilities failed"};
         return {};
     }
@@ -531,13 +532,13 @@ public:
     // SLEEP / WAKE: every weight stays on the card, so the session has nothing to lend: ok, no slots, SLEEP goes on to the
     // driver.
     model::Result set_low_memory(bool, int64_t&) override {
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
+        if (hipStreamSynchronize(stream_) != hipSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
         return {};
     }
 
     model::Result copy_logits(int row, float* out) override {
         if (row < 0 || row >= head_rows_) return {model::Status::Error, "gemma4: no logits for that row"};
-        if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+        if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, hipMemcpyDeviceToHost) != hipSuccess)
             return {model::Status::Error, "gemma4: copying the logits failed"};
         return {};
     }
@@ -560,9 +561,9 @@ public:
         ds_.io_h[0] = (int32_t) pos;
         ds_.io_h[1] = (int32_t) pos - 1;
         ds_.io_h[2] = anchor;
-        cudaMemcpyAsync(ds_.io, ds_.io_h, 3 * 4, cudaMemcpyHostToDevice, stream_);
-        cudaMemcpyAsync(ds_.in + g_.n_embd, tap_ + (size_t) (pos - 1 - win_pos_) * g_.n_embd, (size_t) g_.n_embd * 4,
-                        cudaMemcpyDeviceToDevice, stream_);
+        hipMemcpyAsync(ds_.io, ds_.io_h, 3 * 4, hipMemcpyHostToDevice, stream_);
+        hipMemcpyAsync(ds_.in + g_.n_embd, tap_ + (size_t) (pos - 1 - win_pos_) * g_.n_embd, (size_t) g_.n_embd * 4,
+                        hipMemcpyDeviceToDevice, stream_);
         std::string err;
         try {
             auto it = ds_.graphs.find(n);
@@ -580,8 +581,8 @@ public:
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("gemma4: the drafter: ") + e.what()};
         }
-        cudaMemcpyAsync(ds_.io_h + 3, ds_.io + 3, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
-        cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
+        hipMemcpyAsync(ds_.io_h + 3, ds_.io + 3, (size_t) n * 4, hipMemcpyDeviceToHost, stream_);
+        hipMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, hipMemcpyDeviceToHost, stream_);
         ds_.pending = n;
         return {};
     }
@@ -589,7 +590,7 @@ public:
         n = 0;
         if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
         if (ds_.pending == 0) return {};
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the drafter failed"};
+        if (hipStreamSynchronize(stream_) != hipSuccess) return {model::Status::Error, "gemma4: the drafter failed"};
         n = std::min(ds_.pending, max_n);
         for (int i = 0; i < n; ++i) {
             ids[i] = ds_.io_h[3 + i];
@@ -673,7 +674,7 @@ public:
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (stale_) return stale();
         if (positions < 0 || positions > m_.context()) return {model::Status::Error, "gemma4: positions past the context"};
-        cudaStreamSynchronize(stream_);
+        hipStreamSynchronize(stream_);
         kv.clear();
         for (int l = 0; l < g_.n_layers; ++l) {
             if (g_.swa[(size_t) l]) continue;
@@ -703,7 +704,7 @@ public:
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (positions < 0 || positions > m_.context()) return {model::Status::Error, "gemma4: positions past the context"};
         if (model::Result b = kv_back(positions); !b.ok()) return b;
-        cudaStreamSynchronize(stream_);
+        hipStreamSynchronize(stream_);
         size_t i = 0;
         for (int l = 0; l < g_.n_layers; ++l) {
             if (g_.swa[(size_t) l]) continue;
@@ -738,7 +739,7 @@ public:
     void kv_trim(int64_t positions) override {
         if (pooled_.empty()) return;
         if (positions <= 0) {
-            cudaStreamSynchronize(stream_);
+            hipStreamSynchronize(stream_);
             graphs_.clear();
             direct_.clear();
             ds_.graphs.clear();
@@ -788,7 +789,7 @@ private:
 
     void* alloc(size_t bytes, bool& ok) {
         void* p = nullptr;
-        if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+        if (!ok || hipMalloc(&p, std::max<size_t>(bytes, 16)) != hipSuccess) {
             ok = false;
             return nullptr;
         }
@@ -816,8 +817,8 @@ private:
             io[R + i] = positions ? positions[i] : (int32_t) (pos0 + i);
             last = std::max<int64_t>(last, io[R + i]);
         }
-        cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
-        cudaEventRecord(stage_ev_[slot], stream_);
+        hipMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, hipMemcpyHostToDevice, stream_);
+        hipEventRecord(stage_ev_[slot], stream_);
         return full_keys_of(last);
     }
 
@@ -852,9 +853,9 @@ private:
     }
 
     bool check(std::string& err) {
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) {
-            err = std::string("CUDA: ") + cudaGetErrorString(e);
+        const hipError_t e = hipGetLastError();
+        if (e != hipSuccess) {
+            err = std::string("CUDA: ") + hipGetErrorString(e);
             return false;
         }
         return true;
@@ -989,7 +990,7 @@ private:
             }
             ffn_end(fe, rows, E, stream_);
         }
-        if (tap) cudaMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+        if (tap) hipMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, hipMemcpyDeviceToDevice, stream_);
         if (head <= 0) return;
         wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
         {
@@ -1079,12 +1080,12 @@ private:
             bool ok = true;
             dev = (float*) alloc(bytes, ok);
             if (!ok) {
-                cudaGetLastError();
+                hipGetLastError();
                 err = "out of device memory for a logit bias";
                 return false;
             }
         }
-        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        if (hipMemcpyAsync(dev, host, bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) {
             err = "the logit bias upload failed";
             return false;
         }
@@ -1097,12 +1098,12 @@ private:
             bool ok = true;
             dev = (uint32_t*) alloc(bytes, ok);
             if (!ok) {
-                cudaGetLastError();
+                hipGetLastError();
                 err = "out of device memory for a grammar mask";
                 return false;
             }
         }
-        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        if (hipMemcpyAsync(dev, host, bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) {
             err = "the grammar mask upload failed";
             return false;
         }
@@ -1110,7 +1111,7 @@ private:
     }
 
     // The draws of the `rows` rows of logits_, queued on `st`; the host array they land in, read once `st` has run.
-    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st) {
+    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, hipStream_t st) {
         bk::SamplerParams sp;
         if (r.sampling) sp = *r.sampling;
         else sp.greedy = true;
@@ -1124,17 +1125,17 @@ private:
                 bool ok = true;
                 d_hist_ = (int32_t*) alloc(n * 4, ok);
                 if (!ok) {
-                    cudaGetLastError();
+                    hipGetLastError();
                     err = "out of device memory for the sampling history";
                     return nullptr;
                 }
                 d_hist_len_ = n;
             }
-            cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
+            hipMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, hipMemcpyHostToDevice, st);
         }
         sampling_ = sp;
         bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
-        if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+        if (hipMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, hipMemcpyDeviceToHost, st) != hipSuccess) {
             err = "the pick failed";
             return nullptr;
         }
@@ -1143,7 +1144,7 @@ private:
 
     Gemma4Model& m_;
     const Geometry& g_;
-    cudaStream_t stream_ = nullptr;
+    hipStream_t stream_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
@@ -1160,7 +1161,7 @@ private:
     int win_rows_ = 0;
     Drafts ds_;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
-    cudaEvent_t stage_ev_[kStage] = {};
+    hipEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;

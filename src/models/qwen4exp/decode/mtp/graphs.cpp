@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "common.hpp"
 
 namespace basalt::core {
@@ -5,22 +6,22 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 namespace {
-bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err) {
-    cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
+bool finish_capture(hipStream_t cs, bool ok, hipGraphExec_t& exec, const char* what, std::string& err) {
+    hipGraph_t graph = nullptr;
+    const hipError_t ce = hipStreamEndCapture(cs, &graph);
     if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) hipGraphDestroy(graph);
         return false;
     }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
-        err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ce);
+    if (ce != hipSuccess || hipGraphInstantiate(&exec, graph, 0) != hipSuccess) {
+        if (graph) hipGraphDestroy(graph);
+        err = std::string("mtp: ") + what + " capture: " + hipGetErrorString(ce);
         return false;
     }
-    cudaGraphDestroy(graph);
+    hipGraphDestroy(graph);
     // an explicit upload: the first launch's implicit one blocked behind a device-side spin (src/core/verify/)
-    cudaGraphUpload(exec, cs);
-    cudaStreamSynchronize(cs);
+    hipGraphUpload(exec, cs);
+    hipStreamSynchronize(cs);
     return true;
 }
 }  // namespace
@@ -28,7 +29,7 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (prefill_exec_[T]) return true;
     using namespace basalt::kernels;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    if (hipStreamBeginCapture(cs_, hipStreamCaptureModeThreadLocal) != hipSuccess) { err = "mtp: begin capture"; return false; }
     copy_i32_from_mapped(tok_, m_tok_, T, cs_);
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
@@ -38,7 +39,7 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     if (prefill_dev_exec_[T]) return true;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    if (hipStreamBeginCapture(cs_, hipStreamCaptureModeThreadLocal) != hipSuccess) { err = "mtp: begin capture"; return false; }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
@@ -99,17 +100,17 @@ bool MtpDrafter::record_step(int j, bool copy_records, std::string& err) {
 }
 
 bool MtpDrafter::capture_round(int T, std::string& err) {
-    cudaGraphExec_t& exec = round_exec_[tier_][T];
+    hipGraphExec_t& exec = round_exec_[tier_][T];
     if (exec) return true;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    if (hipStreamBeginCapture(cs_, hipStreamCaptureModeThreadLocal) != hipSuccess) { err = "mtp: begin capture"; return false; }
     const bool ok = record_round(T, false, err);
     return finish_capture(cs_, ok, exec, "round", err);
 }
 
 bool MtpDrafter::capture_step(int j, std::string& err) {
-    cudaGraphExec_t& exec = step_exec_[tier_][j];
+    hipGraphExec_t& exec = step_exec_[tier_][j];
     if (exec) return true;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    if (hipStreamBeginCapture(cs_, hipStreamCaptureModeThreadLocal) != hipSuccess) { err = "mtp: begin capture"; return false; }
     const bool ok = record_step(j, true, err);
     return finish_capture(cs_, ok, exec, "step", err);
 }

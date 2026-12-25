@@ -37,6 +37,15 @@ public:
     /// The same for n rows of input embeddings [n][n_embd] (an encoded picture) in place of token embeddings. The
     /// rows take the image router bias and no Engram; they enter `hist` as -1 (a dead id for the n-gram hash).
     virtual bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err) = 0;
+    /// 2026-12-15 mixed reads: picture rows inside the next run() (positions pos..pos+n of [n][n_embd] host rows). The run
+    /// reads text and pictures in the same chunks: a picture row takes its row in place of a token embedding, the image
+    /// router bias and no Engram (keep 0), and enters `hist` as -1, as run_embeddings would. Cleared by the caller.
+    struct MixedRows {
+        int64_t pos = 0;
+        const float* rows = nullptr;
+        int n = 0;
+    };
+    virtual void set_mixed(std::vector<MixedRows> spans) { (void) spans; }
     /// Drains and discards any prefetched next-chunk Engram reads (e.g. on prompt end, rewind or history restore).
     virtual void cancel_ahead() {}
     /// Opens temporary split-mode PeerShare helpers borrowing the idle partner GPU when free VRAM permits. Safe to

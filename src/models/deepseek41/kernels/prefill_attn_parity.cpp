@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // Tensor-core sparse MQA parity: sparse_mqa_tc over the packed cache rows against a double-precision CPU reference of
 // their values and against the scalar sparse_mqa at the real geometry (64 heads x 512, up to 128 window rows and 512
 // selected rows, with the sink and the inverse RoPE), and the token's independence of the call's width. Prints
@@ -121,10 +122,10 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     a.win_start = dws0.p; a.win_n = dwn.p; a.comp = cdev.p; a.comp_type = c.fp16 ? LatentType::F16 : LatentType::Fp4;
     a.sel = c.n_sel ? dsel.p : nullptr; a.n_sel = c.n_sel; a.comp_limit = dlim.p; a.sinks = dsink.p;
     a.pos = dpos.p; a.rope = rope; a.out = dout.p;
-    cudaStream_t s;
-    cudaStreamCreate(&s);
+    hipStream_t s;
+    hipStreamCreate(&s);
     sparse_mqa_tc(a, dws.p, s);
-    dstest::check(cudaStreamSynchronize(s), "run");
+    dstest::check(hipStreamSynchronize(s), "run");
     const auto got = dout.down();
     const auto e = dstest::compare(got, ref, 1e-2);
     Dev<float> dscalar((size_t) c.T * 64 * 512);
@@ -132,7 +133,7 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
         MqaArgs b = a;
         b.out = dscalar.p;
         sparse_mqa(b, dws.p, s);
-        dstest::check(cudaStreamSynchronize(s), "scalar");
+        dstest::check(hipStreamSynchronize(s), "scalar");
     }
     const auto es = dstest::compare(got, dscalar.down(), 1e-2);
 
@@ -145,7 +146,7 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
         Dev<float> o1(64 * 512);
         b.out = o1.p;
         sparse_mqa_tc(b, dws.p, s);
-        dstest::check(cudaStreamSynchronize(s), "run1");
+        dstest::check(hipStreamSynchronize(s), "run1");
         const auto v = o1.down();
         same = std::memcmp(v.data(), got.data() + (size_t) t * 64 * 512, v.size() * sizeof(float)) == 0;
     }
@@ -158,7 +159,7 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     }
     std::printf("%-26s T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e (vs scalar %.2e)  token-independent %s\n", name, c.T,
                 c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, es.rms_rel, same ? "yes" : "NO");
-    cudaStreamDestroy(s);
+    hipStreamDestroy(s);
     return {e.max_abs, e.rms_rel, same};
 }
 

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/dspark.cpp - Inkling 2's DSpark drafter (see dspark.hpp). The block reuses the shared kernels (RMS
 // norms, Q8_0 MMVQ over q8_1 rows, attn_qk_prepare for the rotary heads and the cache writes, gqa_window_attn with the
 // block's shared window, the fused SwiGLU quantize, BF16 MMVF); the mixes, the block's inputs, the recurrence, the pick and
@@ -26,7 +27,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -96,19 +97,19 @@ void ws_need(const DsparkGeometry& d, size_t& partial, size_t& tickets) {
 DsparkWeights::DsparkWeights() = default;
 
 DsparkWeights::~DsparkWeights() {
-    for (void* p : allocs_) cudaFree(p);
-    for (void* p : pinned_) cudaFreeHost(p);
+    for (void* p : allocs_) hipFree(p);
+    for (void* p : pinned_) hipHostFree(p);
 }
 
 void* DsparkWeights::mapped(size_t bytes, bool& ok) {
     void* h = nullptr;
     void* d = nullptr;
-    if (!ok || cudaHostAlloc(&h, std::max<size_t>(bytes, 16), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    if (!ok || hipHostAlloc(&h, std::max<size_t>(bytes, 16), hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) {
         ok = false;
         return nullptr;
     }
     pinned_.push_back(h);
-    if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+    if (hipHostGetDevicePointer(&d, h, 0) != hipSuccess) {
         ok = false;
         return nullptr;
     }
@@ -117,7 +118,7 @@ void* DsparkWeights::mapped(size_t bytes, bool& ok) {
 
 void* DsparkWeights::dev(size_t bytes, bool& ok) {
     void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+    if (!ok || hipMalloc(&p, std::max<size_t>(bytes, 16)) != hipSuccess) {
         ok = false;
         return nullptr;
     }
@@ -257,9 +258,9 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
         return r;
     }
     if (finished_) return {};
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     float raw[kDsMixes * kDsTargets], al[kDsMixes * kDsTargets];
-    if (basalt::core::device_copy(raw, alpha, sizeof(raw), cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (basalt::core::device_copy(raw, alpha, sizeof(raw), hipMemcpyDeviceToHost) != hipSuccess)
         return {model::Status::Error, "inkling2: the drafter's fuse weights cannot be read"};
     for (int j = 0; j < kDsMixes; ++j) {   // softmax over the targets, in double
         double m = raw[j * kDsTargets], z = 0;
@@ -267,7 +268,7 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
         for (int k = 0; k < kDsTargets; ++k) z += std::exp((double) raw[j * kDsTargets + k] - m);
         for (int k = 0; k < kDsTargets; ++k) al[j * kDsTargets + k] = (float) (std::exp((double) raw[j * kDsTargets + k] - m) / z);
     }
-    cudaMemcpyAsync(alpha, al, sizeof(al), cudaMemcpyHostToDevice, s);
+    hipMemcpyAsync(alpha, al, sizeof(al), hipMemcpyHostToDevice, s);
     void *tmp_fold = nullptr, *tmp_ctx = nullptr;
     float* tmp_fold_b = nullptr;
     struct TmpCleanup {
@@ -275,26 +276,26 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
         float** b;
         void** c;
         ~TmpCleanup() {
-            if (*a) cudaFree(*a);
-            if (*b) cudaFree(*b);
-            if (*c) cudaFree(*c);
+            if (*a) hipFree(*a);
+            if (*b) hipFree(*b);
+            if (*c) hipFree(*c);
         }
     } cleanup{&tmp_fold, &tmp_fold_b, &tmp_ctx};
     try {
         const size_t fold_b_sz = q8_bytes((uint64_t) n_vocab, kDsRank);
         const size_t ctx_b_sz = q8_bytes(kKV, kE);
-        if (cudaMalloc(&tmp_fold, fold_b_sz) != cudaSuccess ||
-            cudaMalloc(&tmp_fold_b, (size_t) n_vocab * 4) != cudaSuccess ||
-            cudaMalloc(&tmp_ctx, ctx_b_sz) != cudaSuccess)
+        if (hipMalloc(&tmp_fold, fold_b_sz) != hipSuccess ||
+            hipMalloc(&tmp_fold_b, (size_t) n_vocab * 4) != hipSuccess ||
+            hipMalloc(&tmp_ctx, ctx_b_sz) != hipSuccess)
             throw std::runtime_error("out of device memory building DSpark screen folds");
         dspark_split_rnn(rnn_w, w_sp, w_h, w_f, s);
         dspark_fold(head, n_vocab, out_w, out_b, tmp_fold, tmp_fold_b, s);
         dspark_screen_pack(head, kE, n_vocab, head_sc, s);
         dspark_screen_pack(tmp_fold, kDsRank, n_vocab, fold_sc, s);
         dspark_screen_order(tmp_fold_b, n_vocab, fold_bp, s);
-        if (cudaStreamSynchronize(s) != cudaSuccess) throw std::runtime_error("the drafter's folds failed");
-        cudaFree(tmp_fold); tmp_fold = nullptr;
-        cudaFree(tmp_fold_b); tmp_fold_b = nullptr;
+        if (hipStreamSynchronize(s) != hipSuccess) throw std::runtime_error("the drafter's folds failed");
+        hipFree(tmp_fold); tmp_fold = nullptr;
+        hipFree(tmp_fold_b); tmp_fold_b = nullptr;
         // Compact each layer's block products from Q8_0 directly into tight NVFP4-plane allocations and free the
         // oversized Q8_0 buffers right away (~118 MiB reclaimed before elastic spill sizes its GPU expert pool).
         // Also repack k_ctx_p/v_ctx_p in-place to Q8 planes + transposed scale planes (dropping duplicate Q8_0 copies).
@@ -302,11 +303,11 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
         uint64_t reclaimed = 0;
         for (DsparkLayer& L : layer) {
             bk::wgemm::q8_planes(L.k_ctx_p, kKV, kE, tmp_ctx, s);
-            cudaMemcpyAsync(L.k_ctx_p, tmp_ctx, ctx_b_sz, cudaMemcpyDeviceToDevice, s);
+            hipMemcpyAsync(L.k_ctx_p, tmp_ctx, ctx_b_sz, hipMemcpyDeviceToDevice, s);
             const uint16_t* ksc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(L.k_ctx_p) + (size_t) kKV * kE);
             basalt::prefill::q8::transpose_scales(ksc, kKV, kE, L.k_ctx_sc_t, s);
             bk::wgemm::q8_planes(L.v_ctx_p, kKV, kE, tmp_ctx, s);
-            cudaMemcpyAsync(L.v_ctx_p, tmp_ctx, ctx_b_sz, cudaMemcpyDeviceToDevice, s);
+            hipMemcpyAsync(L.v_ctx_p, tmp_ctx, ctx_b_sz, hipMemcpyDeviceToDevice, s);
             const uint16_t* vsc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(L.v_ctx_p) + (size_t) kKV * kE);
             basalt::prefill::q8::transpose_scales(vsc, kKV, kE, L.v_ctx_sc_t, s);
             const struct { void** w; uint64_t rows, K; } m[kFp4Mats] = {
@@ -319,16 +320,16 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
                 void* fp4 = dev(fp4_b, ok);
                 if (!ok) throw std::runtime_error("out of device memory compacting NVFP4 block products");
                 bk::nvfp4p::from_q8(old_w, (int64_t) m[i].rows, (int64_t) m[i].K, fp4, L.fp4_scale + i, s);
-                if (cudaStreamSynchronize(s) != cudaSuccess) throw std::runtime_error("rounding its products failed");
+                if (hipStreamSynchronize(s) != hipSuccess) throw std::runtime_error("rounding its products failed");
                 *m[i].w = fp4;
                 if (auto it = std::find(allocs_.begin(), allocs_.end(), old_w); it != allocs_.end()) allocs_.erase(it);
-                cudaFree(old_w);
+                hipFree(old_w);
                 bytes_ -= q8_b;
                 reclaimed += q8_b > fp4_b ? (uint64_t) (q8_b - fp4_b) : 0;
             }
         }
-        if (cudaStreamSynchronize(s) != cudaSuccess) throw std::runtime_error("the drafter's context planes failed");
-        cudaFree(tmp_ctx); tmp_ctx = nullptr;
+        if (hipStreamSynchronize(s) != hipSuccess) throw std::runtime_error("the drafter's context planes failed");
+        hipFree(tmp_ctx); tmp_ctx = nullptr;
         if (reclaimed > 0)
             basalt::log::info("basalt inkling2", "drafter: compacted NVFP4 block products, reclaimed %.1f MiB VRAM (no persistent fold, single Q8-plane k_ctx/v_ctx)",
                               (double) reclaimed / (double) (1ull << 20));
@@ -339,7 +340,7 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
     auto free_once = [&](void* ptr, uint64_t sz) {
         if (!ptr) return;
         if (auto it = std::find(allocs_.begin(), allocs_.end(), ptr); it != allocs_.end()) allocs_.erase(it);
-        cudaFree(ptr);
+        hipFree(ptr);
         bytes_ -= sz;
     };
     free_once(rnn_w, (uint64_t) kDsRnn * (2 * kDsRank + 2 * kE) * 2);
@@ -401,7 +402,7 @@ const DsparkWeights::SharedScratch* DsparkWeights::ensure_shared_scratch(int64_t
     bool ok = true;
     auto alloc_z = [&](size_t bytes) -> void* {
         void* p = self->dev(bytes, ok);
-        if (p) cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+        if (p) hipMemset(p, 0, std::max<size_t>(bytes, 16));
         return p;
     };
     auto f = [&](size_t count) { return (float*) alloc_z(count * 4); };
@@ -411,7 +412,7 @@ const DsparkWeights::SharedScratch* DsparkWeights::ensure_shared_scratch(int64_t
         next.ring_bounds = (int32_t*) alloc_z(2 * 4);
         if (ok) {
             const int32_t rb[2] = {0, (int32_t) ring_cells(geo)};
-            if (basalt::core::device_copy(next.ring_bounds, rb, sizeof(rb), cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
+            if (basalt::core::device_copy(next.ring_bounds, rb, sizeof(rb), hipMemcpyHostToDevice) != hipSuccess) ok = false;
         }
         next.kb = f(kSlice * kKV);
         next.vb = f(kSlice * kKV);
@@ -444,11 +445,11 @@ const DsparkWeights::SharedScratch* DsparkWeights::ensure_shared_scratch(int64_t
     }
     if (!ok) {
         while (self->allocs_.size() > allocs0) {
-            cudaFree(self->allocs_.back());
+            hipFree(self->allocs_.back());
             self->allocs_.pop_back();
         }
         self->bytes_ = bytes0;
-        (void) cudaGetLastError();
+        (void) hipGetLastError();
         err = "out of device memory for the shared drafter scratch";
         return nullptr;
     }
@@ -462,19 +463,19 @@ const DsparkWeights::SharedScratch* DsparkWeights::ensure_shared_scratch(int64_t
 DsparkHook::DsparkHook() = default;
 
 DsparkHook::~DsparkHook() {
-    for (cudaGraphExec_t g : g_stage_)
-        if (g) cudaGraphExecDestroy(g);
-    for (cudaGraphExec_t g : g_head_)
-        if (g) cudaGraphExecDestroy(g);
-    for (cudaGraphExec_t g : g_head_tail_)
-        if (g) cudaGraphExecDestroy(g);
+    for (hipGraphExec_t g : g_stage_)
+        if (g) hipGraphExecDestroy(g);
+    for (hipGraphExec_t g : g_head_)
+        if (g) hipGraphExecDestroy(g);
+    for (hipGraphExec_t g : g_head_tail_)
+        if (g) hipGraphExecDestroy(g);
     if (dump_) {
         basalt::log::info("basalt inkling2", "--diag-dump: %lld drafts, %lld screened picks differ from the exact head's",
                           (long long) dump_drafts_, (long long) dump_differ_);
         std::fclose(dump_);
     }
-    for (void* p : allocs_) cudaFree(p);
-    for (void* p : pinned_) cudaFreeHost(p);
+    for (void* p : allocs_) hipFree(p);
+    for (void* p : pinned_) hipHostFree(p);
 }
 
 void* DsparkHook::dev(size_t bytes, bool& ok) {
@@ -487,11 +488,11 @@ void* DsparkHook::dev(size_t bytes, bool& ok) {
         return p;
     }
     void* p = nullptr;
-    if (cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+    if (hipMalloc(&p, std::max<size_t>(bytes, 16)) != hipSuccess) {
         ok = false;
         return nullptr;
     }
-    cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+    hipMemset(p, 0, std::max<size_t>(bytes, 16));
     allocs_.push_back(p);
     return p;
 }
@@ -523,9 +524,9 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
         }
         if (!dump.empty()) need += align256((size_t) kDsDrafts * (size_t) w->n_vocab * 4);
         void* slab = nullptr;
-        if (cudaMalloc(&slab, need) != cudaSuccess) ok = false;
+        if (hipMalloc(&slab, need) != hipSuccess) ok = false;
         else {
-            cudaMemset(slab, 0, need);
+            hipMemset(slab, 0, need);
             allocs_.push_back(slab);
             slab_ptr_ = static_cast<uint8_t*>(slab);
             slab_rem_ = need;
@@ -605,12 +606,12 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
     draw_meta_d_ = (DsDrawMeta*) dev(sizeof(DsDrawMeta), ok);
     q_ids_d_ = (int32_t*) dev((size_t) kDsDrafts * kDsQMax * 4, ok);
     q_p_d_ = f((size_t) kDsDrafts * kDsQMax);
-    if (ok && cudaMallocHost((void**) &meta_h_, 2 * 4) != cudaSuccess) ok = false;
+    if (ok && hipHostMalloc((void**) &meta_h_, 2 * 4) != hipSuccess) ok = false;
     if (meta_h_) pinned_.push_back(meta_h_);
-    if (ok && cudaMallocHost((void**) &draw_meta_h_, sizeof(DsDrawMeta)) != cudaSuccess) ok = false;
+    if (ok && hipHostMalloc((void**) &draw_meta_h_, sizeof(DsDrawMeta)) != hipSuccess) ok = false;
     if (draw_meta_h_) pinned_.push_back(draw_meta_h_);
-    if (ok && (cudaMallocHost((void**) &ids_h_, kDsBlock * 4) != cudaSuccess ||
-               cudaMallocHost((void**) &conf_h_, kDsBlock * 4) != cudaSuccess))
+    if (ok && (hipHostMalloc((void**) &ids_h_, kDsBlock * 4) != hipSuccess ||
+               hipHostMalloc((void**) &conf_h_, kDsBlock * 4) != hipSuccess))
         ok = false;
     if (ids_h_) pinned_.push_back(ids_h_);
     if (conf_h_) pinned_.push_back(conf_h_);
@@ -725,9 +726,9 @@ void DsparkHook::note(int64_t pos0, int rows) {
     hi_ = pos0 + rows;
     if (dump_) {   // 'C', pos0, rows, then each row's four features
         std::vector<float> h((size_t) kDsTargets * rows * kE), row((size_t) kDsTargets * kE);
-        cudaDeviceSynchronize();
+        hipDeviceSynchronize();
         for (int k = 0; k < kDsTargets; ++k)
-            basalt::core::device_copy(h.data() + (size_t) k * rows * kE, tap(k), (size_t) rows * kE * 4, cudaMemcpyDeviceToHost);
+            basalt::core::device_copy(h.data() + (size_t) k * rows * kE, tap(k), (size_t) rows * kE * 4, hipMemcpyDeviceToHost);
         const int32_t n = rows;
         std::fputc('C', dump_);
         std::fwrite(&pos0, 8, 1, dump_);
@@ -813,40 +814,40 @@ void DsparkHook::stage(int k, int n, void* stream) {
         dspark_head_pick(head, hq_, lq, approx_, i, head_scr_, prev_, ids_d_, conf_d_, w.w1, w1_row_, stream, h_eff_q_,
                          draw_meta_d_, q_ids_d_ + (size_t) i * kDsQMax, q_p_d_ + (size_t) i * kDsQMax);
     }
-    cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
-    cudaMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    hipMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, hipMemcpyDeviceToHost, (hipStream_t) stream);
+    hipMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, hipMemcpyDeviceToHost, (hipStream_t) stream);
 }
 
 // Stage k as a graph: captured the first time, then launched. False when the stream cannot capture (the stage then ran
 // directly, and every later block runs its stages directly).
 bool DsparkHook::stage_graph(int k, int n, void* stream) {
-    cudaGraphExec_t& g = k < w_->geo.n_layers ? g_stage_[k] : g_head_[n];
-    const cudaStream_t st = (cudaStream_t) stream;
+    hipGraphExec_t& g = k < w_->geo.n_layers ? g_stage_[k] : g_head_[n];
+    const hipStream_t st = (hipStream_t) stream;
     if (!g) {
-        cudaGraph_t graph = nullptr;
-        if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
-            (void) cudaGetLastError();
+        hipGraph_t graph = nullptr;
+        if (hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed) != hipSuccess) {
+            (void) hipGetLastError();
             return false;
         }
         try {
             stage(k, n, stream);
         } catch (...) {
-            cudaStreamEndCapture(st, &graph);
-            if (graph) cudaGraphDestroy(graph);
-            (void) cudaGetLastError();
+            hipStreamEndCapture(st, &graph);
+            if (graph) hipGraphDestroy(graph);
+            (void) hipGetLastError();
             throw;
         }
-        const cudaError_t ce = cudaStreamEndCapture(st, &graph);
-        const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g, graph, 0) : ce;
-        if (graph) cudaGraphDestroy(graph);
-        if (ci != cudaSuccess) {
-            (void) cudaGetLastError();
+        const hipError_t ce = hipStreamEndCapture(st, &graph);
+        const hipError_t ci = ce == hipSuccess ? hipGraphInstantiateWithFlags(&g, graph, 0) : ce;
+        if (graph) hipGraphDestroy(graph);
+        if (ci != hipSuccess) {
+            (void) hipGetLastError();
             g = nullptr;
-            basalt::log::warn("basalt inkling2", "drafter: a graph of its block failed (%s); it runs without graphs", cudaGetErrorString(ci));
+            basalt::log::warn("basalt inkling2", "drafter: a graph of its block failed (%s); it runs without graphs", hipGetErrorString(ci));
             return false;
         }
     }
-    return cudaGraphLaunch(g, st) == cudaSuccess;
+    return hipGraphLaunch(g, st) == hipSuccess;
 }
 
 // Tail head stage: finishes drafts i0..n_end-1 from the already-computed 8-row block (h_, ctx_f_, state_, w1_row_).
@@ -871,31 +872,31 @@ void DsparkHook::stage_tail(int i0, int n_end, void* stream) {
         dspark_head_pick(head, hq_, lq, approx_, i, head_scr_, prev_, ids_d_, conf_d_, w.w1, w1_row_, stream, h_eff_q_,
                          draw_meta_d_, q_ids_d_ + (size_t) i * kDsQMax, q_p_d_ + (size_t) i * kDsQMax);
     }
-    cudaMemcpyAsync(ids_h_ + i0, ids_d_ + i0, (size_t) rem * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
-    cudaMemcpyAsync(conf_h_ + i0, conf_d_ + i0, (size_t) rem * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    hipMemcpyAsync(ids_h_ + i0, ids_d_ + i0, (size_t) rem * 4, hipMemcpyDeviceToHost, (hipStream_t) stream);
+    hipMemcpyAsync(conf_h_ + i0, conf_d_ + i0, (size_t) rem * 4, hipMemcpyDeviceToHost, (hipStream_t) stream);
 }
 
 bool DsparkHook::stage_tail_graph(int i0, int n_end, void* stream) {
     if (n_end != kDsDrafts || i0 < 1 || i0 >= kDsDrafts) return false;
-    cudaGraphExec_t& g = g_head_tail_[i0];
-    const cudaStream_t st = (cudaStream_t) stream;
+    hipGraphExec_t& g = g_head_tail_[i0];
+    const hipStream_t st = (hipStream_t) stream;
     if (!g) {
-        cudaGraph_t graph = nullptr;
-        if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
-            (void) cudaGetLastError();
+        hipGraph_t graph = nullptr;
+        if (hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed) != hipSuccess) {
+            (void) hipGetLastError();
             return false;
         }
         stage_tail(i0, n_end, stream);
-        const cudaError_t ce = cudaStreamEndCapture(st, &graph);
-        const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g, graph, 0) : ce;
-        if (graph) cudaGraphDestroy(graph);
-        if (ci != cudaSuccess) {
-            (void) cudaGetLastError();
+        const hipError_t ce = hipStreamEndCapture(st, &graph);
+        const hipError_t ci = ce == hipSuccess ? hipGraphInstantiateWithFlags(&g, graph, 0) : ce;
+        if (graph) hipGraphDestroy(graph);
+        if (ci != hipSuccess) {
+            (void) hipGetLastError();
             g = nullptr;
             return false;
         }
     }
-    return cudaGraphLaunch(g, st) == cudaSuccess;
+    return hipGraphLaunch(g, st) == hipSuccess;
 }
 
 model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* stream, const DsDrawMeta* draw) {
@@ -918,7 +919,7 @@ model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* 
     const DsparkGeometry& d = w_->geo;
     meta_h_[0] = anchor;
     meta_h_[1] = (int32_t) pos;
-    cudaMemcpyAsync(meta_d_, meta_h_, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    hipMemcpyAsync(meta_d_, meta_h_, 2 * sizeof(int32_t), hipMemcpyHostToDevice, (hipStream_t) stream);
     if (draw && draw->temperature > 0.0f) {
         *draw_meta_h_ = *draw;
         draw_meta_h_->anchor = anchor;
@@ -928,7 +929,7 @@ model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* 
         draw_meta_h_->anchor = anchor;
         draw_meta_h_->pos = (int32_t) pos;
     }
-    cudaMemcpyAsync(draw_meta_d_, draw_meta_h_, sizeof(DsDrawMeta), cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    hipMemcpyAsync(draw_meta_d_, draw_meta_h_, sizeof(DsDrawMeta), hipMemcpyHostToDevice, (hipStream_t) stream);
     // the stages captured as graphs (not with --diag-dump, whose head writes more); the attention between them runs
     // directly: its window follows the position
     if (dump_ || !stream) graphs_ = false;
@@ -980,8 +981,8 @@ model::Result DsparkHook::draft_end(int32_t* ids, float* conf, int max_n, int& n
     const int pend = pending_;
     draft_stream_ = nullptr;
     pending_ = 0;
-    if (cudaStreamSynchronize((cudaStream_t) sync_st) != cudaSuccess)
-        return {model::Status::Error, std::string("inkling2: the drafter: ") + cudaGetErrorString(cudaGetLastError())};
+    if (hipStreamSynchronize((hipStream_t) sync_st) != hipSuccess)
+        return {model::Status::Error, std::string("inkling2: the drafter: ") + hipGetErrorString(hipGetLastError())};
     int got = pend;
     const int target_n = std::min(kDsDrafts, max_n);
     bool want_tail = false;
@@ -997,8 +998,8 @@ model::Result DsparkHook::draft_end(int32_t* ids, float* conf, int max_n, int& n
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("inkling2: the drafter tail: ") + e.what()};
         }
-        if (cudaStreamSynchronize((cudaStream_t) sync_st) != cudaSuccess)
-            return {model::Status::Error, std::string("inkling2: the drafter tail: ") + cudaGetErrorString(cudaGetLastError())};
+        if (hipStreamSynchronize((hipStream_t) sync_st) != hipSuccess)
+            return {model::Status::Error, std::string("inkling2: the drafter tail: ") + hipGetErrorString(hipGetLastError())};
         got = target_n;
         if (drawn_active_) drawn_n_ = target_n;
     }
@@ -1011,8 +1012,8 @@ model::Result DsparkHook::draft_end(int32_t* ids, float* conf, int max_n, int& n
         const size_t V = (size_t) w_->n_vocab;
         const int32_t m = got;
         std::vector<float> hf((size_t) kDsBlock * kE), base((size_t) m * V);
-        basalt::core::device_copy(hf.data(), h_, hf.size() * 4, cudaMemcpyDeviceToHost);
-        basalt::core::device_copy(base.data(), dump_logits_, base.size() * 4, cudaMemcpyDeviceToHost);
+        basalt::core::device_copy(hf.data(), h_, hf.size() * 4, hipMemcpyDeviceToHost);
+        basalt::core::device_copy(base.data(), dump_logits_, base.size() * 4, hipMemcpyDeviceToHost);
         for (int i = 0; i < m; ++i) {   // the screened pick against the exact head's first argmax
             const float* l = base.data() + (size_t) i * V;
             const size_t best = (size_t) (std::max_element(l, l + V) - l);
@@ -1146,10 +1147,10 @@ bool DsparkHook::save_cells(std::vector<core::ConversationKv>& kv, int64_t posit
     if (df2_) return df2_->save_cells(positions, stream);
     if (!w_) return true;
     if (positions < 0 || positions > backed_cells_) return false;
-    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) return false;
+    if (hipStreamSynchronize((hipStream_t) stream) != hipSuccess) return false;
     const auto down = [&](const void* dev, core::ConversationBuffer& to) {
         return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
-            return basalt::core::device_copy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+            return basalt::core::device_copy(p, (const uint8_t*) dev + at, n, hipMemcpyDeviceToHost) == hipSuccess;
         });
     };
     for (const Cache& c : cache_) {
@@ -1186,10 +1187,10 @@ bool DsparkHook::restore_cells(const std::vector<core::ConversationKv>& kv, size
     batch_slot_ = -1;
     draft_stream_ = nullptr;
     if (positions < 0 || positions > backed_cells_) return false;
-    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) return false;
+    if (hipStreamSynchronize((hipStream_t) stream) != hipSuccess) return false;
     const auto up = [&](void* dev, const core::ConversationBuffer& from, size_t run) {
         return from.visit(0, run, [&](const uint8_t* p, size_t n, size_t off) {
-            return basalt::core::device_copy((uint8_t*) dev + off, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+            return basalt::core::device_copy((uint8_t*) dev + off, p, n, hipMemcpyHostToDevice) == hipSuccess;
         });
     };
     for (const Cache& c : cache_) {
@@ -1217,17 +1218,17 @@ bool DsparkHook::restore_cells(const std::vector<core::ConversationKv>& kv, size
 DsparkBatch::DsparkBatch() = default;
 
 DsparkBatch::~DsparkBatch() {
-    for (void* p : allocs_) cudaFree(p);
-    for (void* p : pinned_) cudaFreeHost(p);
+    for (void* p : allocs_) hipFree(p);
+    for (void* p : pinned_) hipHostFree(p);
 }
 
 void* DsparkBatch::dev(size_t bytes, bool& ok) {
     void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+    if (!ok || hipMalloc(&p, std::max<size_t>(bytes, 16)) != hipSuccess) {
         ok = false;
         return nullptr;
     }
-    cudaMemset(p, 0, std::max<size_t>(bytes, 16));
+    hipMemset(p, 0, std::max<size_t>(bytes, 16));
     allocs_.push_back(p);
     return p;
 }
@@ -1298,14 +1299,14 @@ bool DsparkBatch::init(const DsparkWeights* w, int max_sessions, int max_rows, i
     ids_d_ = (int32_t*) dev((size_t) S_all * kDsBlock * 4, ok);
     conf_d_ = f((size_t) S_all * kDsBlock);
     meta_d_ = (int32_t*) dev((size_t) S_all * 2 * 4, ok);
-    if (ok && cudaMallocHost((void**) &meta_h_, (size_t) S_all * 2 * 4) != cudaSuccess) ok = false;
+    if (ok && hipHostMalloc((void**) &meta_h_, (size_t) S_all * 2 * 4) != hipSuccess) ok = false;
     if (meta_h_) pinned_.push_back(meta_h_);
-    if (ok && cudaMallocHost((void**) &ids_h_, (size_t) S_all * kDsBlock * 4) != cudaSuccess) ok = false;
+    if (ok && hipHostMalloc((void**) &ids_h_, (size_t) S_all * kDsBlock * 4) != hipSuccess) ok = false;
     if (ids_h_) pinned_.push_back(ids_h_);
-    if (ok && cudaMallocHost((void**) &conf_h_, (size_t) S_all * kDsBlock * 4) != cudaSuccess) ok = false;
+    if (ok && hipHostMalloc((void**) &conf_h_, (size_t) S_all * kDsBlock * 4) != hipSuccess) ok = false;
     if (conf_h_) pinned_.push_back(conf_h_);
     if (!ok) {
-        cudaGetLastError();
+        hipGetLastError();
         err = "out of device memory for the batched drafter";
         return false;
     }
@@ -1398,8 +1399,8 @@ model::Result DsparkBatch::draft(DsparkHook* const* hooks, const int32_t* anchor
     if (B == 1) return act[0]->draft_begin(meta_h_[0], act_pos[0], act_n[0], stream);
     const DsparkWeights& w = *w_;
     const DsparkGeometry& d = w.geo;
-    const cudaStream_t st = (cudaStream_t) stream;
-    cudaMemcpyAsync(meta_d_, meta_h_, (size_t) B * 2 * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+    const hipStream_t st = (hipStream_t) stream;
+    hipMemcpyAsync(meta_d_, meta_h_, (size_t) B * 2 * sizeof(int32_t), hipMemcpyHostToDevice, st);
     namespace wg = bk::wgemm;
     const auto mat = [](const void* p, int64_t rows, const float* scale, float* y, int64_t ld_y) {
         return wg::Matrix{(const uint8_t*) p, rows, scale, y, ld_y};
@@ -1497,8 +1498,8 @@ model::Result DsparkBatch::draft(DsparkHook* const* hooks, const int32_t* anchor
                                        w1_row_ + (size_t) b0 * kDsRank, st, h_eff_q_);
             }
         }
-        cudaMemcpyAsync(ids_h_, ids_d_, (size_t) B * kDsBlock * 4, cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(conf_h_, conf_d_, (size_t) B * kDsBlock * 4, cudaMemcpyDeviceToHost, st);
+        hipMemcpyAsync(ids_h_, ids_d_, (size_t) B * kDsBlock * 4, hipMemcpyDeviceToHost, st);
+        hipMemcpyAsync(conf_h_, conf_d_, (size_t) B * kDsBlock * 4, hipMemcpyDeviceToHost, st);
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("inkling2: the drafter: ") + e.what()};
     }
@@ -1516,8 +1517,8 @@ model::Result DsparkBatch::take(int slot, int pending, int32_t* ids, float* conf
     if (df2_) return df2_->take(slot, pending, ids, conf, max_n, n);
     n = 0;
     if (!synced_) {
-        if (cudaStreamSynchronize((cudaStream_t) sync_stream_) != cudaSuccess)
-            return {model::Status::Error, std::string("inkling2: the drafter: ") + cudaGetErrorString(cudaGetLastError())};
+        if (hipStreamSynchronize((hipStream_t) sync_stream_) != hipSuccess)
+            return {model::Status::Error, std::string("inkling2: the drafter: ") + hipGetErrorString(hipGetLastError())};
         synced_ = true;
     }
     n = std::min(pending, max_n);

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // tools/vision/vision.cpp - the image half of the engine's multimodal path.
 //
 // Turns an image into the embeddings the text model reads in place of its <|image_pad|> tokens, with Basalt's own

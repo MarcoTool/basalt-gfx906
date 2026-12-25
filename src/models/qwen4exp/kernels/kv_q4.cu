@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/kv_q4.cu - see include/basalt/models/qwen4exp/kernels/kv_q4.hpp. Q4_0 KV with Walsh-Hadamard rotation
 // (with KV-streaming integration and a deterministic group maximum).
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -6,8 +8,8 @@
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "fwht256.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
@@ -16,9 +18,9 @@ namespace basalt::kernels {
 namespace {
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "kv_q4: %s: %s", what, cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "kv_q4: %s: %s", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -55,15 +57,15 @@ __device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
     float amax = fabsf(x), mval = x;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
-        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
+        const float a = w32_shfl_xor(0xffffffffu, amax, o);
+        const float v = w32_shfl_xor(0xffffffffu, mval, o);
         if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
     }
     const float d = mval / -8.0f;
     const float id = d != 0.0f ? 1.0f / d : 0.0f;
     int q = __float2int_rz(x * id + 8.5f);
     const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
-    const uint8_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    const uint8_t qhi = w32_shfl_down(0xffffffffu, qc, 16);
     byte = (uint8_t) (qc | (qhi << 4));
     (void) lane;
     return f16_from_f32(d);
@@ -76,9 +78,9 @@ __device__ __forceinline__ uint16_t fp4_group(float x, int lane, uint8_t& byte) 
     const uint32_t sc_byte = kv4_group_scale(amax);
     const float s = kv4_e4m3_value(sc_byte);
     const uint32_t qc = kv4_group_code(x, s);
-    const uint32_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    const uint32_t qhi = w32_shfl_down(0xffffffffu, qc, 16);
     byte = (uint8_t) (qc | (qhi << 4));
-    const uint32_t d1 = __shfl_down_sync(0xffffffffu, sc_byte, 16);
+    const uint32_t d1 = w32_shfl_down(0xffffffffu, sc_byte, 16);
     (void) lane;
     return (uint16_t) (sc_byte | (d1 << 8));
 }
@@ -195,7 +197,7 @@ void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
     if (n_rows <= 0) return;
     const int rows_per_block = 4;
     const int64_t num_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
-    fwht256_kernel<<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+    fwht256_kernel<<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (hipStream_t) stream>>>(
         src, dst, n_rows, 1.0f / 16.0f);
     check("fwht256 launch");
 }
@@ -207,10 +209,10 @@ void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, 
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), 2);
     const KvHostPools h = host ? *host : KvHostPools{};
     if (fp4)
-        kv_append_q4_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
+        kv_append_q4_kernel<true><<<grid, 32, 0, (hipStream_t) stream>>>(
             k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h);
     else
-        kv_append_q4_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
+        kv_append_q4_kernel<false><<<grid, 32, 0, (hipStream_t) stream>>>(
             k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h);
     check("kv_append_q4 launch");
 }
@@ -221,7 +223,7 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
     if (T <= 0) return;
     need_256(s, "kv_append_q4");
     const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0));
-    cudaStream_t cs = (cudaStream_t) stream;
+    hipStream_t cs = (hipStream_t) stream;
     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
     for (int is_v = 0; is_v < 2; ++is_v) {
         if (fp4)
@@ -243,11 +245,11 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
     const int rows_per_block = 4;
     const unsigned num_blocks = (unsigned) ((total_blocks + rows_per_block - 1) / rows_per_block);
     if (fp4)
-        kv_gather_q4_kernel<true><<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+        kv_gather_q4_kernel<true><<<dim3(num_blocks), dim3(32, rows_per_block), 0, (hipStream_t) stream>>>(
             k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
             v_scratch);
     else
-        kv_gather_q4_kernel<false><<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+        kv_gather_q4_kernel<false><<<dim3(num_blocks), dim3(32, rows_per_block), 0, (hipStream_t) stream>>>(
             k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
             v_scratch);
     check("kv_gather_q4 launch");

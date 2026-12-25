@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/core/prompt_stage.cpp - see include/basalt/core/prompt_stage.hpp.
 #include "basalt/core/prompt_stage.hpp"
 

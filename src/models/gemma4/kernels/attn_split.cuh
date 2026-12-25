@@ -5,7 +5,7 @@
 
 #include "basalt/models/gemma4/kernels.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 
@@ -39,6 +39,6 @@ __device__ __forceinline__ Split split_of(int pos, int window) {
 }
 
 // The chunks of every row (`a.max_keys` bounds the grid) into a.scratch, on the tensor cores (attn_mma.cu).
-void attn_chunks(const Attn& a, int rows, cudaStream_t st);
+void attn_chunks(const Attn& a, int rows, hipStream_t st);
 
 }  // namespace basalt::models::gemma4

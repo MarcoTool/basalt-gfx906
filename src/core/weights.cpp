@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
 #include "basalt/core/weights.hpp"
 #include "basalt/core/loader.hpp"
@@ -6,7 +7,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -270,7 +271,7 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
     report_ = LoadReport{};
 
     int load_dev = 0;
-    if (cudaGetDevice(&load_dev) != cudaSuccess) load_dev = 0;
+    if (hipGetDevice(&load_dev) != hipSuccess) load_dev = 0;
     const double t_read0 = now_ms();
     for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
         const IndexRow& r = rows[row_i];
@@ -465,7 +466,7 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
     if (!loader.run(plan, err)) return false;
 
     report_.read_ms = now_ms() - t_read0;
-    if (cudaDeviceSynchronize() != cudaSuccess) { err = "cudaDeviceSynchronize after the load failed"; return false; }
+    if (hipDeviceSynchronize() != hipSuccess) { err = "hipDeviceSynchronize after the load failed"; return false; }
     return true;
 }
 

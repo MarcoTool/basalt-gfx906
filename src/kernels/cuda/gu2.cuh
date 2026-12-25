@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/gu2.cuh - DEC_GU2=1: the grouped gate/up rows of the grid formats (IQ1_S, IQ2_XXS, IQ2_XS,
 // IQ2_S, IQ3_XXS, IQ3_S), Q2_0 and IQ4_XS with n_embd 2560 or 5120, two rows a warp.  Included by iq_kernels.cu (its
 // Split / Fmt / grid helpers).
@@ -32,9 +34,9 @@ __device__ __forceinline__ void int2_at(const uint8_t* p, uint32_t& v0, uint32_t
 
 // each byte's top bit over the whole byte (__byte_perm takes 3-bit selectors only)
 __device__ __forceinline__ uint32_t prmt_sign(uint32_t x) {
-    uint32_t r;
-    asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(r) : "r"(x));
-    return r;
+    // HIP port: prmt.b32 selector 0xba98 replicates each byte's sign bit over the byte (HIP __byte_perm has no such mode)
+    return ((x >> 7) & 0x01010101u) * 0xffu;
+
 }
 // sign byte s (bit j: value j negative): byte j of m0 all ones for bits 0..3, of m1 for bits 4..7
 __device__ __forceinline__ void masks(uint32_t s, uint32_t& m0, uint32_t& m1) {
@@ -316,7 +318,9 @@ __device__ __forceinline__ const uint32_t* table_grid() {
 
 // rows r0, r0 + 1 (gate or up rows r of `dst`; row A at rowA, row B row_bytes after it) for the n <= NC entries
 // from e: entry e + c's activation is xq + ent_tok[e + c] * KC (KC calls a row, one q8_1 block each: 80 or 160)
-template<int TY, int NC, int KC>
+// U: weight calls a lane loads ahead (0: the whole row, upstream). HIP port: the 5120-value rows unrolled whole need
+// ~250 VGPRs on gfx906 (one wave a SIMD); U = 1 keeps one call's weights live. Every U sums in the same order.
+template<int TY, int NC, int KC, int U = 0>
 __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r, int e, int n,
                                       const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
                                       float* __restrict__ dst, int n_ff, const uint32_t* grid, int lane) {
@@ -329,8 +333,13 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
 #pragma unroll
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
     static_assert(KC == 80 || KC == 160, "a row is 2560 or 5120 values");
+    constexpr int kU = U > 0 ? U : KC / 32;
+#pragma unroll 1
+    for (int i0 = 0; i0 < KC / 32; i0 += kU) {
 #pragma unroll
-    for (int it = 0; it < KC / 32; ++it) {
+    for (int j = 0; j < kU; ++j) {
+        const int it = i0 + j;
+        if (KC / 32 % kU != 0 && it >= KC / 32) break;
         const int k = lane + 32 * it;
         const typename F::W wa = F::load(rowA, k, grid);
         const typename F::W wb = F::load(rowB, k, grid);
@@ -345,6 +354,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
             }
         }
     }
+    }
     if constexpr (KC % 32 != 0) {
         const int k2 = KC - 16 + (lane & 15);
         const typename F::W w2 = F::load(lane < 16 ? rowA : rowB, k2, grid);
@@ -353,7 +363,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
             if (c < n) {
                 float d, f;
                 F::apply(w2, xc[c] + k2, d, f);
-                const float dB = __shfl_down_sync(0xffffffffu, d, 16), fB = __shfl_down_sync(0xffffffffu, f, 16);
+                const float dB = w32_shfl_down(0xffffffffu, d, 16), fB = w32_shfl_down(0xffffffffu, f, 16);
                 if (lane < 16) {
                     sA[c] = __fmaf_rn(d, f, sA[c]);
                     sB[c] = __fmaf_rn(dB, fB, sB[c]);
@@ -373,7 +383,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
 }
 
 // gate/up rows row, row + 1 (0 .. 2 n_ff: both gate or both up rows) of the expert at `blob`, entries [e0, e1)
-template<int TY, int KC = 80>
+template<int TY, int KC = 80, int U = 0>
 __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e1, const int32_t* __restrict__ ent_tok,
                                      const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
                                      float* __restrict__ gate, float* __restrict__ up, const uint32_t* grid, int lane) {
@@ -385,36 +395,36 @@ __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e
     for (int e = e0; e < e1;) {
         const int n = e1 - e;
         if (n == 1) {
-            rows2<TY, 1, KC>(wr, rb, r, e, 1, ent_tok, xq, dst, n_ff, grid, lane);
+            rows2<TY, 1, KC, U>(wr, rb, r, e, 1, ent_tok, xq, dst, n_ff, grid, lane);
             e += 1;
         } else if (n == 2) {
-            rows2<TY, 2, KC>(wr, rb, r, e, 2, ent_tok, xq, dst, n_ff, grid, lane);
+            rows2<TY, 2, KC, U>(wr, rb, r, e, 2, ent_tok, xq, dst, n_ff, grid, lane);
             e += 2;
         } else if (n == 3) {
-            rows2<TY, 3, KC>(wr, rb, r, e, 3, ent_tok, xq, dst, n_ff, grid, lane);
+            rows2<TY, 3, KC, U>(wr, rb, r, e, 3, ent_tok, xq, dst, n_ff, grid, lane);
             e += 3;
         } else {
             // 5120-value rows three entries at a time: the decode then fits kGu2MinBlocks' registers
             constexpr int kNC = KC == 160 ? 3 : 6;
             const int m = min(n, kNC);
-            rows2<TY, kNC, KC>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane);
+            rows2<TY, kNC, KC, U>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane);
             e += m;
         }
     }
 }
 
 // pair() for a layer with gate rows of TG and up rows of TU: the up rows read TU's grid from the device table
-template<int TG, int TU, int KC = 80>
+template<int TG, int TU, int KC = 80, int U = 0>
 __device__ __forceinline__ void pair_gu(const uint8_t* blob, int row, int e0, int e1, const int32_t* __restrict__ ent_tok,
                                         const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
                                         float* __restrict__ gate, float* __restrict__ up, const uint32_t* grid, int lane) {
     if constexpr (TG != TU) {
         if (row >= L.n_ff) {
-            pair<TU, KC>(blob, row, e0, e1, ent_tok, xq, L, gate, up, table_grid<TU>(), lane);
+            pair<TU, KC, U>(blob, row, e0, e1, ent_tok, xq, L, gate, up, table_grid<TU>(), lane);
             return;
         }
     }
-    pair<TG, KC>(blob, row, e0, e1, ent_tok, xq, L, gate, up, grid, lane);
+    pair<TG, KC, U>(blob, row, e0, e1, ent_tok, xq, L, gate, up, grid, lane);
 }
 
 }  // namespace gu2
@@ -425,11 +435,17 @@ template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
 constexpr int GU2_ROWS = 16;   // rows per block: two a warp
 // three blocks an SM at 5120-value rows, where a format's decode fits the 80 registers that leaves (IQ2_S's and
 // IQ3_S's would spill); the 2560-value rows as they were
+#if defined(BASALT_HIP)
+// HIP port: on gfx906 the 5120-value decode needs ~120 VGPRs; three blocks a CU capped it at 84 and the compiler spilled
+// 236-308 VGPRs to scratch in every grid format (IQ1_S/IQ2_XXS gate/up of each decode step ran at ~40 GB/s)
+template<int TG, int KC> inline constexpr int kGu2MinBlocks = 1;
+#else
 template<int TG, int KC> inline constexpr int kGu2MinBlocks = KC == 160 && TG != 21 && TG != 22 ? 3 : 1;
+#endif
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
-template<int TG, int TU = TG, int KC = 80>
-__global__ void __launch_bounds__(256, kGu2MinBlocks<TG, KC>)
+template<int TG, int TU = TG, int KC = 80, int U = 0>
+__global__ void __launch_bounds__(256, (U ? 2 : kGu2MinBlocks<TG, KC>))
 native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
                   const int32_t* __restrict__ grp_start,
                   const int32_t* __restrict__ n_groups,
@@ -447,7 +463,7 @@ native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
     const int row = blockIdx.x * GU2_ROWS + 2 * warp;          // rows row, row + 1: both gate or both up
     if (row >= 2 * L.n_ff) return;
     for (int g = blockIdx.y; g < ng; g += gridDim.y)
-        gu2::pair_gu<TG, TU, KC>((const uint8_t*) grp_ptr[g], row, grp_start[g], grp_start[g + 1], ent_tok, xq, L, gate,
+        gu2::pair_gu<TG, TU, KC, U>((const uint8_t*) grp_ptr[g], row, grp_start[g], grp_start[g + 1], ent_tok, xq, L, gate,
                                  up, s_grid, lane);
 }
 
@@ -469,7 +485,7 @@ __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc =
 __device__ __forceinline__ void pdl_trigger() { pdl_launch_dependents(); }   // a no-op on a build below sm_90
 
 __device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid) {
-    for (int o = tid * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+    for (int o = tid * 128; o < bytes; o += 256 * 128) (void) p; /* HIP port: prefetch.global.L2 dropped (no-op on gfx906) */
 }
 
 // swiglu_q8_1_entries_kernel's body after the wait
@@ -490,21 +506,12 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const floa
 }
 
 template<typename... KArgs, typename... Args>
-void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cudaStream_t s, Args... args) {
-    cudaLaunchAttribute at[1];
-    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    at[0].val.programmaticStreamSerializationAllowed = 1;
-    cudaLaunchConfig_t cfg{};
-    cfg.gridDim = grid;
-    cfg.blockDim = dim3(256);
-    cfg.dynamicSmemBytes = smem;
-    cfg.stream = s;
-    cfg.attrs = at;
-    cfg.numAttrs = 1;
-    (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
+void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, hipStream_t s, Args... args) {
+    // HIP port: no programmatic dependent launch on ROCm; a plain launch keeps stream order (same results)
+    kernel<<<grid, dim3(256), smem, s>>>(args...);
 }
 
 template<typename... KArgs, typename... Args>
-void launch_dependent(void (*kernel)(KArgs...), dim3 grid, cudaStream_t s, Args... args) {
+void launch_dependent(void (*kernel)(KArgs...), dim3 grid, hipStream_t s, Args... args) {
     launch_dependent_smem(kernel, grid, 0, s, args...);
 }

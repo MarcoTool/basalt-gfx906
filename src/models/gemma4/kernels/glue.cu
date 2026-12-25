@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/gemma4/kernels/glue.cu - the glue between the products (basalt/models/gemma4/kernels.hpp): a block per row,
 // its sums in a fixed order, so a row's bits do not depend on the rows beside it.
 #include "basalt/models/gemma4/kernels.hpp"
@@ -7,7 +9,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <stdexcept>
 #include <string>
@@ -21,8 +23,8 @@ constexpr int kThreads = 256;
 constexpr int kEndThreads = 1024;   // ffn_end: one block per row reads its k experts' rows, so the block is wide
 
 void check(const char* what) {
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("gemma4 ") + what + ": " + cudaGetErrorString(e));
+    if (const hipError_t e = hipGetLastError(); e != hipSuccess)
+        throw std::runtime_error(std::string("gemma4 ") + what + ": " + hipGetErrorString(e));
 }
 
 // The block's sum of v (every thread gets it), in a fixed order.
@@ -31,7 +33,7 @@ __device__ float block_sum(float v) {
     __shared__ float part[T / 32];
     __shared__ float total;
 #pragma unroll
-    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o; o >>= 1) v += w32_shfl_xor(0xffffffffu, v, o);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -228,13 +230,13 @@ __global__ void __launch_bounds__(kMergeThreads) moe_merge_kernel(const int32_t*
 
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float scale, float* out, void* stream) {
     if (rows <= 0) return;
-    bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, table, tokens, width, scale, out);
+    bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (hipStream_t) stream, table, tokens, width, scale, out);
     check("embed_rows");
 }
 
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    bk::launch_pdl(add_norm_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, y, w, eps, width);
+    bk::launch_pdl(add_norm_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (hipStream_t) stream, x, y, w, eps, width);
     check("add_norm");
 }
 
@@ -242,7 +244,7 @@ void moe_inputs(const float* x, const float* w, float eps, int rows, int width, 
     if (rows <= 0) return;
     if (width % 32) throw std::invalid_argument("gemma4 moe_inputs: a width not a multiple of 32");
     const int slices = (width / 32 + kThreads / 32 - 1) / (kThreads / 32);
-    bk::launch_pdl(moe_inputs_kernel, dim3((unsigned) slices, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, w, eps,
+    bk::launch_pdl(moe_inputs_kernel, dim3((unsigned) slices, (unsigned) rows), dim3(kThreads), 0, (hipStream_t) stream, x, w, eps,
                    width, xr, (bk::Q81Fm*) xq);
     check("moe_inputs");
 }
@@ -250,28 +252,28 @@ void moe_inputs(const float* x, const float* w, float eps, int rows, int width, 
 void gelu_pack(const float* g, const float* u, int rows, int n, int64_t ld_gu, int64_t ld, void* act, void* stream) {
     if (rows <= 0) return;
     bk::launch_pdl(gelu_pack_kernel, dim3((unsigned) ((ld + kThreads - 1) / kThreads), (unsigned) rows), dim3(kThreads), 0,
-                   (cudaStream_t) stream, g, u, n, ld_gu, ld, (uint16_t*) act);
+                   (hipStream_t) stream, g, u, n, ld_gu, ld, (uint16_t*) act);
     check("gelu_pack");
 }
 
 void gelu_mul(const float* g, const float* u, int rows, int n, int64_t ld_gu, int64_t ld, float* out, void* stream) {
     if (rows <= 0) return;
     bk::launch_pdl(gelu_mul_kernel, dim3((unsigned) ((ld + kThreads - 1) / kThreads), (unsigned) rows), dim3(kThreads), 0,
-                   (cudaStream_t) stream, g, u, n, ld_gu, ld, out);
+                   (hipStream_t) stream, g, u, n, ld_gu, ld, out);
     check("gelu_mul");
 }
 
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     if (rows <= 0) return;
     const size_t smem = (size_t) 2 * width * sizeof(float);
-    cudaFuncSetAttribute(ffn_end_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-    bk::launch_pdl(ffn_end_kernel, dim3((unsigned) rows), dim3(kEndThreads), smem, (cudaStream_t) stream, f, width);
+    hipFuncSetAttribute(reinterpret_cast<const void*>(ffn_end_kernel), hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    bk::launch_pdl(ffn_end_kernel, dim3((unsigned) rows), dim3(kEndThreads), smem, (hipStream_t) stream, f, width);
     check("ffn_end");
 }
 
 void softcap(float* x, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
-    bk::launch_pdl(softcap_kernel, dim3(1024), dim3(256), 0, (cudaStream_t) stream, x, n, cap);
+    bk::launch_pdl(softcap_kernel, dim3(1024), dim3(256), 0, (hipStream_t) stream, x, n, cap);
     check("softcap");
 }
 
@@ -280,7 +282,7 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
     if (rows <= 0) return;
     if (rows > kRows || rows * k > kMoePairs || layer < 0 || layer > 0xff)
         throw std::invalid_argument("gemma4 moe_ring: rows, pairs or layer");
-    bk::launch_pdl(moe_ring_kernel, dim3(1), dim3(kRingThreads), 0, (cudaStream_t) stream, ids, rows, k, tab, xr, w, width, layer,
+    bk::launch_pdl(moe_ring_kernel, dim3(1), dim3(kRingThreads), 0, (hipStream_t) stream, ids, rows, k, tab, xr, w, width, layer,
                    x_m, ids_m, bell, seq);
     check("moe_ring");
 }
@@ -289,7 +291,7 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
                MoeBell* bell, const uint32_t* seq, void* stream) {
     if (rows <= 0) return;
     if (rows * k > kMoePairs) throw std::invalid_argument("gemma4 moe_merge: pairs");
-    bk::launch_pdl(moe_merge_kernel, dim3((unsigned) (rows * k)), dim3(kMergeThreads), 0, (cudaStream_t) stream, ids, tab, host_rows,
+    bk::launch_pdl(moe_merge_kernel, dim3((unsigned) (rows * k)), dim3(kMergeThreads), 0, (hipStream_t) stream, ids, tab, host_rows,
                    out, width, bell, seq);
     check("moe_merge");
 }

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // Grouped output parity: attn_out's wo_a stage as one launch against one native single-column MMVQ launch per
 // (token, group) (bitwise, with an output hash) and against a double-precision CPU reference on dequantised weights.
 // Also the token's independence of the call's width. Prints a microbench line.
@@ -7,7 +8,7 @@
 #include "attn_out_grouped.hpp"
 #include "test_util.hpp"
 
-#include <cuda_fp16.h>
+#include <hip/hip_fp16.h>
 
 using namespace basalt::models::deepseek41;
 using dstest::Dev;
@@ -30,7 +31,7 @@ uint64_t fnv(const std::vector<float>& v) {
     return h;
 }
 
-cudaStream_t g_stream;
+hipStream_t g_stream;
 
 int run(int type, int T, bool bench, dstest::Verdict& v) {
     const size_t bsz = type == 14 ? 210 : type == 13 ? 176 : 34;
@@ -59,7 +60,7 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
         for (int gi = 0; gi < kAttnGroups; ++gi)
             K::native_mmvq(type, (const char*) dw.p + (size_t) gi * group_w, (const char*) xq.p + (size_t) (t * kAttnGroups + gi) * col_q8,
                            oa_ref.p + (size_t) t * kAttnGroups * kAttnOutRank + (size_t) gi * kAttnOutRank, kAttnGroupIn, kAttnOutRank, 1, g_stream);
-    dstest::check(cudaStreamSynchronize(g_stream), "sync");
+    dstest::check(hipStreamSynchronize(g_stream), "sync");
     const auto got = oa_new.down(), ref = oa_ref.down();
     const bool same = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
     std::printf("type %d T=%d: bitwise vs native mmvq %s, hash %016llx\n", type, T, same ? "yes" : "NO", (unsigned long long) fnv(got));
@@ -111,7 +112,7 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
 }  // namespace
 
 int main() {
-    dstest::check(cudaStreamCreate(&g_stream), "stream");
+    dstest::check(hipStreamCreate(&g_stream), "stream");
     dstest::Verdict v;
     for (int type : {14, 13, 8})
         for (int T : {1, 2, 3, 4, 8}) run(type, T, true, v);

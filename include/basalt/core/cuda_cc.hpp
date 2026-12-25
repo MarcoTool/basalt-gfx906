@@ -13,6 +13,16 @@
 
 namespace basalt::core {
 
+#if defined(BASALT_HIP)
+// HIP port: the build targets gfx906 (MI50), which HIP reports as compute capability 9.0. The authoritative check is the
+// gcnArchName test in core/device.cu (device_info); this one is the 9.0 pre-filter the card-selection code uses.
+inline constexpr int kCudaCC = 90;
+inline constexpr int kCudaCCMajor = 9;
+inline constexpr int kCudaCCMinor = 0;
+inline constexpr bool cuda_cc_is_ours(int major, int minor) { return major == kCudaCCMajor && minor == kCudaCCMinor; }
+inline std::string cuda_cc_name() { return "gfx906"; }
+inline std::string cuda_cc_dotted() { return "gfx906 (HIP 9.0)"; }
+#else
 inline constexpr int kCudaCC = BASALT_CUDA_CC;          ///< 120 or 121
 inline constexpr int kCudaCCMajor = kCudaCC / 10;
 inline constexpr int kCudaCCMinor = kCudaCC % 10;
@@ -24,5 +34,7 @@ inline constexpr bool cuda_cc_is_ours(int major, int minor) { return major == kC
 inline std::string cuda_cc_name() { return "sm_" + std::to_string(kCudaCC); }
 /// "12.0" / "12.1", for messages.
 inline std::string cuda_cc_dotted() { return std::to_string(kCudaCCMajor) + "." + std::to_string(kCudaCCMinor); }
+
+#endif
 
 }  // namespace basalt::core

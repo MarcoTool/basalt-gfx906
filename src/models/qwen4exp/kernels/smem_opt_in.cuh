@@ -1,8 +1,9 @@
+#include "hip/hip_runtime.h"
 // Helpers for the per-device dynamic shared-memory opt-in of a launch family.  A layer split launches the same
 // kernels from one thread per card, so the lazy per-device state is set under a lock and published with a release
 // store; a failed opt-in is fatal because the launch would otherwise fail later as invalid.
 #pragma once
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -13,7 +14,7 @@ namespace basalt::kernels {
 
 inline int opt_in_device(const char* who) {
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (dev < 0 || dev >= 64) {
         basalt::log::error("basalt", "%s: device %d out of range", who, dev);
         std::abort();
@@ -21,9 +22,9 @@ inline int opt_in_device(const char* who) {
     return dev;
 }
 
-inline void opt_in_check(cudaError_t e, const char* who) {
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: shared-memory opt-in failed: %s", who, cudaGetErrorString(e));
+inline void opt_in_check(hipError_t e, const char* who) {
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "%s: shared-memory opt-in failed: %s", who, hipGetErrorString(e));
         std::abort();
     }
 }

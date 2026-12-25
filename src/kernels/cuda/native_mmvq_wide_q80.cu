@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // Exact wide-column (ncols > 8) Q8_0 MMVQ on int8 tensor cores (mma.sync.aligned.m16n8k32.s8).
 //
 // Each CTA computes 16 output rows x (8 * NTILES) columns (NTILES in {1, 2, 4}).
@@ -123,7 +124,7 @@ native_q80_mma_wide_kernel(const WideQ80Block* __restrict__ w, const WideQ81Bloc
     }
     __syncthreads();
     wide_reduce_epilogue<NTILES, 256>(s_part, y, row0, c0, nc, n_out, std::size_t(n_out));
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP port: the trap, not an empty kernel
     __trap();
 #endif
 }
@@ -136,31 +137,34 @@ std::mutex& q80_wide_mutex() {
 int q80_wide_mma_ready() {
     static std::atomic<int> state[64];   // 0 unknown, -1 unsupported, 1 NTILES=1&2, 2 NTILES=1&2&4
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void) cudaGetLastError();
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void) hipGetLastError();
         return 0;
     }
+#if defined(BASALT_HIP)
+    return 0;   // HIP port: no int8 tensor cores on gfx906; callers take the dp4a kernels
+#endif
     int v = state[dev].load(std::memory_order_acquire);
     if (v == 0) {
         std::lock_guard<std::mutex> lk(q80_wide_mutex());
         v = state[dev].load(std::memory_order_relaxed);
         if (v == 0) {
             int major = 0, sms = 0;
-            cudaFuncAttributes f1{}, f2{}, f4{};
-            const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                            cudaFuncGetAttributes(&f1, native_q80_mma_wide_kernel<1>) == cudaSuccess &&
-                            cudaFuncGetAttributes(&f2, native_q80_mma_wide_kernel<2>) == cudaSuccess &&
-                            cudaFuncGetAttributes(&f4, native_q80_mma_wide_kernel<4>) == cudaSuccess &&
+            hipFuncAttributes f1{}, f2{}, f4{};
+            const bool ok = hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, dev) == hipSuccess &&
+                            hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+                            hipFuncGetAttributes(&f1,reinterpret_cast<const void*>(native_q80_mma_wide_kernel<1>)) == hipSuccess &&
+                            hipFuncGetAttributes(&f2,reinterpret_cast<const void*>(native_q80_mma_wide_kernel<2>)) == hipSuccess &&
+                            hipFuncGetAttributes(&f4,reinterpret_cast<const void*>(native_q80_mma_wide_kernel<4>)) == hipSuccess &&
                             major >= 8 && sms > 0 && f1.ptxVersion >= 80 && f2.ptxVersion >= 80 && f4.ptxVersion >= 80;
             if (!ok) {
-                (void) cudaGetLastError();
+                (void) hipGetLastError();
                 v = -1;
-            } else if (cudaFuncSetAttribute(native_q80_mma_wide_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            int(wide_part_smem_bytes<4>())) == cudaSuccess) {
+            } else if (hipFuncSetAttribute(reinterpret_cast<const void*>(native_q80_mma_wide_kernel<4>), hipFuncAttributeMaxDynamicSharedMemorySize,
+                                            int(wide_part_smem_bytes<4>())) == hipSuccess) {
                 v = 2;
             } else {
-                (void) cudaGetLastError();
+                (void) hipGetLastError();
                 v = 1;
             }
             state[dev].store(v, std::memory_order_release);
@@ -178,9 +182,10 @@ bool launch_q80_wide(const void* weights, const void* x_q8_1, float* y,
     const int sms = wide_device_sms();
     const int cap = sms > 0 ? q80_wide_mma_ready() : 0;
     if (cap == 0) return false;
+    BASALT_GFX906_STUB("native_q80_mma_wide_kernel (int8 mma.sync)");   // HIP port M0 (unreachable: cap is 0 on HIP)
     const auto* w = static_cast<const WideQ80Block*>(weights);
     const auto* x = static_cast<const WideQ81Block*>(x_q8_1);
-    const auto s = static_cast<cudaStream_t>(stream);
+    const auto s = static_cast<hipStream_t>(stream);
     const unsigned gx = unsigned((n_out + 15) / 16);
     const unsigned gy32 = unsigned((ncols + 31) / 32);
     const unsigned gy16 = unsigned((ncols + 15) / 16);

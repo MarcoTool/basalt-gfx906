@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/pk_moe.cu - see include/basalt/models/qwen4exp/kernels/pk_moe.hpp.  On dec_moe.cuh's device code: it runs that
 // file's gate/up items (gu2::pair), SwiGLU (dm_swiglu_q8) and down items (dm_down_item).
 #include "dec_moe_prelude.cuh"
@@ -224,12 +225,12 @@ template<int TG, int TD>
 int pk_moe_blocks() {
     static int b[64] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { hipGetLastError(); return 0; }
     if (b[dev] == 0) {
         int sms = 0, per = 0;
-        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, pk_moe_kernel<TG, TD>, 256, 0) != cudaSuccess) {
-            cudaGetLastError();
+        if (hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, pk_moe_kernel<TG, TD>, 256, 0) != hipSuccess) {
+            hipGetLastError();
             return 0;
         }
         b[dev] = std::max(1, (sms - sms / 8) * per);
@@ -266,7 +267,7 @@ void pk_moe_experts(const NativeExpertLayout& L, const PkMoeArgs& a, void* scrat
         std::exit(1);
     }
     const int items = (int) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS) * n;
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     bool done = false;
     switch (L.gu_type * 100 + L.d_type) {
 #define PK_GO(TG, TD) \
@@ -288,7 +289,7 @@ void pk_moe_experts(const NativeExpertLayout& L, const PkMoeArgs& a, void* scrat
 }
 
 void pk_moe_shared_done(unsigned int* sync, void* stream) {
-    pk_shared_done_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(sync);
+    pk_shared_done_kernel<<<1, 1, 0, (hipStream_t) stream>>>(sync);
     check("pk_moe_shared_done");
 }
 

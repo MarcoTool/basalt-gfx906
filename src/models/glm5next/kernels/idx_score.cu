@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/glm5next/kernels/idx_score.cu - see idx_score.hpp: the DSA indexer's pool scores.
 //
 // One block per token-tile; the token's iq and w go to shared memory once. One warp per pool loads the pooled key
@@ -8,7 +10,7 @@
 
 #include "basalt/kernels/mqa_chunk.cuh"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 namespace basalt::models::glm5next {
 namespace {
@@ -18,7 +20,7 @@ constexpr int kThreads = kWarps * 32;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m > 0; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
@@ -65,9 +67,9 @@ idx_score_kernel(const float* __restrict__ iq, const float* __restrict__ w, cons
             mqa::halve_heads<2>(v, lane, 2);
             mqa::halve_heads<1>(v, lane, 1);
             float* hs = heads + warp * 32;
-            __syncwarp();
+            w32_syncwarp();
             hs[lane] = v[0];
-            __syncwarp();
+            w32_syncwarp();
             if (lane == 0)
                 for (int h = 0; h < 32; ++h) {
                     const float acc = hs[h];
@@ -96,7 +98,7 @@ idx_score_kernel(const float* __restrict__ iq, const float* __restrict__ w, cons
 }  // namespace
 
 void idx_score(const float* iq, const float* w, const float* pooled, const int32_t* pos, float* scores, int n_tokens,
-               int n_pool, int n_head, int head_dim, int pool, float w_scale, cudaStream_t stream) {
+               int n_pool, int n_head, int head_dim, int pool, float w_scale, hipStream_t stream) {
     if (n_tokens <= 0 || n_pool <= 0 || n_head <= 0 || head_dim <= 0 || pool <= 0) return;
     // A block fills its token's query once and then scores pools a warp at a time, so a window's blocks each take a run
     // of pools: about kBlocks over the window keep the card full without refilling the query for every four pools.

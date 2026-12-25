@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/kv_stream.cu - see include/basalt/models/qwen4exp/kernels/kv_stream.hpp.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -7,7 +9,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -18,9 +20,9 @@ namespace basalt::kernels {
 namespace {
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "kv_stream: %s: %s", what, cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "kv_stream: %s: %s", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -92,7 +94,7 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     int x = v;
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        const int y = w32_shfl_up(0xffffffffu, x, o);
         if (lane >= o) x += y;
     }
     if (lane == 31) warp_sums[w] = x;
@@ -100,7 +102,7 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     if (w == 0) {
         int t = warp_sums[lane];
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, t, o);
+            const int y = w32_shfl_up(0xffffffffu, t, o);
             if (lane >= o) t += y;
         }
         warp_sums[lane] = t;
@@ -291,7 +293,7 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 }
 
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
-    reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
+    reset_kernel<<<128, 256, 0, (hipStream_t) stream>>>(m);
     check("reset");
 }
 
@@ -311,10 +313,10 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    launch_pdl(resolve_kernel, dim3((unsigned) ((cap + RT - 1) / RT), (unsigned) n_q), dim3(RT), 0, (cudaStream_t) stream,
+    launch_pdl(resolve_kernel, dim3((unsigned) ((cap + RT - 1) / RT), (unsigned) n_q), dim3(RT), 0, (hipStream_t) stream,
                m, ids, steps, (int) cap, (int) s.page_size);
     check("resolve");
-    launch_pdl(copy_kernel, dim3(96), dim3(128), 0, (cudaStream_t) stream, m, runs_of(slots, host, fmt, s));
+    launch_pdl(copy_kernel, dim3(96), dim3(128), 0, (hipStream_t) stream, m, runs_of(slots, host, fmt, s));
     check("copy");
 }
 
@@ -328,14 +330,14 @@ void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32
     }
     // the slots' pool sizes live in the device table: the caller holds every streamed slot to kKvStreamMinSlots
     launch_pdl(resolve_seg_kernel, dim3((unsigned) ((cap + RT - 1) / RT), (unsigned) t.n_seg), dim3(RT), 0,
-               (cudaStream_t) stream, t, ids, steps, (int) cap, (int) s.page_size);
+               (hipStream_t) stream, t, ids, steps, (int) cap, (int) s.page_size);
     check("resolve seg");
-    launch_pdl(copy_seg_kernel, dim3(96, (unsigned) t.n_seg), dim3(128), 0, (cudaStream_t) stream, t, s);
+    launch_pdl(copy_seg_kernel, dim3(96, (unsigned) t.n_seg), dim3(128), 0, (hipStream_t) stream, t, s);
     check("copy seg");
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {
-    ring_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(page_table, n_blocks, n_slots);
+    ring_kernel<<<64, 256, 0, (hipStream_t) stream>>>(page_table, n_blocks, n_slots);
     check("ring table");
 }
 
@@ -345,8 +347,8 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
         for (int a = 0; a < r.n; ++a)
-            if (cudaMemcpyAsync(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a], (size_t) (run * r.len[a]),
-                                cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+            if (hipMemcpyAsync(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a], (size_t) (run * r.len[a]),
+                                hipMemcpyDefault, (hipStream_t) stream) != hipSuccess)
                 check("ring restore");
         b += run;
     }
@@ -358,8 +360,8 @@ void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, i
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
         for (int a = 0; a < r.n; ++a)
-            if (cudaMemcpyAsync((void*) (r.src[a] + b * r.len[a]), r.dst[a] + sl * r.len[a], (size_t) (run * r.len[a]),
-                                cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+            if (hipMemcpyAsync((void*) (r.src[a] + b * r.len[a]), r.dst[a] + sl * r.len[a], (size_t) (run * r.len[a]),
+                                hipMemcpyDefault, (hipStream_t) stream) != hipSuccess)
                 check("ring save");
         b += run;
     }
@@ -370,15 +372,15 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
     for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
-                            (cudaStream_t) stream) != cudaSuccess)
+        if (hipMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), hipMemcpyDefault,
+                            (hipStream_t) stream) != hipSuccess)
             check("stage");
 }
 
 KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
     int32_t c[kKvCtlInts] = {};
     KvStreamCounters r;
-    if (m.ctl == nullptr || basalt::core::device_copy(c, m.ctl, sizeof(c), cudaMemcpyDeviceToHost) != cudaSuccess) return r;
+    if (m.ctl == nullptr || basalt::core::device_copy(c, m.ctl, sizeof(c), hipMemcpyDeviceToHost) != hipSuccess) return r;
     const unsigned long long* u = reinterpret_cast<const unsigned long long*>(c + 4);
     r.misses = u[0];
     r.lookups = u[1];

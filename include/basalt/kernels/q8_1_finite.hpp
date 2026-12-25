@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/q8_1_finite.hpp - the q8_1 activation block's scale and sum, kept finite.
 //
 // A q8_1 block stores its scale d = amax / 127 and the sum of its 32 raw activations as fp16. A sum past 65504 (one
@@ -8,7 +9,7 @@
 // stays NaN (the comparisons are false for it), so DBG_NAN still sees one.
 #pragma once
 
-#include <cuda_fp16.h>
+#include <hip/hip_fp16.h>
 
 namespace basalt::kernels {
 

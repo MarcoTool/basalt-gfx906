@@ -1,3 +1,5 @@
+#include "basalt/core/dprof.hpp"
+#include "hip/hip_runtime.h"
 // src/program/generate/adapter.cpp - models served by their adapter session: the CLI path and the --serve line protocol.
 #include "run.hpp"
 #include "session_model.hpp"
@@ -18,7 +20,7 @@
 #include "basalt/program/options.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/protocol.hpp"
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 #include <chrono>
 #include <cstdio>
 
@@ -253,7 +255,14 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     // --diag-logits: a file's row i is the distribution the pick at token i came from, and a session owes
     // DecodeRequest::logits the logits of one row - the window's last - so a drafted window would leave the file's later
     // slots unwritten and its earlier ones the wrong position. One row per window keeps every row of the dump real.
-    const bool logits_only = g_diag_logits && max_rows > 1;
+    // round 8 (diagnostic): BASALT_DIAG_TEACHER_WINDOWS=1 keeps a teacher run's windows (the expected text as drafts) with
+    // --diag-logits: every row goes through the T > 1 verify path and is written (n_write = T below), so its logits can be
+    // compared with a --spec 0 dump of the same text
+    static const bool teacher_windows = [] {
+        const char* e = std::getenv("BASALT_DIAG_TEACHER_WINDOWS");
+        return e && e[0] == '1';
+    }();
+    const bool logits_only = g_diag_logits && max_rows > 1 && !(teacher && teacher_windows);
     if (logits_only) basalt::log::info("basalt generate", "--diag-logits: no drafting, one row per window");
     const int cap = logits_only ? 1 : max_rows;
     std::vector<int32_t> window((size_t) cap), rows((size_t) cap), drafts((size_t) cap);
@@ -275,6 +284,37 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     }
     if (teacher && !oracle.empty()) next = (int32_t) oracle[0];
     while (!stop && made < max_new) {
+        if (windows == 2) basalt::dprof::reset();   // after the graphs' captures
+        // gfx906 port: BASALT_DPHASES="cfg;cfg;..." cycles runtime switches every BASALT_DPHASE_TOK windows after the
+        // first BASALT_DPHASE_WARM, each phase reported on its own (DPROF [cfg]); the warm-up is reported as [warm]
+        if (const char* ph = std::getenv("BASALT_DPHASES"); ph && basalt::dprof::on()) {
+            static std::vector<std::string> cfgs = [ph] {
+                std::vector<std::string> v;
+                std::string cur;
+                for (const char* p = ph;; ++p) {
+                    if (*p == ';' || !*p) {
+                        if (!cur.empty()) v.push_back(cur);
+                        cur.clear();
+                        if (!*p) break;
+                    } else {
+                        cur += *p;
+                    }
+                }
+                return v;
+            }();
+            static const int every = basalt::dprof::env_int("BASALT_DPHASE_TOK", 32);
+            static const int warm = basalt::dprof::env_int("BASALT_DPHASE_WARM", 32);
+            static std::string cur_label = "warm";
+            const int64_t w = windows - 2;
+            if (!cfgs.empty() && w >= warm && (w - warm) % every == 0) {
+                basalt::dprof::report(cur_label.c_str());
+                basalt::dprof::reset();
+                cur_label = cfgs[(size_t) (((w - warm) / every) % (int64_t) cfgs.size())];
+                basalt::dprof::apply(cur_label.c_str());
+            } else if (!cfgs.empty() && w > warm && (w - warm) % every == 2) {
+                basalt::dprof::reset();   // a phase's first two windows (graph captures after a switch) are not counted
+            }
+        }
         const auto w0 = Clock::now();
         int n_draft = 0;
         if (!oracle.empty()) {
@@ -369,6 +409,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         next = rows[(size_t) a];
     }
     const auto t2 = Clock::now();
+    basalt::dprof::report(std::getenv("BASALT_DPHASES") ? "last" : "all");
     basalt::log::info("basalt generate", "prompt %.0f ms, %lld tokens in %.0f ms",
                  std::chrono::duration<double, std::milli>(t1 - t0).count(), (long long) made,
                  std::chrono::duration<double, std::milli>(t2 - t1).count());

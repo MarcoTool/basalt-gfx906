@@ -1,8 +1,9 @@
+#include "hip/hip_runtime.h"
 // src/models/deepseek41/prefill_ffn.cu - the clamped SwiGLU between the routed experts' two MMQ products.
 #include "models/deepseek41/prefill_ffn.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -69,19 +70,19 @@ __global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, u
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream) {
     if (n_tokens <= 0) return;
-    k_wsum_tokens<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, map, w, n_rows, n, out);
+    k_wsum_tokens<<<dim3((n + 255) / 256, n_tokens), 256, 0, (hipStream_t) stream>>>(rows, map, w, n_rows, n, out);
 }
 
 void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
     const int64_t total = rows * n;
     if (total <= 0) return;
-    k_gather_f32_to_f16<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, tok, dst, total, n);
+    k_gather_f32_to_f16<<<(unsigned) ((total + 255) / 256), 256, 0, (hipStream_t) stream>>>(x, tok, dst, total, n);
 }
 
 void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream) {
     const int64_t n = rows * n_ff;
     if (n <= 0) return;
-    k_swiglu_interleaved_clamped_f16<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gu, h, n, limit);
+    k_swiglu_interleaved_clamped_f16<<<(unsigned) ((n + 255) / 256), 256, 0, (hipStream_t) stream>>>(gu, h, n, limit);
 }
 
 void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, float limit, void* stream,
@@ -90,9 +91,9 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
     if (n <= 0) return;
     const unsigned blocks = (unsigned) ((n + 255) / 256);
     if (tails && tails->n > 0)
-        k_swiglu_split<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(gu, h, n, n_ff, limit, *tails);
+        k_swiglu_split<true><<<blocks, 256, 0, (hipStream_t) stream>>>(gu, h, n, n_ff, limit, *tails);
     else
-        k_swiglu_split<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(gu, h, n, n_ff, limit, ExpertTails{});
+        k_swiglu_split<false><<<blocks, 256, 0, (hipStream_t) stream>>>(gu, h, n, n_ff, limit, ExpertTails{});
 }
 
 }  // namespace basalt::models::deepseek41

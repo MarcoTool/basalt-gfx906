@@ -30,7 +30,7 @@ struct Alloc {
             return p;
         }
         void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) { ok = false; return nullptr; }
+        if (hipMalloc(&p, bytes) != hipSuccess) { ok = false; return nullptr; }
         owned->push_back(p);
         used += bytes;
         return (T*) p;

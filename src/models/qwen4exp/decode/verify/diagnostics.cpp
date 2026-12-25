@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
@@ -80,9 +81,9 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     basalt::platform::store_fence();
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
-    for (cudaStream_t s : {cs_}) {
+    for (hipStream_t s : {cs_}) {
         if (s == nullptr) continue;
-        while (cudaStreamQuery(s) == cudaErrorNotReady) {
+        while (hipStreamQuery(s) == hipErrorNotReady) {
             if (ms_since(t0) > timeout_ms) {
                 gpu_left_running().store(true);
                 return false;
@@ -110,8 +111,8 @@ std::string Verifier::dm_note() const {
         std::string st = "not launched";
         if (d->peer_live) {
             const OnDevice on(d->pdev);
-            const cudaError_t q = cudaStreamQuery(d->ps);
-            st = q == cudaErrorNotReady ? "running" : q == cudaSuccess ? "finished" : cudaGetErrorString(q);
+            const hipError_t q = hipStreamQuery(d->ps);
+            st = q == hipErrorNotReady ? "running" : q == hipSuccess ? "finished" : hipGetErrorString(q);
         }
         s += "; peer card: rung for ring " + std::to_string(w & 0xffffu) + ((w >> 28) & 1u ? " (with entries)" : "") +
              ", finished ring " + std::to_string(done) + ", its kernel " + st;
@@ -136,22 +137,22 @@ std::string Verifier::peer_released() {
     if (d == nullptr || d->pdev < 0 || !d->peer_live) return "";
     const OnDevice on(d->pdev);
     const Clock::time_point t0 = Clock::now();
-    cudaError_t q;
-    while ((q = cudaStreamQuery(d->ps)) == cudaErrorNotReady && ms_since(t0) < 2000)
+    hipError_t q;
+    while ((q = hipStreamQuery(d->ps)) == hipErrorNotReady && ms_since(t0) < 2000)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (q == cudaErrorNotReady) return "; the peer kernel still runs after the release";
+    if (q == hipErrorNotReady) return "; the peer kernel still runs after the release";
     d->peer_live = false;
     for (DecMoe::XPeer& x : d->xp) {
         if (!x.live) continue;
         const OnDevice onx(x.dev);
         const Clock::time_point tx = Clock::now();
-        cudaError_t qx;
-        while ((qx = cudaStreamQuery(x.ps)) == cudaErrorNotReady && ms_since(tx) < 2000)
+        hipError_t qx;
+        while ((qx = hipStreamQuery(x.ps)) == hipErrorNotReady && ms_since(tx) < 2000)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        if (qx == cudaErrorNotReady) return "; a further peer's kernel still runs after the release";
+        if (qx == hipErrorNotReady) return "; a further peer's kernel still runs after the release";
         x.live = false;
     }
-    return q == cudaSuccess ? "; the peer kernel finished once released" : std::string("; the peer kernel: ") + cudaGetErrorString(q);
+    return q == hipSuccess ? "; the peer kernel finished once released" : std::string("; the peer kernel: ") + hipGetErrorString(q);
 }
 
 void Verifier::diag(std::FILE* f) const {

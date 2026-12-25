@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // native_ple_postops_body.inc - the code of native_ple_postops.cu, included once per hidden size: PLE_NS names the namespace of the
 // copy and PLE_N the hidden size its constants come from.
 namespace PLE_NS {
@@ -5,7 +7,7 @@ namespace {
 constexpr int N = PLE_N, H = 4, D = N * H, HISTORY = 9;
 static_assert(N % 256 == 0 && N <= 3 * 1024 && N <= 8 * 512, "the row kernels hold a row as up to three 1024-thread slots, the gate as eight 512-thread ones");
 __device__ float warp_sum(float x) {
-    for (int offset = 16; offset; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
+    for (int offset = 16; offset; offset >>= 1) x += w32_shfl_xor(0xffffffffu, x, offset);
     return x;
 }
 __global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) {
@@ -61,7 +63,7 @@ __global__ void conv_residual_kernel(const float* history, const float* normaliz
 // weighted_rms_norm (native_gr_norm.cu) with the gamma row repeating every H rows (one token's H groups)
 __device__ float norm_warp_sum(float value) {
 #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+    for (int offset = 16; offset > 0; offset >>= 1) value += w32_shfl_xor(0xffffffffu, value, offset, 32);
     return value;
 }
 // One row's RMS norm factor (the arithmetic of the weighted_rms_norm of native_gr_norm.cu, gamma repeating every H rows):
@@ -340,8 +342,8 @@ void validate(Span span) {
         throw std::invalid_argument("native PLE postops require nonnull aligned bounded spans");
 }
 void launch_check() {
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(std::string("native PLE postops launch: ") + cudaGetErrorString(error));
+    const auto error = hipGetLastError();
+    if (error != hipSuccess) throw std::runtime_error(std::string("native PLE postops launch: ") + hipGetErrorString(error));
 }
 } // namespace
 
@@ -366,7 +368,7 @@ void native_ple_postops(const float* projected_key, const float* hidden,
     }
     native_gr_rms_norm_weighted(projected_key,w.norm_key,b.key,N,H,NG_RMS_EPS,stream);
     native_gr_rms_norm_weighted(hidden,w.norm_query,b.query,N,H,NG_RMS_EPS,stream);
-    auto st = static_cast<cudaStream_t>(stream);
+    auto st = static_cast<hipStream_t>(stream);
     gate_kernel<<<H,512,0,st>>>(b.key,b.query,b.gate,1.0f / std::sqrt(float(N)));
     broadcast_kernel<<<D/256,256,0,st>>>(value,b.gate,b.gated);
     launch_check();
@@ -379,7 +381,7 @@ void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream
     if (!stream || a.T <= 0 || !a.R || !a.block_out || !a.inject || !a.key || !a.value || !a.history || !a.hist_snap ||
         !a.scratch || !w.norm_key || !w.norm_query || !w.norm_conv || !w.conv1d_f16)
         throw std::invalid_argument("native PLE window: null input or empty window");
-    auto st = static_cast<cudaStream_t>(stream);
+    auto st = static_cast<hipStream_t>(stream);
     PleWinRows r;
     r.R = a.R; r.bo = a.block_out; r.inject = a.inject; r.key = a.key; r.value = a.value;
     r.norm_key = w.norm_key; r.norm_query = w.norm_query; r.norm_conv = w.norm_conv;
@@ -398,7 +400,7 @@ void native_ple_postops_batch(const float* key, float* hidden, const float* valu
                               float* query_norm, float* gate, int T, void* stream) {
     if (!stream || T <= 0 || !key || !hidden || !value || !history || !query_norm || !gate)
         throw std::invalid_argument("native PLE postops batch: null input or empty batch");
-    auto st = static_cast<cudaStream_t>(stream);
+    auto st = static_cast<hipStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
     gate_norm_kernel<<<rows, 1024, 0, st>>>(key, hidden, w.norm_key, w.norm_query, gate, 1.0f / std::sqrt(float(N)));

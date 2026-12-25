@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/dense/internal.hpp - the dense stack's model, session state and forward passes (see basalt/dense/model.hpp).
 #pragma once
 
@@ -7,7 +8,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <functional>
 #include <memory>
@@ -40,7 +41,7 @@ constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES matrices (Linear::type, n
 /// and the chunk holds its next layers while a round's drafts run (model::beside_yield), so decoding never stalls.
 inline int decode_priority() {
     int lo = 0, hi = 0;
-    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    hipDeviceGetStreamPriorityRange(&lo, &hi);
     return lo;
 }
 
@@ -182,8 +183,8 @@ public:
     kernels::KvFar stage;
     // an NVFP4 cache: the int8 copy of one attention layer's cells a prompt chunk reads (prompt_cells)
     kernels::KvInt8 kv8;
-    cudaStream_t stage_side = nullptr;
-    cudaEvent_t stage_free = nullptr, stage_ready = nullptr;
+    hipStream_t stage_side = nullptr;
+    hipEvent_t stage_free = nullptr, stage_ready = nullptr;
     core::SharedKvPool kv_pool;                  // with Options::kv_pool: the bytes every session's cells are backed from
     int sessions_made = 0;                       // with the KV pool only the first session keeps the one-row windows' second
                                                  // GDN buffer (batch windows commit instead), so a slot costs less
@@ -192,10 +193,10 @@ public:
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
     // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run
     // beside it in what it leaves
-    cudaStream_t pre_stream = nullptr;
-    cudaStream_t clear_stream = nullptr;         // new KV pages are cleared here, at the greatest priority, behind nothing
-    cudaEvent_t pre_in = nullptr, pre_out = nullptr;
-    cudaEvent_t pace[2] = {};                    // a paced chunk's last two slices of layers
+    hipStream_t pre_stream = nullptr;
+    hipStream_t clear_stream = nullptr;         // new KV pages are cleared here, at the greatest priority, behind nothing
+    hipEvent_t pre_in = nullptr, pre_out = nullptr;
+    hipEvent_t pace[2] = {};                    // a paced chunk's last two slices of layers
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
@@ -203,15 +204,15 @@ public:
     // forward_batch keeps each card's here itself)
     model::BatchShared batch;
     // a batch window's GDN gates run on gate_side beside the qkv/z product, from gate_fork to gate_join
-    cudaStream_t gate_side = nullptr;
-    cudaEvent_t gate_fork = nullptr, gate_join = nullptr;
+    hipStream_t gate_side = nullptr;
+    hipEvent_t gate_fork = nullptr, gate_join = nullptr;
     // a decode window's shared expert runs on ffn_side beside the router and the routed experts, from ffn_fork to ffn_join
-    cudaStream_t ffn_side = nullptr;
-    cudaEvent_t ffn_fork = nullptr, ffn_join = nullptr;
-    cudaEvent_t ws_done = nullptr;               // orders non-captured multi-stream accesses to shared ws
+    hipStream_t ffn_side = nullptr;
+    hipEvent_t ffn_fork = nullptr, ffn_join = nullptr;
+    hipEvent_t ws_done = nullptr;               // orders non-captured multi-stream accesses to shared ws
     // the GDN commits since the last window (each on its session's side stream, reading the window scratch's GDN rows): the
     // next window waits for them before it writes those rows again (rec_wait), the commits themselves run side by side
-    std::vector<cudaEvent_t> commit_ev;
+    std::vector<hipEvent_t> commit_ev;
     size_t commit_n = 0;
     std::unique_ptr<vision::Mmproj> mmproj;
     std::unique_ptr<vision::CudaEncoder> encoder;
@@ -252,9 +253,9 @@ inline int64_t mtp_vocab(const Model& m) {
 }
 
 struct SessionState {
-    cudaStream_t stream = nullptr;
-    cudaStream_t side = nullptr;                  // the GDN commit, beside the block drafter
-    cudaEvent_t fork = nullptr, join = nullptr;   // the commit's start (after the window) and end
+    hipStream_t stream = nullptr;
+    hipStream_t side = nullptr;                  // the GDN commit, beside the block drafter
+    hipEvent_t fork = nullptr, join = nullptr;   // the commit's start (after the window) and end
     Arena arena;
     float* gdn = nullptr;                        // per GDN layer: state [S][h_v][S], then conv history [C][3]
     // the other state buffer: a one-row window writes its state after the row there (alt_ready), and keeping the row
@@ -277,11 +278,11 @@ struct SessionState {
     float* logits = nullptr;                     // [kWindow][n_vocab]
     int32_t* picks = nullptr;                    // device [kWindow]
     int64_t rope_delta = 0;                      // rope position - cell index for the next text token
-    cudaGraphExec_t wg[2][kWindow + 1] = {};     // the decode window of T rows, captured once per T and state buffer
-    cudaGraphExec_t tree_wg[2][kWindow + 1] = {}; // same for UBTree tree-verify windows
-    cudaGraphExec_t bd_wg[2] = {};               // single-session block_draft graph ([0] linear, [1] UBTree)
-    cudaGraphExec_t bctx_wg[kWindow + 1] = {};   // block_ctx_window graph per row count n
-    cudaGraphExec_t mtp_wg[kWindow] = {};        // the drafter chain's step k (one row), captured on its first run
+    hipGraphExec_t wg[2][kWindow + 1] = {};     // the decode window of T rows, captured once per T and state buffer
+    hipGraphExec_t tree_wg[2][kWindow + 1] = {}; // same for UBTree tree-verify windows
+    hipGraphExec_t bd_wg[2] = {};               // single-session block_draft graph ([0] linear, [1] UBTree)
+    hipGraphExec_t bctx_wg[kWindow + 1] = {};   // block_ctx_window graph per row count n
+    hipGraphExec_t mtp_wg[kWindow] = {};        // the drafter chain's step k (one row), captured on its first run
     // the drafter (null without one): its KV, the last window's normed hidden rows, and the row waiting for the
     // token after it (cell tail_cell, -1 none)
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;
@@ -378,7 +379,7 @@ bool prompt_split_read(Stage& stage, Model& main, SessionState& st, const int32_
                       const std::function<void(int)>& progress, const std::function<bool()>& stop, std::string& err);
 
 /// The commit of the last window's first n rows into the recurrent state.
-void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_only = false);
+void commit_window(Model& m, SessionState& st, int n, hipStream_t s, bool conv_only = false);
 
 /// The block drafter's context from the last window's first n rows (st.dacc) at positions pos.. .
 bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::string& err);
@@ -388,7 +389,7 @@ bool block_draft(Model& m, SessionState& st, int32_t anchor, int64_t pos, int wi
 /// The same pass for S sessions at once (session k's block of widths[k] rows, at least the drafter's block, at most Model::rows
 /// in all), on `stream` (null: the first session's).
 bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchors, const int64_t* pos, const int* widths, int S,
-                       std::string& err, cudaStream_t stream = nullptr);
+                       std::string& err, hipStream_t stream = nullptr);
 
 /// The drafter over n rows of (hidden, next token) pairs at cells c0..c0+n-1: `hid` device rows [n][n_embd] (main's
 /// normed hidden, or the drafter's own output), `tok` device ids of the tokens after them.  Writes its KV; with
@@ -396,11 +397,11 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
 /// into lp_row (row_logprobs layout, device).  n <= kWindow.  `pos3` (optional, [n][3]): explicit M-RoPE positions.  Runs on
 /// `stream` (null: the session's).
 bool mtp_window(Model& m, SessionState& st, const float* hid, const int32_t* tok, int n, int64_t c0, float* out,
-                float* lp_row, std::string& err, const int32_t* pos3 = nullptr, cudaStream_t stream = nullptr);
+                float* lp_row, std::string& err, const int32_t* pos3 = nullptr, hipStream_t stream = nullptr);
 /// Step k of the drafter's chain (mtp_window of one row with `out`): its kernels run as a graph, captured on the step's first
 /// run, whose positions come from the device like a decode window's.
 bool mtp_step(Model& m, SessionState& st, int k, const float* hid, const int32_t* tok, int64_t c0, float* out, float* lp_row,
-              std::string& err, const int32_t* pos3 = nullptr, cudaStream_t stream = nullptr);
+              std::string& err, const int32_t* pos3 = nullptr, hipStream_t stream = nullptr);
 /// One drafter step (mtp_step) for S sessions at once, a row each: row i reads `hid` (device [n_embd]) and the token at `tok`
 /// (device), at cell c0 of its session's drafter cache (`pos3`: its rope position, null: text), and leaves its output row
 /// in `out` and its pick in `lp` (row_logprobs layout). Each row's bits are its mtp_step's: the drafter's products, norms and
@@ -414,7 +415,7 @@ struct MtpRow {
     float* out = nullptr;
     float* lp = nullptr;
 };
-bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string& err);
+bool mtp_batch(Model& m, const MtpRow* rows, int S, hipStream_t s, std::string& err);
 /// The drafter's history of several sessions' kept windows at once (each session's mtp_window calls of its settle): session
 /// i's `n` kept rows of the window at `pos` (its hid rows and win_tok), after its waiting row (`tail`). KV only; each row's
 /// cells the bits its mtp_window writes.
@@ -424,7 +425,7 @@ struct MtpHist {
     int64_t pos = 0;
     bool tail = false;
 };
-bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::string& err);
+bool mtp_history_batch(Model& m, const MtpHist* hs, int S, hipStream_t s, std::string& err);
 /// The drafter's history over a prompt chunk's pairs (n <= kChunk), KV only: hidden rows `hid`, next tokens `tok`
 /// (device ids) or next rows `emb` (device [n][n_embd]).  `pos3` (optional, [n][3]): explicit M-RoPE positions.
 bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok, const float* emb, int n, int64_t c0,

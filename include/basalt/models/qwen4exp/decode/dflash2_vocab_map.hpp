@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp - device id map and context-row upload staging for a block
 // drafter's int8 top-k head (shared by DFlash 2 and DMTP).
 #pragma once
@@ -6,7 +7,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <mutex>
@@ -45,25 +46,25 @@ public:
         if (!dflash2_read_list(vocab, n_vocab, top_k, base, err, tag)) return false;
         n_base_ = (int64_t) base.size();
         n_rows_ = dflash2_listed_rows(n_base_);
-        bool ok = cudaMalloc(&map_, (size_t) n_rows_ * 4) == cudaSuccess;
-        if (ok && cudaHostAlloc((void**) &h_stage_, (size_t) Dflash2CtxRows::kRows * 4, cudaHostAllocDefault) != cudaSuccess) {
+        bool ok = hipMalloc(&map_, (size_t) n_rows_ * 4) == hipSuccess;
+        if (ok && hipHostAlloc((void**) &h_stage_, (size_t) Dflash2CtxRows::kRows * 4, hipHostMallocDefault) != hipSuccess) {
             h_stage_ = nullptr;
             ok = false;
         }
-        if (ok && cudaEventCreateWithFlags(&stage_done_, cudaEventDisableTiming) != cudaSuccess) {
+        if (ok && hipEventCreateWithFlags(&stage_done_, hipEventDisableTiming) != hipSuccess) {
             stage_done_ = nullptr;
             ok = false;
         }
         if (!ok) {
-            (void) cudaGetLastError();
+            (void) hipGetLastError();
             reset();
             err = std::string(tag) + ": out of device memory for the draft vocabulary";
             return false;
         }
         ctx_.reset(n_vocab, base.data(), n_base_);
-        if (cudaMemcpy(map_, base.data(), (size_t) n_base_ * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemset(map_ + n_base_, 0xff, (size_t) (n_rows_ - n_base_) * 4) != cudaSuccess) {   // -1: unused
-            (void) cudaGetLastError();
+        if (hipMemcpy(map_, base.data(), (size_t) n_base_ * 4, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemset(map_ + n_base_, 0xff, (size_t) (n_rows_ - n_base_) * 4) != hipSuccess) {   // -1: unused
+            (void) hipGetLastError();
             reset();
             err = std::string(tag) + ": the draft vocabulary's map did not reach the device";
             return false;
@@ -76,11 +77,11 @@ public:
 
     /// Releases device and host resources; drains any in-flight staging copy first.
     void reset() {
-        if (stage_pending_ && stage_done_ != nullptr) (void) cudaEventSynchronize(stage_done_);
+        if (stage_pending_ && stage_done_ != nullptr) (void) hipEventSynchronize(stage_done_);
         stage_pending_ = false;
-        if (stage_done_ != nullptr) { cudaEventDestroy(stage_done_); stage_done_ = nullptr; }
-        if (h_stage_ != nullptr) { cudaFreeHost(h_stage_); h_stage_ = nullptr; }
-        if (map_ != nullptr) { cudaFree(map_); map_ = nullptr; }
+        if (stage_done_ != nullptr) { hipEventDestroy(stage_done_); stage_done_ = nullptr; }
+        if (h_stage_ != nullptr) { hipHostFree(h_stage_); h_stage_ = nullptr; }
+        if (map_ != nullptr) { hipFree(map_); map_ = nullptr; }
         n_base_ = 0;
         n_rows_ = 0;
     }
@@ -93,9 +94,9 @@ public:
     }
 
     /// Notes `anchors` (n >= 0) and uploads any newly noted context rows into `map_` on `s`, ahead of the draft.
-    bool send(const int32_t* anchors, int n, cudaStream_t s, const char* tag, std::string& err) {
+    bool send(const int32_t* anchors, int n, hipStream_t s, const char* tag, std::string& err) {
         if (stage_pending_) {   // the last upload's copies read the staging until the stream passes its event
-            if (cudaEventSynchronize(stage_done_) != cudaSuccess) {
+            if (hipEventSynchronize(stage_done_) != hipSuccess) {
                 err = std::string(tag) + ": the context rows' upload failed";
                 return false;
             }
@@ -116,12 +117,12 @@ public:
         if (u.spans == 0) return true;
         bool ok = true;
         for (int k = 0; k < u.spans; ++k)
-            ok = ok && cudaMemcpyAsync(map_ + n_base_ + u.first[k], h_stage_ + u.first[k], (size_t) u.n[k] * 4,
-                                       cudaMemcpyHostToDevice, s) == cudaSuccess;
-        if (!ok || cudaEventRecord(stage_done_, s) != cudaSuccess) {
+            ok = ok && hipMemcpyAsync(map_ + n_base_ + u.first[k], h_stage_ + u.first[k], (size_t) u.n[k] * 4,
+                                       hipMemcpyHostToDevice, s) == hipSuccess;
+        if (!ok || hipEventRecord(stage_done_, s) != hipSuccess) {
             // a queued copy may still read the staging: it is free again only once the stream has drained
-            (void) cudaGetLastError();
-            if (cudaStreamSynchronize(s) == cudaSuccess) {
+            (void) hipGetLastError();
+            if (hipStreamSynchronize(s) == hipSuccess) {
                 const std::lock_guard<std::mutex> lock(ctx_mu_);
                 ctx_.released();
             }
@@ -144,7 +145,7 @@ private:
     Dflash2CtxRows ctx_;
     std::mutex ctx_mu_;
     int32_t* h_stage_ = nullptr;
-    cudaEvent_t stage_done_ = nullptr;
+    hipEvent_t stage_done_ = nullptr;
     bool stage_pending_ = false;
 };
 

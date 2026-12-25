@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // qsa_prompt_attn_body.inc - the code of qsa_prompt_attn.cu, included once per shape: Q4_NS names the namespace of the copy and Q4_SHAPE the
 // shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
 namespace Q4_NS {
@@ -84,7 +86,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
     float qm = 0.0f;
     for (int i = t; i < G * HD; i += THREADS) qm = fmaxf(qm, fabsf(q[i]));
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, w32_shfl_xor(0xffffffffu, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
@@ -278,7 +280,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 #pragma unroll
             for (int j = 0; j < PER; ++j) { x[j] = S.s[r][sub * PER + j]; mx = fmaxf(mx, x[j]); }
 #pragma unroll
-            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, w32_shfl_xor(0xffffffffu, mx, o));
             const float m_old = S.mrow[r];
             const float m_new = fmaxf(m_old, mx);
             float sum = 0.0f;
@@ -289,8 +291,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 sum += e;
             }
 #pragma unroll
-            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            __syncwarp();
+            for (int o = 1; o < 8; o <<= 1) sum += w32_shfl_xor(0xffffffffu, sum, o);
+            w32_syncwarp();
             if (sub == 0) {
                 const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
                 S.alpha[r] = a;
@@ -316,7 +318,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 #pragma unroll
             for (int c = lane; c < CH; c += 32) vmax = fmaxf(vmax, fabsf(S.vs[c][vg]));
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+            for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, w32_shfl_xor(0xffffffffu, vmax, o));
             const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f;
             vdown_g[gi] = vmax * (1.0f / 16384.0f);
 #pragma unroll
@@ -517,7 +519,7 @@ __device__ __forceinline__ void decode_v_pair(uint32_t codes, __half2 scales, ui
 // The two E4M3 scale bytes of one raw NVFP4 block (db = the 16-bit pair, low byte = group 2b) as the FP16 pair
 // {s_2b, s_2b + 1}. E4M3 -> FP16 is exact, subnormals included.
 __device__ __forceinline__ __half2 nv4_scale_pair(uint32_t db) {
-    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) db, __NV_E4M3);
+    const __half2_raw hr = __hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) db, __HIP_E4M3);
     return *reinterpret_cast<const __half2*>(&hr);   // the codes convert to their true E2M1 values: the scale stays raw
 }
 
@@ -623,7 +625,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         }
     }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, w32_shfl_xor(0xffffffffu, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
@@ -675,7 +677,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int row = 2 * j + (lane >> 4), c = lane & 15;
-            const long long rr = __shfl_sync(0xffffffffu, r, row);
+            const long long rr = w32_shfl(0xffffffffu, r, row);
             const bool ok = rr >= 0;
             cp_async_zfill<16>(dst + swz16(row, KROW, c), codes + (ok ? (size_t) rr * HD + c * 16 : 0), ok);
         }
@@ -697,7 +699,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         }
 #pragma unroll
         for (int row = 0; row < TILE; ++row) {
-            const long long rr = __shfl_sync(0xffffffffu, r, row);
+            const long long rr = w32_shfl(0xffffffffu, r, row);
             const bool ok = rr >= 0;
             cp_async_zfill<16>(dst + swz16(row, F16_ROW, lane), pool + (ok ? (size_t) rr * HD + lane * 8 : 0), ok);
         }
@@ -717,7 +719,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         for (int k = 0; k < (PIECES + 31) / 32; ++k) {
             const int i = lane + 32 * k;
             const int row = min(i, PIECES - 1) / (NV4_ROWB / 16), pc = i % (NV4_ROWB / 16);
-            const long long rr = __shfl_sync(0xffffffffu, r, row);
+            const long long rr = w32_shfl(0xffffffffu, r, row);
             if (i < PIECES) {
                 const bool ok = rr >= 0;
                 cp_async_zfill<16>(dst + NV4_RAW_OFF + row * NV4_ROWB + pc * 16,
@@ -743,7 +745,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             const uint32_t db = (b & 1) ? (w >> 16) : (w & 0xffffu);   // the two scale bytes
             *reinterpret_cast<__half2*>(dst + NV4_SCALE_OFF + row * 32 + 4 * b) = nv4_scale_pair(db);   // 2b, 2b + 1
         }
-        __syncwarp();
+        w32_syncwarp();
     };
 
     float o[16][2][4];
@@ -808,7 +810,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         const __half* ksc = KIND == KV3_FP16 ? nullptr : reinterpret_cast<const __half*>(k_s + SCOFF);
         const __half* vsc = KIND == KV3_FP16 ? nullptr : reinterpret_cast<const __half*>(v_s + SCOFF);
         cp_async_wait1();   // this tile's K is in (its V may still be coming)
-        __syncwarp();
+        w32_syncwarp();
         if constexpr (KIND == KV3_NVFP4) decode_nvfp4_scales(stg);   // only the raw K tile's scales, now
 
         // q.k: 16 k steps per cell pair; each 64-dim group's partial is scaled by that group's K scale
@@ -893,7 +895,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 for (int i = 0; i < 4; ++i) score[nt][i] += score_odd[nt][i];
         }
         // K is consumed: the next tile's K streams in while the softmax and p.v run
-        __syncwarp();
+        w32_syncwarp();
         if (j + 1 < my_tiles) issue_k(r_a, cell_a);
         cp_async_commit();
 
@@ -911,8 +913,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         }
 #pragma unroll
         for (int x = 1; x < 4; x <<= 1) {
-            bm0 = fmaxf(bm0, __shfl_xor_sync(0xffffffffu, bm0, x));
-            bm1 = fmaxf(bm1, __shfl_xor_sync(0xffffffffu, bm1, x));
+            bm0 = fmaxf(bm0, w32_shfl_xor(0xffffffffu, bm0, x));
+            bm1 = fmaxf(bm1, w32_shfl_xor(0xffffffffu, bm1, x));
         }
         const float nm0 = fmaxf(m0, bm0), nm1 = fmaxf(m1, bm1);
         const float al0 = m0 == -INFINITY ? 0.0f : ex2(m0 - nm0), al1 = m1 == -INFINITY ? 0.0f : ex2(m1 - nm1);
@@ -930,7 +932,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         }
         l0 = fmaf(l0, al0, bl0);
         l1 = fmaf(l1, al1, bl1);
-        if (!__all_sync(0xffffffffu, al0 == 1.0f && al1 == 1.0f)) {
+        if (!w32_all(0xffffffffu, al0 == 1.0f && al1 == 1.0f)) {
 #pragma unroll
             for (int b = 0; b < 16; ++b)
 #pragma unroll
@@ -949,7 +951,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             pa[2] = pack_h2(pr[1][0], pr[1][1]);
             pa[3] = pack_h2(pr[1][2], pr[1][3]);
             cp_async_wait1();   // this tile's V is in (the next K may still be coming)
-            __syncwarp();
+            w32_syncwarp();
             const int v_row = (lane & 7) + (((lane >> 3) & 1) << 3), v_half = lane >> 4;
 #pragma unroll
             for (int c = 0; c < HD / 8; c += 2) {
@@ -966,7 +968,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         // shift is provably 0 there and the vmax scan, `up` and `down` are dead code.
         {
             cp_async_wait1();   // this tile's V is in (the next K may still be coming)
-            __syncwarp();
+            w32_syncwarp();
             if constexpr (KIND == KV3_NVFP4) decode_nvfp4_scales(stg + VOFF);   // only the raw V tile's scales, now
             uint32_t pa[4];
             [[maybe_unused]] __half2 down = __float2half2_rn(1.0f);   // int8 reassigns it below
@@ -980,7 +982,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 const __half2 pair = *reinterpret_cast<const __half2*>(vsc + 2 * lane);
                 vmax = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
 #pragma unroll
-                for (int x = 16; x > 0; x >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, x));
+                for (int x = 16; x > 0; x >>= 1) vmax = fmaxf(vmax, w32_shfl_xor(0xffffffffu, vmax, x));
                 int shift = 0;
                 while (shift < 14 && ldexpf(vmax, -shift) > 256.0f) ++shift;
                 const float up = ldexpf(1.0f, shift);
@@ -1032,7 +1034,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             }
         }
         }
-        __syncwarp();   // V is consumed: the next tile's V streams in while its q.k runs
+        w32_syncwarp();   // V is consumed: the next tile's V streams in while its q.k runs
         if (j + 1 < my_tiles) issue_v(r_a, cell_a);
         cp_async_commit();
         if constexpr (KIND == KV3_FP16) {   // fp16's own cell pipeline
@@ -1051,8 +1053,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     }
 #pragma unroll
     for (int x = 1; x < 4; x <<= 1) {
-        l0 += __shfl_xor_sync(0xffffffffu, l0, x);
-        l1 += __shfl_xor_sync(0xffffffffu, l1, x);
+        l0 += w32_shfl_xor(0xffffffffu, l0, x);
+        l1 += w32_shfl_xor(0xffffffffu, l1, x);
     }
     if (lid == 0) {
         S.lw[warp][gid] = l0;
@@ -1152,17 +1154,17 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
 
 template <int KIND, bool GATE>
 bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* qf, uint16_t* o16) {
+               const QsaShapes& s, float* attn, int64_t n_q, hipStream_t st, const float* qf, uint16_t* o16) {
     if ((reinterpret_cast<uintptr_t>(q) & 15) != 0) return false;   // the kernel reads q in float4s: the caller falls back
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device (a layer split runs this on several)
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     const int bytes = (int) sizeof(Smem3<KIND>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(prompt_attn_warp_kernel<KIND, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess) {
-            cudaGetLastError();
+        if (hipFuncSetAttribute(reinterpret_cast<const void*>(prompt_attn_warp_kernel<KIND, GATE>), hipFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+            hipSuccess) {
+            hipGetLastError();
             return false;
         }
         attr[dev].store(true, std::memory_order_release);
@@ -1175,9 +1177,9 @@ bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
             (int) s.page_size, scale_log2, GATE ? nullptr : attn + q0 * s.n_head * HD, (int) cap,
             GATE ? qf + q0 * s.n_head * 2 * HD : nullptr, GATE ? o16 + q0 * s.n_head * HD : nullptr);
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "qsa_prompt_attn_batch: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "qsa_prompt_attn_batch: %s", hipGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -1185,16 +1187,16 @@ bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 
 template <int KV_MODE>
 bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-            const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+            const QsaShapes& s, float* attn, int64_t n_q, hipStream_t st) {
     static std::atomic<bool> attr[64];   // per device, as above
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     const int bytes = (int) sizeof(Smem<KV_MODE>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess) {
-            cudaGetLastError();
+        if (hipFuncSetAttribute(reinterpret_cast<const void*>(prompt_attn_kernel<KV_MODE>), hipFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+            hipSuccess) {
+            hipGetLastError();
             return false;
         }
         attr[dev].store(true, std::memory_order_release);
@@ -1206,9 +1208,9 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "qsa_prompt_attn_batch: %s", cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "qsa_prompt_attn_batch: %s", hipGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -1222,7 +1224,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (n_q <= 0) return true;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     if (pools.k_q80 != nullptr) {   // K8V5: Q8_0 K blocks + Q5_1 V blocks
         if (pools.v_q51 == nullptr) return false;
         return launch<7>(q, pools, ids, steps, cap, s, attn, n_q, st);
@@ -1251,7 +1253,7 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
     if (n_q <= 0) return true;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     if (pools.k_q80) return false;   // K8V5: no gated kernel for it
     if (pools.k_q4) {   // Q4_0: the caller rotates q and un-rotates the output, so the gate stays outside; NVFP4
                         // takes the gated kernel, which rotates q in its prologue and the output in its epilogue

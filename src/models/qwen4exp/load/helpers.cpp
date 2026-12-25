@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
@@ -33,10 +34,10 @@ void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::
 
 // " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
 std::string vram_free_note() {
-    (void) cudaGetLastError();
+    (void) hipGetLastError();
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != hipSuccess) {
+        (void) hipGetLastError();
         return {};
     }
     char buf[96];
@@ -113,8 +114,8 @@ double link_gbps(bool reproducible, std::string* how) {
     constexpr double kCopyShare = 0.9;   // what a host-to-device copy reaches of the link's line rate
     if (how != nullptr) *how = "the driver's link rate x 0.9, not probed";
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipGetDevice(&dev) != hipSuccess) {
+        hipGetLastError();
         return 0.0;
     }
     return basalt::core::device_rates(dev).link_bytes * kCopyShare / 1e9;

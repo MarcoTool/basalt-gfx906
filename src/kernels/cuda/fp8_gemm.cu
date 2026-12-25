@@ -1,10 +1,11 @@
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/fp8_gemm.cu - see include/basalt/kernels/fp8_gemm.hpp.  NInfer's row-scaled A8 TMA GEMM and its
 // activation quantizer (ninfer src/ops/linear/kernels/fp8/fp8_a8.cu, fp8_a8_tma_mma.cuh; Apache-2.0).
 #include "basalt/log.hpp"
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 
-#include <cuda.h>
+#include <hip/hip_runtime.h>
 
 #include <type_traits>
 
@@ -12,16 +13,16 @@ namespace basalt::kernels {
 namespace fp8_tma {
 
 namespace {
-using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
+using EncodeFn = hipError_t (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 EncodeFn encode_fn() {
     static const EncodeFn f = [] {
         void* fp = nullptr;
-        cudaDriverEntryPointQueryResult q{};
-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
-            q != cudaDriverEntryPointSuccess) {
-            cudaGetLastError();
+        hipDriverEntryPointQueryResult q{};
+        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, hipEnableDefault, &q) != hipSuccess ||
+            q != hipDriverEntryPointSuccess) {
+            hipGetLastError();
             return (EncodeFn) nullptr;
         }
         return reinterpret_cast<EncodeFn>(fp);
@@ -41,7 +42,7 @@ TmaMap fp8_tma_map(const std::uint8_t* pointer, int rows, int k, int block_rows,
     // Copy the represented E4M3 bytes; the row scales remain explicit epilogue operands.
     if (f == nullptr || f(&result, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<std::uint8_t*>(pointer), dimensions,
                           strides, box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_NONE,
-                          CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
+                          CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != hipSuccess) {
         basalt::log::error("basalt", "fp8 gemm: FP8 TMA descriptor for [%d x %d] (box %d x %d) failed", rows, k, block_rows,
                      block_k);
         std::abort();
@@ -97,7 +98,7 @@ __global__ __launch_bounds__(Threads, 2) void fp8_a8_quantize_kernel(const In* _
     const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
     for (int pair = tid; pair < pairs_per_token; pair += Threads) {
         const float2 v = load_pair(input, base + pair);
-        output_pairs[pair] = __nv_cvt_float2_to_fp8x2(make_float2(v.x * inverse, v.y * inverse), __NV_SATFINITE, __NV_E4M3);
+        output_pairs[pair] = __hip_cvt_float2_to_fp8x2(make_float2(v.x * inverse, v.y * inverse), __HIP_SATFINITE, __HIP_E4M3);
     }
     if (tid == 0) scales[token] = scale;
 }
@@ -120,8 +121,8 @@ using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
 using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
 
 template <class Output>
-void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
-    const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
+void gemm(const Fp8A8Gemm& g, Output out, hipStream_t s) {
+    const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __hip_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     if (g.tokens <= 32 || g.rows % 128 != 0)
         launch_fp8_a8_tma_mma<Thin>(p, out, LinearIdentityEpilogue{}, s);
     else if (g.tokens <= 256)
@@ -145,31 +146,31 @@ void check(const Fp8A8Gemm& g) {
 }  // namespace
 
 void fp8_a8_quantize_bf16(const std::uint16_t* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
-    fp8_a8_quantize_kernel<__nv_bfloat16, 256><<<tokens, 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x), k, codes, scales);
-    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+    fp8_a8_quantize_kernel<__hip_bfloat16, 256><<<tokens, 256, 0, (hipStream_t) stream>>>(
+        reinterpret_cast<const __hip_bfloat16*>(x), k, codes, scales);
+    FP8_TMA_CUDA_CHECK(hipGetLastError());
 }
 
 void fp8_a8_quantize_f32(const float* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
-    fp8_a8_quantize_kernel<float, 256><<<tokens, 256, 0, (cudaStream_t) stream>>>(x, k, codes, scales);
-    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+    fp8_a8_quantize_kernel<float, 256><<<tokens, 256, 0, (hipStream_t) stream>>>(x, k, codes, scales);
+    FP8_TMA_CUDA_CHECK(hipGetLastError());
 }
 
 void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
     check(g);
-    gemm(g, LinearBf16Output{reinterpret_cast<__nv_bfloat16*>(y), g.rows}, (cudaStream_t) stream);
+    gemm(g, LinearBf16Output{reinterpret_cast<__hip_bfloat16*>(y), g.rows}, (hipStream_t) stream);
 }
 
 void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
     check(g);
-    gemm(g, LinearF32Output{y, g.rows}, (cudaStream_t) stream);
+    gemm(g, LinearF32Output{y, g.rows}, (hipStream_t) stream);
 }
 
 void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
     check(g);
-    const auto stream = (cudaStream_t) stream_;
-    const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
-    const LinearBf16Output out{reinterpret_cast<__nv_bfloat16*>(y), g.rows / 2};
+    const auto stream = (hipStream_t) stream_;
+    const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __hip_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
+    const LinearBf16Output out{reinterpret_cast<__hip_bfloat16*>(y), g.rows / 2};
     if (g.tokens <= 64) {
         using S = Fp8A8T16R64K128;
         launch_fp8_a8_mma<S>(p, out, SwiGluTokenMajorMmaEpilogue{}, stream, SwiGluTokenMajorMmaRows<S>{});
@@ -191,8 +192,8 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
 
 void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* routed, float* y, void* stream_) {
     check(g);
-    const auto stream = (cudaStream_t) stream_;
-    const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
+    const auto stream = (hipStream_t) stream_;
+    const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __hip_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     const SharedF32Output out{y, beta, routed, g.rows};
     if (g.tokens <= 64) {
         using S = Fp8A8T16R64K128;

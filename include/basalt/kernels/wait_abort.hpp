@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/wait_abort.hpp - the sticky word of the bounded cross-block device waits.
 //
 // A wait that passes its bound (a hand-off that never comes: a block that got no SM, a commit that never ran) writes
@@ -33,7 +34,7 @@ void wait_abort_clear();
 
 }  // namespace basalt::kernels
 
-#if defined(__CUDACC__)
+#if defined(__HIPCC__)
 namespace basalt::kernels {
 
 __device__ __forceinline__ unsigned long long wait_abort_code_of(unsigned who, unsigned kind, unsigned line, unsigned block) {

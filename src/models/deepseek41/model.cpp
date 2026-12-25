@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/deepseek41/model.cpp - loads a DeepSeek-V4.1 pack onto the GPU.
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -25,7 +26,7 @@
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/session.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -119,12 +120,12 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 DsModel::~DsModel() {
     if (head_vproxy_) {
         core::OnDevice here(head_vproxy_dev_);
-        cudaFree(head_vproxy_);
+        hipFree(head_vproxy_);
     }
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);
-        cudaFree(t.ptr);
+        hipFree(t.ptr);
     }
     if (embd_fd_ >= 0) platform::close_fd(embd_fd_);
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
@@ -150,7 +151,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         const int tl = tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         core::OnDevice here(d.device);
-        if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
+        if (hipMalloc(&d.ptr, d.bytes) != hipSuccess) {
             err = "out of device memory loading " + name;
             return false;
         }
@@ -173,11 +174,11 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         const size_t pb = kernels::q6k_vproxy_bytes(g.n_embd, g.n_vocab);
         head_vproxy_dev_ = ow->device;
         core::OnDevice here(head_vproxy_dev_);
-        if (pb > 0 && cudaMalloc(&head_vproxy_, pb) == cudaSuccess) {
+        if (pb > 0 && hipMalloc(&head_vproxy_, pb) == hipSuccess) {
             total += pb;
         } else {
             head_vproxy_ = nullptr;
-            cudaGetLastError();
+            hipGetLastError();
         }
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
@@ -518,7 +519,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     for (const model::GpuCards::Card& card : c.cards) {
         core::OnDevice here(card.device);
         size_t free_b = 0, total_b = 0;
-        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == hipSuccess ? free_b : 0;
         split_room_.push_back(r);
         room_total += r;
     }
@@ -679,7 +680,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     std::string err;
     if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
     path_ = req.paths.front();
-    cudaGetDevice(&device_);
+    hipGetDevice(&device_);
     const Geometry& g = pack_.geo;
     desc_.arch = "deepseek41";
     desc_.n_layers = g.n_layers;
@@ -809,12 +810,12 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         if (ow && ow->type == 14) {
             core::OnDevice here(head_vproxy_dev_);
             kernels::q6k_vproxy_pack(ow->ptr, pack_.geo.n_embd, pack_.geo.n_vocab, head_vproxy_, nullptr);
-            const cudaError_t e = cudaStreamSynchronize(nullptr);
-            if (e != cudaSuccess) {
-                cudaFree(head_vproxy_);
+            const hipError_t e = hipStreamSynchronize(nullptr);
+            if (e != hipSuccess) {
+                hipFree(head_vproxy_);
                 head_vproxy_ = nullptr;
                 basalt::log::warn("basalt deepseek41", "head vproxy pack failed: %s (falling back to exact head)",
-                                  cudaGetErrorString(e));
+                                  hipGetErrorString(e));
             }
         }
     }

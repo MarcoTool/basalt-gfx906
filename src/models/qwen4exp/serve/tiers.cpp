@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/tiers.cpp - tiers operations for the persistent engine.
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -6,10 +7,10 @@
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
-bool sync_event(cudaEvent_t ev, const char* what) {
-    const cudaError_t e = cudaEventSynchronize(ev);
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt serve", "%s: %s", what, cudaGetErrorString(e));
+bool sync_event(hipEvent_t ev, const char* what) {
+    const hipError_t e = hipEventSynchronize(ev);
+    if (e != hipSuccess) {
+        basalt::log::error("basalt serve", "%s: %s", what, hipGetErrorString(e));
         return false;
     }
     return true;
@@ -68,7 +69,7 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
         if (dst == nullptr) continue;
         if (!copy_back(s.layer, slot, dst)) {
             basalt::log::error("basalt serve", "adaptive spare copy failed at layer %d slot %d (%s)",
-                               (int) s.layer, (int) slot, cudaGetErrorString(cudaPeekAtLastError()));
+                               (int) s.layer, (int) slot, hipGetErrorString(hipPeekAtLastError()));
             (void) wait();
             src.spare_return(s.layer, off);
             for (const Home& h : homes) src.spare_return(h.layer, h.off);
@@ -82,7 +83,7 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
     if (!homes.empty()) {
         if (!wait()) {
             basalt::log::error("basalt serve", "adaptive spare wait failed (%s)",
-                               cudaGetErrorString(cudaPeekAtLastError()));
+                               hipGetErrorString(hipPeekAtLastError()));
             for (const Home& h : homes) src.spare_return(h.layer, h.off);
             released.resize(rel0);
             return false;
@@ -151,13 +152,13 @@ void Engine::apply_pending(bool wait, bool exchanges) {
     if (pending.empty()) return;
     if (wait) {
         if (!sync_event(adapt_ev, "adaptive tier sync")) return;
-    } else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
+    } else if (hipEventQuery(adapt_ev) != hipSuccess) return;
     for (auto& st : stages)
         if (st->adapt_live) {
             const basalt::core::OnDevice on(st->dev);
             if (wait) {
                 if (!sync_event(st->adapt_ev, "adaptive stage sync")) return;
-            } else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
+            } else if (hipEventQuery(st->adapt_ev) != hipSuccess) return;
         }
     for (auto& st : stages) st->adapt_live = false;
     if (exchanges) src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
@@ -218,8 +219,8 @@ bool Engine::adapt() {
         const basalt::core::OnDevice on(gs ? gs->dev : -1);
         staged_on.push_back(gs ? gs->dev : -1);
         const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer);
-        if (cudaMemcpyAsync(dst, gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), bytes,
-                            cudaMemcpyDeviceToHost, gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) return false;
+        if (hipMemcpyAsync(dst, gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), bytes,
+                            hipMemcpyDeviceToHost, gs ? gs->adapt_stream : adapt_stream) != hipSuccess) return false;
         if (timing) adapt_out_bytes.fetch_add(bytes, std::memory_order_relaxed);
         return true;
     };
@@ -228,10 +229,10 @@ bool Engine::adapt() {
         for (const auto& st : stages)
             if (std::find(staged_on.begin(), staged_on.end(), st->dev) != staged_on.end()) {
                 const basalt::core::OnDevice on(st->dev);
-                ok = cudaStreamSynchronize(st->adapt_stream) == cudaSuccess && ok;
+                ok = hipStreamSynchronize(st->adapt_stream) == hipSuccess && ok;
             }
         if (std::find(staged_on.begin(), staged_on.end(), -1) != staged_on.end())
-            ok = cudaStreamSynchronize(adapt_stream) == cudaSuccess && ok;
+            ok = hipStreamSynchronize(adapt_stream) == hipSuccess && ok;
         return ok;
     };
     if (!resident_spare_swaps(src, host_res, g.n_expert, swaps, copy_back, wait_copies, pending_spare)) return false;
@@ -245,18 +246,18 @@ bool Engine::adapt() {
         const basalt::core::OnDevice on(gs ? gs->dev : -1);
         const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(s.layer);
         if (slot < 0 || b == nullptr ||
-            cudaMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b, bytes,
-                            cudaMemcpyHostToDevice, gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
+            hipMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b, bytes,
+                            hipMemcpyHostToDevice, gs ? gs->adapt_stream : adapt_stream) != hipSuccess) {
             basalt::log::error("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
-                         (int) s.layer, (int) slot, cudaGetErrorString(cudaGetLastError()));
+                         (int) s.layer, (int) slot, hipGetErrorString(hipGetLastError()));
             if (main_live || !pending.empty()) {
                 const basalt::core::OnDevice on0(0);
-                cudaEventRecord(adapt_ev, adapt_stream);
+                hipEventRecord(adapt_ev, adapt_stream);
             }
             for (auto& st : stages)
                 if (st->adapt_live) {
                     const basalt::core::OnDevice ons(st->dev);
-                    cudaEventRecord(st->adapt_ev, st->adapt_stream);
+                    hipEventRecord(st->adapt_ev, st->adapt_stream);
                 }
             return false;
         }
@@ -268,12 +269,12 @@ bool Engine::adapt() {
         pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
         if (peer.valid() && peer.has(s.layer, s.in)) promoted.push_back({s.layer, s.in, s.out});
     }
-    if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+    if (!swaps.empty()) hipEventRecord(adapt_ev, adapt_stream);
     (void) main_live;
     for (auto& st : stages)
         if (st->adapt_live) {
             const basalt::core::OnDevice on(st->dev);
-            cudaEventRecord(st->adapt_ev, st->adapt_stream);
+            hipEventRecord(st->adapt_ev, st->adapt_stream);
         }
     // the routing counted since the start (each count adds up to 1 / (1 - --adapt-decay) over its decays: the
     // sum is proportional to the routing itself) - only with --expert-profile-save, else `heat` is empty
@@ -353,11 +354,11 @@ bool Engine::xq_round() {
             uint8_t* dst = src.spare_take(s.lout, off);
             if (dst == nullptr) { ++n_noplace; return true; }   // no free place: a later round
             const size_t bytes = (size_t) lay.blob_bytes(s.lout);
-            if (cudaMemcpyAsync(dst, xcache.device_slot(slot), bytes,
-                                cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
+            if (hipMemcpyAsync(dst, xcache.device_slot(slot), bytes,
+                                hipMemcpyDeviceToHost, adapt_stream) != hipSuccess) {
                 basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
-                             (int) s.lout, (int) slot, cudaGetErrorString(cudaGetLastError()));
-                (void) cudaStreamSynchronize(adapt_stream);
+                             (int) s.lout, (int) slot, hipGetErrorString(hipGetLastError()));
+                (void) hipStreamSynchronize(adapt_stream);
                 src.spare_return(s.lout, off);
                 return false;
             }
@@ -370,7 +371,7 @@ bool Engine::xq_round() {
     };
     auto rollback_xq = [&]() {
         if (xq.empty()) return;
-        (void) cudaStreamSynchronize(adapt_stream);
+        (void) hipStreamSynchronize(adapt_stream);
         for (const XSwap& x : xq)
             if (x.xchg) src.spare_return(x.lout, x.off);
         xq.clear();
@@ -409,7 +410,7 @@ bool Engine::xq_round() {
     xq_swapped += (int64_t) xq.size();
     xq_noplace += (int64_t) n_noplace;
     if (!xq.empty()) {
-        cudaEventRecord(adapt_ev, adapt_stream);
+        hipEventRecord(adapt_ev, adapt_stream);
         xq_stage = 1;
     }
     for (float& v : drive.d.usage) v *= fast_decay;
@@ -464,7 +465,7 @@ bool Engine::xq_advance(bool wait) {
             }
             deferred = true;
         }
-        if (p2p) cudaEventRecord(p2p_ev, adapt_stream);
+        if (p2p) hipEventRecord(p2p_ev, adapt_stream);
         const uint32_t* pw = nullptr;   // this round's landed words and number
         // the landed words let a window use a swapped-in expert on the GPU the moment its own copy lands, which
         // rounds differently from the CPU's: off, a swap's experts are used only from the step that lands them
@@ -479,9 +480,9 @@ bool Engine::xq_advance(bool wait) {
             for (const XSwap& x : xq)
                 if (!x.p2p) w[x.layer] = xq_no - 1;
             w[g.n_layers] = xq_no;
-            if (cudaMemcpyAsync(ver.landed_words(), w, (size_t) g.n_layers * 4, cudaMemcpyHostToDevice, adapt_stream) !=
-                cudaSuccess) {
-                basalt::log::error("basalt serve", "the landed words' copy failed: %s", cudaGetErrorString(cudaGetLastError()));
+            if (hipMemcpyAsync(ver.landed_words(), w, (size_t) g.n_layers * 4, hipMemcpyHostToDevice, adapt_stream) !=
+                hipSuccess) {
+                basalt::log::error("basalt serve", "the landed words' copy failed: %s", hipGetErrorString(hipGetLastError()));
                 return false;
             }
             pw = w;
@@ -501,25 +502,25 @@ bool Engine::xq_advance(bool wait) {
                     const XSwap& x = xq[idx];
                     const uint8_t* b = srcp->blob(x.layer, x.in);
                     const size_t bytes = (size_t) lay2.blob_bytes(x.layer);
-                    if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, bytes,
-                                                        cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+                    if (b == nullptr || hipMemcpyAsync(xcache.device_slot(x.slot), b, bytes,
+                                                        hipMemcpyHostToDevice, adapt_stream) != hipSuccess) {
                         xq_copy_ok[idx] = 0;
                         basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
-                                     (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
+                                     (int) x.layer, (int) x.slot, hipGetErrorString(hipGetLastError()));
                     } else if (timing) {
                         copied += bytes;
                     }
                     if (pw != nullptr && (k + 1 == ord.size() || xq[ord[k + 1]].layer != x.layer) &&
-                        cudaMemcpyAsync(ver.landed_words() + x.layer, pw + g.n_layers, 4, cudaMemcpyHostToDevice,
-                                        adapt_stream) != cudaSuccess) {
+                        hipMemcpyAsync(ver.landed_words() + x.layer, pw + g.n_layers, 4, hipMemcpyHostToDevice,
+                                        adapt_stream) != hipSuccess) {
                         xq_word_failed = true;
                         basalt::log::warn("basalt serve", "the landed word's copy failed (layer %d): %s", (int) x.layer,
-                                     cudaGetErrorString(cudaGetLastError()));
+                                     hipGetErrorString(hipGetLastError()));
                     }
                 }
                 if (timing) adapt_in_bytes.fetch_add(copied, std::memory_order_relaxed);
-                cudaEventRecord(adapt_ev, adapt_stream);
-                (void) cudaStreamQuery(adapt_stream);
+                hipEventRecord(adapt_ev, adapt_stream);
+                (void) hipStreamQuery(adapt_stream);
             };
             // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
             // waits for that thread to serve its rings: such a round's copies are queued here, before the window
@@ -528,8 +529,8 @@ bool Engine::xq_advance(bool wait) {
             else
                 copies();
         } else {
-            cudaEventRecord(adapt_ev, adapt_stream);
-            (void) cudaStreamQuery(adapt_stream);
+            hipEventRecord(adapt_ev, adapt_stream);
+            (void) hipStreamQuery(adapt_stream);
         }
         xq_stage = 2;
         return true;
@@ -596,13 +597,13 @@ int Engine::init_tiers() {
     }
     profile_saved_at = Clock::now();
     adapt_stream = nullptr;
-    if (cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
+    if (hipStreamCreateWithFlags(&adapt_stream, hipStreamNonBlocking) != hipSuccess) {
         basalt::log::error("basalt serve", "cannot create the refill stream");
         return 1;
     }
 
     adapt_ev = nullptr;
-    if (cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
+    if (hipEventCreateWithFlags(&adapt_ev, hipEventDisableTiming) != hipSuccess) {
         basalt::log::error("basalt serve", "cannot create the refill event");
         return 1;
     }
@@ -649,13 +650,13 @@ int Engine::init_tiers() {
     xq_words = false;   // the round in flight writes the landed words
     xq_pin = nullptr;
     if (ver.landed_words() != nullptr &&
-        cudaHostAlloc((void**) &xq_pin, (size_t) kXqPinRounds * (size_t) (g.n_layers + 1) * 4, cudaHostAllocPortable) !=
-            cudaSuccess) {
-        cudaGetLastError();
+        hipHostAlloc((void**) &xq_pin, (size_t) kXqPinRounds * (size_t) (g.n_layers + 1) * 4, hipHostMallocPortable) !=
+            hipSuccess) {
+        hipGetLastError();
         xq_pin = nullptr;
     }
     p2p_ev = nullptr;   // the copies out of the peer's slots, which a promotion's reassign refills
-    if (cudaEventCreateWithFlags(&p2p_ev, cudaEventDisableTiming) != cudaSuccess) {
+    if (hipEventCreateWithFlags(&p2p_ev, hipEventDisableTiming) != hipSuccess) {
         basalt::log::error("basalt serve", "cannot create the peer refill event");
         return 1;
     }

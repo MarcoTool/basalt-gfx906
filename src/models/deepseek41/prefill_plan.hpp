@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/deepseek41/prefill_plan.hpp - how big a prompt chunk the free device memory can carry, and when the
 // compressed caches give memory back. Free of CUDA so a CPU test can drive it.
 #pragma once
@@ -6,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -32,6 +34,16 @@ constexpr int kShortPrompt = 2048;                 // a prompt this short takes 
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
+/// kAheadPairs, or BASALT_AHEAD_PAIRS when set (tuning).
+inline int64_t ahead_pairs() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("BASALT_AHEAD_PAIRS");
+        // gfx906 port, round 4: 12000 by default (a 4K chunk 11.33 -> 10.64 s; the second card's 2.7K rows of a 16K prompt
+        // 2.02 -> 1.36 s routed): with the ext arena's VRAM the staged groups fit beside the chunk
+        return e && *e ? std::max<int64_t>(1, std::atoll(e)) : (int64_t) 12000;
+    }();
+    return v;
+}
 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
@@ -95,7 +107,7 @@ struct Fit {
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
     // STQ/EXL3 packs do not run the MMQ read-ahead ring, so they do not allocate ahead_bytes(d).
-    return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+    return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= ahead_pairs() ? ahead_bytes(d) : 0);
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.

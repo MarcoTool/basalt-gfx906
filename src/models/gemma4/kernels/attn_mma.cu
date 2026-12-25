@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/gemma4/kernels/attn_mma.cu - the attention on the fp16 tensor cores, flash style: the prompt attention
 // (basalt/models/gemma4/kernels.hpp) and the decode attention's chunks (attn_split.cuh). The m16n8k16 fragment use (the
 // scores' accumulators reused as the probabilities' A fragments, keys and values through ldmatrix) follows
@@ -17,9 +19,9 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <cmath>
 #include <stdexcept>
@@ -47,8 +49,8 @@ struct MmaArgs {
 };
 
 void check(const char* what) {
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("gemma4 ") + what + ": " + cudaGetErrorString(e));
+    if (const hipError_t e = hipGetLastError(); e != hipSuccess)
+        throw std::runtime_error(std::string("gemma4 ") + what + ": " + hipGetErrorString(e));
 }
 
 constexpr int kKeys = 16;                  // keys a tile
@@ -95,16 +97,16 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     return *reinterpret_cast<const unsigned*>(&h);
 }
 __device__ __forceinline__ float quad_max(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-    return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = fmaxf(v, w32_shfl_xor(0xffffffffu, v, 1));
+    return fmaxf(v, w32_shfl_xor(0xffffffffu, v, 2));
 }
 __device__ __forceinline__ float quad_sum(float v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    return v + __shfl_xor_sync(0xffffffffu, v, 2);
+    v += w32_shfl_xor(0xffffffffu, v, 1);
+    return v + w32_shfl_xor(0xffffffffu, v, 2);
 }
 // value i of a raw cache row (fp16 or E4M3)
 __device__ __forceinline__ float raw_at(const uint8_t* row, int i, bool f8) {
-    return f8 ? float(reinterpret_cast<const __nv_fp8_e4m3*>(row)[i]) : __half2float(reinterpret_cast<const __half*>(row)[i]);
+    return f8 ? float(reinterpret_cast<const __hip_fp8_e4m3_fnuz*>(row)[i]) : __half2float(reinterpret_cast<const __half*>(row)[i]);
 }
 
 // DIRECT (an fp16 cache whose keys are stored): the cache rows go straight into the tiles, no conversion.
@@ -405,13 +407,13 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
 }
 
 template <int HD, int RG, int NS, bool DEC>
-void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
+void launch(const MmaArgs& a, int rows, dim3 grid, hipStream_t st) {
     using C = Cfg<HD, RG, NS>;
     const int raw_stage = kKeys * HD * kv_elem_bytes(a.kv_type) * (a.sh.one ? 1 : 2);
     const bool direct = a.kv_type == KvType::F16 && !a.sh.one;
     const size_t smem = C::smem(raw_stage, direct, DEC && !direct && a.sh.one);
     const auto run = [&](auto kernel) {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
         bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
     };
     if (direct) run(attn_mma_kernel<HD, RG, NS, DEC, true>);
@@ -436,12 +438,12 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     a.kv.c[0] = p.kv;
     const int G = p.sh.n_head / p.sh.n_kv;
     const auto grid = [&](int block_rows) { return dim3((unsigned) ((rows + block_rows / G - 1) / (block_rows / G)), (unsigned) p.sh.n_kv); };
-    if (p.sh.hd == 256) launch<256, 8, 1, false>(a, rows, grid(Cfg<256, 8, 1>::kRows), (cudaStream_t) stream);
-    else launch<512, 4, 4, false>(a, rows, grid(Cfg<512, 4, 4>::kRows), (cudaStream_t) stream);
+    if (p.sh.hd == 256) launch<256, 8, 1, false>(a, rows, grid(Cfg<256, 8, 1>::kRows), (hipStream_t) stream);
+    else launch<512, 4, 4, false>(a, rows, grid(Cfg<512, 4, 4>::kRows), (hipStream_t) stream);
     check("attn_prompt");
 }
 
-void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
+void attn_chunks(const Attn& d, int rows, hipStream_t st) {
     check_shape(d.sh);
     MmaArgs a;
     a.q = d.q, a.pos = d.pos, a.k_norm = d.k_norm, a.rope = d.rope, a.sh = d.sh, a.kv_type = d.kv_type, a.kv = d.kv;

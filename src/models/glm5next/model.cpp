@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/glm5next/model.cpp - loads a glm5-next pack onto the GPU, then sizes the caches and one session from
 // the pack geometry (§5.1).
 #include "basalt/models/vram_reserve.hpp"
@@ -15,7 +16,7 @@
 #include "models/glm5next/kernels/expert_sum.hpp"   // kMaxExpertsPerToken, the sum's own bound
 #include "models/glm5next/session.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <memory>
@@ -48,16 +49,16 @@ GlmModel::~GlmModel() {
     tier_.reset();
     draft_tier_.reset();
     for (auto& [name, t] : dev_)
-        if (t.ptr) cudaFree(t.ptr);
-    if (h_rows_) cudaFreeHost(h_rows_);
-    if (h_act_) cudaFreeHost(h_act_);
+        if (t.ptr) hipFree(t.ptr);
+    if (h_rows_) hipHostFree(h_rows_);
+    if (h_act_) hipHostFree(h_act_);
     if (read_fd_ >= 0) platform::close_fd(read_fd_);
 }
 
 bool GlmModel::load(const std::string& path, core::LoadPlan& plan, std::string& err) {
     if (!open_pack(path, pack_, err)) return false;
     path_ = path;
-    if (cudaGetDevice(&device_) != cudaSuccess) device_ = 0;
+    if (hipGetDevice(&device_) != hipSuccess) device_ = 0;
 
     const Geometry& g = pack_.geo;
     desc_.arch = "glm5next";
@@ -91,7 +92,7 @@ bool GlmModel::load(const std::string& path, core::LoadPlan& plan, std::string& 
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
+        if (hipMalloc(&d.ptr, d.bytes) != hipSuccess) {
             err = "out of device memory loading " + name;
             return false;
         }
@@ -116,7 +117,7 @@ bool GlmModel::load(const std::string& path, core::LoadPlan& plan, std::string& 
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
+        if (hipMalloc(&d.ptr, d.bytes) != hipSuccess) {
             err = "out of device memory loading " + name;
             return false;
         }
@@ -376,19 +377,19 @@ bool GlmModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
                       own_mib, req_.vram_reserve_mib);
     // Portable as well as mapped: a second card reads the rows its experts compute land in, and the activations it
     // multiplies, through its own driver (core::PeerExperts), which maps them on its device too.
-    constexpr unsigned kPinned = cudaHostAllocMapped | cudaHostAllocPortable;
-    if (cudaHostAlloc(reinterpret_cast<void**>(&h_rows_),
-                      (size_t) kExpertRows * geo().n_used * geo().n_embd * sizeof(float), kPinned) != cudaSuccess ||
-        cudaHostAlloc(reinterpret_cast<void**>(&h_act_), (size_t) kExpertRows * geo().n_embd * sizeof(float),
-                      kPinned) != cudaSuccess) {
+    constexpr unsigned kPinned = hipHostMallocMapped | hipHostMallocPortable;
+    if (hipHostAlloc(reinterpret_cast<void**>(&h_rows_),
+                      (size_t) kExpertRows * geo().n_used * geo().n_embd * sizeof(float), kPinned) != hipSuccess ||
+        hipHostAlloc(reinterpret_cast<void**>(&h_act_), (size_t) kExpertRows * geo().n_embd * sizeof(float),
+                      kPinned) != hipSuccess) {
         err = "cannot allocate the pinned expert rows";
         return false;
     }
     // The same rows as the card sees them: the block's sum reads the CPU pool's rows beside the ones the card's own
     // experts wrote, and one launch over both is what keeps the pool off the token path.
-    if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&h_rows_dev_), h_rows_, 0) != cudaSuccess) {
+    if (hipHostGetDevicePointer(reinterpret_cast<void**>(&h_rows_dev_), h_rows_, 0) != hipSuccess) {
         err = "cannot map the pinned expert rows for the card";
-        cudaFreeHost(h_rows_);
+        hipHostFree(h_rows_);
         h_rows_ = nullptr;
         return false;
     }

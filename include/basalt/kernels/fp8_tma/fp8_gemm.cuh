@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/fp8_tma/fp8_gemm.cuh - NInfer's row-scaled E4M3 x E4M3 tensor-core GEMM (Apache-2.0, see
 // THIRD_PARTY_LICENSES), ported verbatim: the schedules, the shared MMA stage and tile epilogue, the TMA-fed
 // producer/consumer kernel with its split-K tail, and the cp.async kernel.  Fused callers (the hyper-connection mix)
@@ -120,15 +122,15 @@ struct Fp8A8Operands {
     const std::uint8_t* x;
     const float* x_scales;
     const std::uint8_t* codes;
-    const __nv_bfloat16* scales;
+    const __hip_bfloat16* scales;
     int rows, k, tokens;
 };
 
 // Coordinates are logical output rows and tokens of the complete call.
 struct LinearBf16Output {
-    __nv_bfloat16* data;
+    __hip_bfloat16* data;
     std::int32_t rows;
-    __device__ __forceinline__ __nv_bfloat16* at(int row, int token) const {
+    __device__ __forceinline__ __hip_bfloat16* at(int row, int token) const {
         return data + static_cast<std::int64_t>(token) * rows + row;
     }
     __device__ __forceinline__ void store(int row, int token, float value) const { *at(row, token) = __float2bfloat16_rn(value); }
@@ -297,7 +299,7 @@ __device__ __forceinline__ void fp8_finish_mma_tile(Output output, Epilogue epil
                                                     unsigned char* shared_raw,
                                                     float (&accumulators)[Schedule::kMmaTokens][Schedule::kMmaRows][4],
                                                     const float* activation_scales,
-                                                    const __nv_bfloat16* weight_scales, int row_begin,
+                                                    const __hip_bfloat16* weight_scales, int row_begin,
                                                     int token_begin, int rows, int tokens, int warp, int lane) {
     constexpr bool PairRows = RowPolicy::kPaired;
     constexpr int BM = Schedule::kBlockTokens, BN = Schedule::kBlockRows;
@@ -319,7 +321,7 @@ __device__ __forceinline__ void fp8_finish_mma_tile(Output output, Epilogue epil
     const int accumulator_token = lane >> 2;
     const int accumulator_row = 2 * (lane & 3);
     constexpr int output_stride = BN + 8;
-    auto* shared_output = reinterpret_cast<__nv_bfloat16*>(shared_raw);
+    auto* shared_output = reinterpret_cast<__hip_bfloat16*>(shared_raw);
 #pragma unroll
     for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
         const int token0 = token_begin + warp_token * Schedule::kWarpTokens + mma_token * 16 + accumulator_token;
@@ -361,9 +363,9 @@ __device__ __forceinline__ void fp8_finish_mma_tile(Output output, Epilogue epil
                     value10 = value.x;
                     value11 = value.y;
                 }
-                auto* destination0 = reinterpret_cast<__nv_bfloat162*>(shared_output +
+                auto* destination0 = reinterpret_cast<__hip_bfloat162*>(shared_output +
                                                                         (token0 - token_begin) * output_stride + local_row0);
-                auto* destination1 = reinterpret_cast<__nv_bfloat162*>(shared_output +
+                auto* destination1 = reinterpret_cast<__hip_bfloat162*>(shared_output +
                                                                         (token1 - token_begin) * output_stride + local_row0);
                 *destination0 = __floats2bfloat162_rn(value00, value01);
                 *destination1 = __floats2bfloat162_rn(value10, value11);
@@ -524,7 +526,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         fp8_mma_compute_stage<Schedule>(activation + stage * BT * BK, weight + stage * BR * BK, accumulators, warp, lane);
         // Release only after every lane in this consumer warp has finished its shared reads.
         cta_fence_reads_before_refill();
-        __syncwarp();
+        w32_syncwarp();
         if (lane == 0) cta_mbarrier_arrive(empty + stage);
     }
     if constexpr (SplitK) {
@@ -588,7 +590,7 @@ __global__ void fp8_a8_tma_split_k_reduce(Fp8A8Operands p, const float* partials
             };
             const float2 value = fp8_apply_row_pair(epilogue, row, row + 1, token, sum_pair(output_row));
             if constexpr (std::is_same_v<Output, LinearBf16Output>) {
-                *reinterpret_cast<__nv_bfloat162*>(tile_output.at(row, token)) = __floats2bfloat162_rn(value.x, value.y);
+                *reinterpret_cast<__hip_bfloat162*>(tile_output.at(row, token)) = __floats2bfloat162_rn(value.x, value.y);
             } else {
                 tile_output.store(row, token, value.x);
                 tile_output.store(row + 1, token, value.y);
@@ -598,7 +600,7 @@ __global__ void fp8_a8_tma_split_k_reduce(Fp8A8Operands p, const float* partials
 }
 
 template <class Schedule, class Output, class Epilogue, class RowPolicy = Fp8IdentityRows>
-void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue, cudaStream_t stream,
+void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue, hipStream_t stream,
                            float* partials = nullptr, RowPolicy row_policy = {}) {
     constexpr int weight_span = RowPolicy::kPaired ? Schedule::kWarpRows / 2 : Schedule::kBlockRows;
     // Descriptors are launch-owned values, copied into kernel parameters during Graph capture.
@@ -614,11 +616,11 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
             const int grid = Split ? plan.full_tiles + plan.split_ctas : blocks;
             kernel<<<grid, Schedule::kThreads, dynamic, stream>>>(descriptors, p, output, epilogue, row_policy, offset,
                                                                   count, plan, partials);
-            FP8_TMA_CUDA_CHECK(cudaGetLastError());
+            FP8_TMA_CUDA_CHECK(hipGetLastError());
             if constexpr (Split) {
                 fp8_a8_tma_split_k_reduce<Schedule><<<plan.tail_tiles * Schedule::kReductionBlocks, 256, 0, stream>>>(
                     p, partials, output, epilogue, row_policy, plan, offset, count);
-                FP8_TMA_CUDA_CHECK(cudaGetLastError());
+                FP8_TMA_CUDA_CHECK(hipGetLastError());
             }
         };
         if constexpr (Schedule::kSplitWaveCtas > 0) {
@@ -738,14 +740,14 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 }
 
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
-void launch_fp8_a8_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue, cudaStream_t stream, Rows rows = {}) {
+void launch_fp8_a8_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue, hipStream_t stream, Rows rows = {}) {
     for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const int blocks = p.rows / Schedule::kBlockRows * div_up(count, Schedule::kBlockTokens);
         const auto launch = [&]<bool Full>() {
             constexpr auto kernel = fp8_a8_mma_kernel<Schedule, Full, Epilogue, Output, Rows>;
             const int bytes = prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>();
             kernel<<<blocks, Schedule::kThreads, bytes, stream>>>(p, output, epilogue, rows, offset, count);
-            FP8_TMA_CUDA_CHECK(cudaGetLastError());
+            FP8_TMA_CUDA_CHECK(hipGetLastError());
         };
         if (count % Schedule::kBlockTokens == 0)
             launch.template operator()<true>();
@@ -798,12 +800,12 @@ struct SwiGluTokenMajorMmaEpilogue {
         const int tid = static_cast<int>(threadIdx.x) - producers, warp = tid >> 5, lane = tid & 31;
         const auto synchronize = [] {
             if constexpr (producers)
-                asm volatile("bar.sync 1, %0;" ::"r"(threads) : "memory");
+                __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
             else
                 __syncthreads();
         };
         const int wt = warp / S::kWarpsRows, wr = warp % S::kWarpsRows;
-        auto* final_tile = reinterpret_cast<__nv_bfloat16*>(scratch);
+        auto* final_tile = reinterpret_cast<__hip_bfloat16*>(scratch);
         synchronize();
 #pragma unroll
         for (int mt = 0; mt < S::kMmaTokens; ++mt) {
@@ -816,10 +818,10 @@ struct SwiGluTokenMajorMmaEpilogue {
                 // Invalid token fragments never reach the output. Avoid their exp/div work while keeping every valid
                 // gate/up pair in FP32 through the product.
                 if (Full || token_begin + token < token_end)
-                    *reinterpret_cast<__nv_bfloat162*>(final_tile + token * stride + row) =
+                    *reinterpret_cast<__hip_bfloat162*>(final_tile + token * stride + row) =
                         __floats2bfloat162_rn(silu(gate[0]) * up[0], silu(gate[1]) * up[1]);
                 if (Full || token_begin + token + 8 < token_end)
-                    *reinterpret_cast<__nv_bfloat162*>(final_tile + (token + 8) * stride + row) =
+                    *reinterpret_cast<__hip_bfloat162*>(final_tile + (token + 8) * stride + row) =
                         __floats2bfloat162_rn(silu(gate[2]) * up[2], silu(gate[3]) * up[3]);
             }
         }
@@ -883,7 +885,7 @@ struct SharedA8Epilogue {
         const int row = (warp % S::kWarpsRows) * S::kWarpRows + 2 * (lane & 3);
         const auto synchronize = [] {
             if constexpr (producers)
-                asm volatile("bar.sync 1, %0;" : : "r"(threads) : "memory");
+                __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
             else
                 __syncthreads();
         };

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/core/loader.hpp"
@@ -7,7 +8,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/memory.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 #include <algorithm>
 #include <climits>
 #include <cstdlib>
@@ -39,7 +40,7 @@ bool eligible(const basalt::TensorInfo& tensor, bool include_ple_key) {
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
 }
-struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
+struct DeviceFree { void operator()(void* p) const { if (p) hipFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
     WeightRef* ref;
@@ -139,8 +140,8 @@ bool NativeDense::keep_unquantized_ple_key(const PackFiles& pack, std::set<std::
 }
 
 NativeDense::~NativeDense() {
-    if (scratch_) cudaFree(scratch_);
-    for (void* p : allocs_) cudaFree(p);
+    if (scratch_) hipFree(scratch_);
+    for (void* p : allocs_) hipFree(p);
 }
 
 namespace {
@@ -165,7 +166,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t plan_total = 0;
         if (!plan_bytes(shards, include_ple_key, layer_lo, layer_hi, plan_total, err)) return false;
         int load_dev = 0;
-        if (cudaGetDevice(&load_dev) != cudaSuccess) load_dev = 0;
+        if (hipGetDevice(&load_dev) != hipSuccess) load_dev = 0;
         LoadPlan own;   // every matrix's bytes, read after the checks below (or by the caller's pass)
         LoadPlan& file_plan = into != nullptr ? *into : own;
         // One allocation holds every matrix: separate cudaMalloc calls each round up to the allocator's granularity,
@@ -180,8 +181,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         void* slab_base = slab_at;
         if (slab_base == nullptr) {
             void* a = nullptr;
-            if (plan_total > 0 && cudaMalloc(&a, slab_bytes) == cudaSuccess) slab.reset(a);
-            else (void) cudaGetLastError();
+            if (plan_total > 0 && hipMalloc(&a, slab_bytes) == hipSuccess) slab.reset(a);
+            else (void) hipGetLastError();
             slab_base = slab.get();
         }
         uint64_t slab_used = 0;
@@ -279,7 +280,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     return false;
                 } else {
                     void* allocation = nullptr;
-                    if (cudaMalloc(&allocation, bytes) == cudaSuccess) own.reset(allocation);
+                    if (hipMalloc(&allocation, bytes) == hipSuccess) own.reset(allocation);
                     where = allocation;
                 }
                 if (where == nullptr) {
@@ -306,9 +307,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             if (!loader.run(file_plan, upload_err)) { err = "native dense upload: " + upload_err; return false; }
         }
         void* allocation = nullptr;
-        const auto status = cudaMalloc(&allocation, basalt::kernels::native_q8_1_bytes(max_in));
+        const auto status = hipMalloc(&allocation, basalt::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);
-        if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }
+        if (status != hipSuccess) { err = std::string("native dense scratch: ") + hipGetErrorString(status); return false; }
         // All checks and allocations finish before publishing any reference.
         weights_.reserve(pending.size());
         for (auto& item : pending) {

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/attn.cu - Inkling 2's decode attention: a query head's scores take a per-query relative bias
 // over the last kExtent positions, and a per-query sink logit sits in the softmax's denominator.
 //
@@ -18,10 +20,10 @@
 #include "prep.cuh"
 #include "slices.hpp"
 
-#include <cooperative_groups.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_cooperative_groups.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <atomic>
@@ -55,18 +57,18 @@ struct Q81 {
 };
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + hipGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    for (int m = 16; m; m >>= 1) v = fmaxf(v, w32_shfl_xor(0xffffffffu, v, m));
     return v;
 }
 
@@ -110,9 +112,9 @@ __device__ __forceinline__ void unpack16_fp8(const uint4 u, float (&f)[16]) {
     const uint32_t w[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        __nv_fp8x2_e4m3 lo, hi;
-        lo.__x = (__nv_fp8x2_storage_t) (w[i] & 0xFFFF);
-        hi.__x = (__nv_fp8x2_storage_t) (w[i] >> 16);
+        __hip_fp8x2_e4m3_fnuz lo, hi;
+        lo.__x = (__hip_fp8x2_storage_t) (w[i] & 0xFFFF);
+        hi.__x = (__hip_fp8x2_storage_t) (w[i] >> 16);
         const float2 a = (float2) lo, b = (float2) hi;
         f[4 * i] = a.x;
         f[4 * i + 1] = a.y;
@@ -175,7 +177,7 @@ __device__ __forceinline__ uint4 decode8_nvfp4_h2(uint32_t codes, unsigned sc_h2
     return make_uint4(r[0], r[1], r[2], r[3]);
 }
 __device__ __forceinline__ void nvfp4_sc2_h2(uint32_t sc2, unsigned& s0_h2, unsigned& s1_h2) {
-    const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (sc2 & 0xFFFFu), __NV_E4M3);
+    const __half2_raw sh = __hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (sc2 & 0xFFFFu), __HIP_E4M3);
     const unsigned sh_u = *reinterpret_cast<const unsigned*>(&sh);
     s0_h2 = __byte_perm(sh_u, sh_u, 0x1010u);
     s1_h2 = __byte_perm(sh_u, sh_u, 0x3232u);
@@ -218,10 +220,10 @@ __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void
 // Convert 8 E4M3 bytes (packed in uint2) to 8 fp16 values (uint4) via hardware cvt.rn.f16x2.e4m3x2.
 __device__ __forceinline__ uint4 fp8x8_to_f16x8(uint2 u) {
     __half2_raw h[4];
-    h[0] = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u.x & 0xFFFFu), __NV_E4M3);
-    h[1] = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u.x >> 16), __NV_E4M3);
-    h[2] = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u.y & 0xFFFFu), __NV_E4M3);
-    h[3] = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u.y >> 16), __NV_E4M3);
+    h[0] = __hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (u.x & 0xFFFFu), __HIP_E4M3);
+    h[1] = __hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (u.x >> 16), __HIP_E4M3);
+    h[2] = __hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (u.y & 0xFFFFu), __HIP_E4M3);
+    h[3] = __hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (u.y >> 16), __HIP_E4M3);
     return *reinterpret_cast<const uint4*>(h);
 }
 
@@ -381,8 +383,8 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
                 const uint32_t ww[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (ww[j] & 0xFFFFu), __NV_E4M3);
-                    const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (ww[j] >> 16), __NV_E4M3);
+                    const __half2_raw h0 = __hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (ww[j] & 0xFFFFu), __HIP_E4M3);
+                    const __half2_raw h1 = __hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (ww[j] >> 16), __HIP_E4M3);
                     vrow[8 * i + 2 * j + 0] = (uint32_t) h0.x | ((uint32_t) h0.y << 16);
                     vrow[8 * i + 2 * j + 1] = (uint32_t) h1.x | ((uint32_t) h1.y << 16);
                 }
@@ -402,21 +404,21 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             m[h] = mn;
         }
         if constexpr (!FP8 && !INT8 && !NVFP4) asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncwarp();
+        w32_syncwarp();
         for (int j = 0; j < kTile; ++j) {
             const uint2 u = *reinterpret_cast<const uint2*>(&sm.v[w][j][lane * 2]);
             const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
             const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
 #pragma unroll
             for (int h = 0; h < kGroup; ++h) {
-                const float pj = __shfl_sync(0xffffffffu, pr[h], j);
+                const float pj = w32_shfl(0xffffffffu, pr[h], j);
                 acc[h][0] = fmaf(pj, v01.x, acc[h][0]);
                 acc[h][1] = fmaf(pj, v01.y, acc[h][1]);
                 acc[h][2] = fmaf(pj, v23.x, acc[h][2]);
                 acc[h][3] = fmaf(pj, v23.y, acc[h][3]);
             }
         }
-        __syncwarp();
+        w32_syncwarp();
     }
     // the four warps' parts of this slice, merged in warp order
 #pragma unroll
@@ -591,8 +593,8 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                 const int cell = idx / (HD / kElems), d0 = (idx - cell * (HD / kElems)) * kElems;
                 if constexpr (NVFP4) {
                     const int q = idx & 3, base_lane = lane & ~3;
-                    const uint32_t sx = __shfl_sync(0xffffffffu, sc_raw[j].x, base_lane);
-                    const uint32_t sy = __shfl_sync(0xffffffffu, sc_raw[j].y, base_lane);
+                    const uint32_t sx = w32_shfl(0xffffffffu, sc_raw[j].x, base_lane);
+                    const uint32_t sy = w32_shfl(0xffffffffu, sc_raw[j].y, base_lane);
                     const uint32_t sc2 = ((q & 2) ? sy : sx) >> (16 * (q & 1));
                     uint4 w0 = make_uint4(0, 0, 0, 0), w1 = make_uint4(0, 0, 0, 0);
                     uint4 w2 = make_uint4(0, 0, 0, 0), w3 = make_uint4(0, 0, 0, 0);
@@ -987,7 +989,7 @@ __device__ __forceinline__ void mma_store_key_piece(uint4 code, uint32_t scales,
 }
 
 __device__ __forceinline__ void mma_store_value_piece(uint4 code, unsigned scales, __half* dst, int piece) {
-    scales = __shfl_sync(0xffffffffu, scales, 0, kMmaPieces);
+    scales = w32_shfl(0xffffffffu, scales, 0, kMmaPieces);
     const __half scale = __ushort_as_half((uint16_t) (scales >> (16 * (piece / 4))));
     uint32_t halves[8];
     unpack16_int8_h2(code, __half2half2(scale), halves);
@@ -1168,8 +1170,8 @@ __device__ __forceinline__ void attn_mma_slice(const AttnArgs& a, int first, int
                 weights[j] = score;
                 m = fmaxf(m, score);
             }
-            m = fmaxf(m, __shfl_xor_sync(quad_mask, m, 1));
-            m = fmaxf(m, __shfl_xor_sync(quad_mask, m, 2));
+            m = fmaxf(m, w32_shfl_xor(quad_mask, m, 1));
+            m = fmaxf(m, w32_shfl_xor(quad_mask, m, 2));
             const float corr = m == -INFINITY ? 1.f : expf(sm.m[quad] - m);
             float sum = 0.f;
 #pragma unroll
@@ -1178,10 +1180,10 @@ __device__ __forceinline__ void attn_mma_slice(const AttnArgs& a, int first, int
                 sm.prob[quad][4 * j + member] = __float2half_rn(p * kMmaProbabilityScale);
                 sum += p;
             }
-            sum += __shfl_xor_sync(quad_mask, sum, 1);
-            sum += __shfl_xor_sync(quad_mask, sum, 2);
+            sum += w32_shfl_xor(quad_mask, sum, 1);
+            sum += w32_shfl_xor(quad_mask, sum, 2);
             // All lanes finish reading the old maximum before the first lane changes it.
-            __syncwarp(quad_mask);
+            w32_syncwarp(quad_mask);
             if (member == 0) {
                 sm.m[quad] = m;
                 sm.l[quad] = sm.l[quad] * corr + sum;
@@ -1362,9 +1364,9 @@ __global__ void __launch_bounds__(32) attn_combine_kernel(AttnArgs a, int z, int
             mlane = fmaxf(mlane, ml.x);
         }
         mm = warp_max(mlane);
-        __syncwarp();
+        w32_syncwarp();
         for (int i = lane; i < cnt; i += 32) sm_f[i] = expf(sm_f[i] - mm);
-        __syncwarp();
+        w32_syncwarp();
         ll = expf(t - mm);
         const float* pa = part_acc + base * kHeadDim + d;
         int i = 0;
@@ -1394,9 +1396,9 @@ __global__ void __launch_bounds__(32) attn_combine_kernel(AttnArgs a, int z, int
             mlane = fmaxf(mlane, ml.x);
         }
         mm = warp_max(mlane);
-        __syncwarp();
+        w32_syncwarp();
         for (int s = lane; s < splits; s += 32) sm_f[s] = expf(sm_f[s] - mm);
-        __syncwarp();
+        w32_syncwarp();
         ll = expf(t - mm);
         const float* pa = part_acc + base * kHeadDim + d;
         int s = 0;
@@ -1690,21 +1692,21 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
                 for (int u = 0; u < 4; ++u) acc[h][u] *= corr;
                 m[h] = mn;
             }
-            __syncwarp();
+            w32_syncwarp();
             for (int j = 0; j < kTile; ++j) {
                 const uint2 u = *reinterpret_cast<const uint2*>(&sm.v[w][j][lane * 2]);
                 const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
                 const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
 #pragma unroll
                 for (int h = 0; h < kGroup; ++h) {
-                    const float pj = __shfl_sync(0xffffffffu, pr[h], j);
+                    const float pj = w32_shfl(0xffffffffu, pr[h], j);
                     acc[h][0] = fmaf(pj, v01.x, acc[h][0]);
                     acc[h][1] = fmaf(pj, v01.y, acc[h][1]);
                     acc[h][2] = fmaf(pj, v23.x, acc[h][2]);
                     acc[h][3] = fmaf(pj, v23.y, acc[h][3]);
                 }
             }
-            __syncwarp();
+            w32_syncwarp();
         }
         // the four warps' parts of this slice, merged in warp order
 #pragma unroll
@@ -1789,7 +1791,7 @@ int launch_splits(int64_t max_keys, int slices) {
 
 int opt_in_device() {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kOptInDevices) throw std::runtime_error("inkling2: device out of range");
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kOptInDevices) throw std::runtime_error("inkling2: device out of range");
     return dev;
 }
 
@@ -1818,22 +1820,22 @@ struct MmaDevice {
     MmaLaunch window[2];
 };
 
-void check_mma_probe(cudaError_t error) {
-    if (error != cudaSuccess) throw std::runtime_error(std::string("inkling2 attention device probe: ") + cudaGetErrorString(error));
+void check_mma_probe(hipError_t error) {
+    if (error != hipSuccess) throw std::runtime_error(std::string("inkling2 attention device probe: ") + hipGetErrorString(error));
 }
 
-int mma_attribute(int dev, cudaDeviceAttr attr) {
+int mma_attribute(int dev, hipDeviceAttribute_t attr) {
     int value = 0;
-    check_mma_probe(cudaDeviceGetAttribute(&value, attr, dev));
+    check_mma_probe(hipDeviceGetAttribute(&value, attr, dev));
     return value;
 }
 
 template <int Slabs, bool Narrow>
 void mma_probe_plans(MmaDevice& device, int per_block, int per_sm, int reserved) {
     const auto kernel = attn_mma_split_kernel<Slabs, Narrow>;
-    check_mma_probe(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, per_block));
+    check_mma_probe(hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, per_block));
     if constexpr (!Narrow)
-        check_mma_probe(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+        check_mma_probe(hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), hipFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
     const size_t compact_budget = (size_t) std::max(0, std::min(per_block / 2, per_sm / 2 - reserved));
     auto& plans = device.plans[Narrow ? 0 : Slabs];
     const auto rank = [compact_budget](const MmaLaunch& plan) {
@@ -1846,7 +1848,7 @@ void mma_probe_plans(MmaDevice& device, int per_block, int per_sm, int reserved)
             const size_t shared = sizeof(MmaSmem<Slabs>) + (ping_pong ? sizeof(MmaVTile) : 0) + stages * sizeof(MmaRawTile);
             if (shared > (size_t) per_block) continue;
             int resident = 0;
-            check_mma_probe(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, kWarps * 32, shared));
+            check_mma_probe(hipOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, kWarps * 32, shared));
             resident = std::min(resident, per_sm / ((int) shared + reserved));
             if constexpr (Slabs != 2) resident = std::min(resident, 2);
             if (resident == 0) continue;
@@ -1880,10 +1882,10 @@ const MmaDevice& mma_device(int dev) {
     static std::once_flag probed[kOptInDevices];
     std::call_once(probed[dev], [dev] {
         MmaDevice& d = mma_devices[dev];
-        d.sms = mma_attribute(dev, cudaDevAttrMultiProcessorCount);
-        d.l2 = mma_attribute(dev, cudaDevAttrL2CacheSize);
-        const int per_block = mma_attribute(dev, cudaDevAttrMaxSharedMemoryPerBlockOptin);
-        const int per_sm = mma_attribute(dev, cudaDevAttrMaxSharedMemoryPerMultiprocessor);
+        d.sms = mma_attribute(dev, hipDeviceAttributeMultiprocessorCount);
+        d.l2 = mma_attribute(dev, hipDeviceAttributeL2CacheSize);
+        const int per_block = mma_attribute(dev, hipDeviceAttributeSharedMemPerBlockOptin);
+        const int per_sm = mma_attribute(dev, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor);
         const int reserved = mma_attribute(dev, cudaDevAttrReservedSharedMemoryPerBlock);
         mma_probe_plans<1, true>(d, per_block, per_sm, reserved);
         mma_probe_plans<1, false>(d, per_block, per_sm, reserved);
@@ -1891,7 +1893,7 @@ const MmaDevice& mma_device(int dev) {
         constexpr int shared = sizeof(MmaSmem<1>) + sizeof(MmaVTile);
         if (shared <= per_block) {
             int resident = 0;
-            check_mma_probe(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            check_mma_probe(hipOccupancyMaxActiveBlocksPerMultiprocessor(
                 &resident, attn_mma_split_kernel<1, true, true>, kWarps * 32, shared));
             resident = std::min({resident, per_sm / (shared + reserved), 3});
             d.singleton = {shared, 0, resident, true};
@@ -1904,7 +1906,7 @@ const MmaDevice& mma_device(int dev) {
                 resident.push_back(plan.resident);
         std::sort(resident.begin(), resident.end());
         d.slices = slice_count(d.sms, resident, kKvHeads, kWindowMmaSplits, kMaxSplits);
-        check_mma_probe(cudaMemcpyToSymbol(c_slices, &d.slices, sizeof(int)));
+        check_mma_probe(hipMemcpyToSymbol(HIP_SYMBOL(c_slices), &d.slices, sizeof(int)));
         std::string per;
         for (const int r : resident) per += (per.empty() ? "" : "/") + std::to_string(r);
         basalt::log::info("basalt inkling2", "attention slices %d (SMs %d, resident %s)", d.slices, d.sms, per.c_str());
@@ -1924,16 +1926,16 @@ const MmaDevice& mma_device(int dev) {
 // that runs out of memory leaves the rings serving; any other error throws. True: d.register_ring and d.window are set.
 std::atomic<bool> mma_windows_probed[kOptInDevices];
 
-bool mma_windows(int dev, cudaStream_t stream) {
+bool mma_windows(int dev, hipStream_t stream) {
     if (mma_windows_probed[dev].load(std::memory_order_acquire)) return true;
-    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-    check_mma_probe(cudaStreamIsCapturing(stream, &capture));
-    if (capture != cudaStreamCaptureStatusNone) return false;
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    check_mma_probe(hipStreamIsCapturing(stream, &capture));
+    if (capture != hipStreamCaptureStatusNone) return false;
     static std::once_flag probed[kOptInDevices];
     std::call_once(probed[dev], [dev] {
         MmaDevice& d = mma_devices[dev];
-        const int per_block = mma_attribute(dev, cudaDevAttrMaxSharedMemoryPerBlockOptin);
-        const int per_sm = mma_attribute(dev, cudaDevAttrMaxSharedMemoryPerMultiprocessor);
+        const int per_block = mma_attribute(dev, hipDeviceAttributeSharedMemPerBlockOptin);
+        const int per_sm = mma_attribute(dev, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor);
         const int reserved = mma_attribute(dev, cudaDevAttrReservedSharedMemoryPerBlock);
         MmaLaunch found[2][2] = {};
         // false: a probe ran out of memory (loading the kernel's code); anything else throws
@@ -1942,10 +1944,10 @@ bool mma_windows(int dev, cudaStream_t stream) {
                 const size_t bytes = slab_bytes + (ping_pong ? sizeof(MmaVTile) : 0);
                 if (bytes > (size_t) per_block) continue;
                 int resident = 0;
-                cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
-                if (e == cudaSuccess) e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, kWarps * 32, bytes);
-                if (e == cudaErrorMemoryAllocation) {
-                    cudaGetLastError();
+                hipError_t e = hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+                if (e == hipSuccess) e = hipOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, kWarps * 32, bytes);
+                if (e == hipErrorOutOfMemory) {
+                    hipGetLastError();
                     return false;
                 }
                 check_mma_probe(e);
@@ -2099,7 +2101,7 @@ int mma_shards_cached(int z, int64_t fewest, int64_t widest, int blocks_per_shar
 
 template <int Slabs, bool Narrow = false, bool Direct = false, bool Registers = false>
 void launch_mma(const AttnArgs& a, int rows, int min_keys, int64_t max_keys, int z, float* part_ml,
-                float* part_acc, cudaStream_t stream, const MmaDevice& device, const MmaLaunch* forced,
+                float* part_acc, hipStream_t stream, const MmaDevice& device, const MmaLaunch* forced,
                 Int8MmaPlanInfo* info, Int8MmaShards shard_rule, int shard_count) {
     const int segments = a.seg.at.n > 0 ? a.seg.at.n : (a.seg.at_d ? (a.seg.n_segs > 0 ? a.seg.n_segs : std::min(rows, (int) bk::kWindowSegsMax)) : 1);
     const int64_t bytes_per_segment = max_keys * (2 * kKvHeads * kKvInt8RowBytes);
@@ -2143,18 +2145,18 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
                                     Int8MmaPlanInfo* info = nullptr, Int8MmaShards shards = Int8MmaShards::Auto,
                                     int shard_count = 0) {
     if (rows <= 0) return true;
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     const int z = launch_splits(max_keys, a.int8 ? mma_device(opt_in_device()).slices : kMaxSplits);
     float* part_ml = static_cast<float*>(scratch);
     float* part_acc = part_ml + (size_t) rows * kHeads * z * 2;
     static bool attr[kOptInDevices] = {};   // the opt-in is per device: a layer split launches these on two cards
     const int dev = opt_in_device();
     if (bool& set = attr[dev]; !set) {
-        cudaFuncSetAttribute(attn_split_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
-        cudaFuncSetAttribute(attn_split_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
-        cudaFuncSetAttribute(attn_split_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
-        cudaFuncSetAttribute(attn_split_kernel<false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
-        cudaFuncSetAttribute(attn_split_kernel<false, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_split_kernel<false, false>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_split_kernel<true, false>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_split_kernel<false, true>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_split_kernel<false, true, true>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_split_kernel<false, false, false, true>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
         set = true;
 
     }
@@ -2175,7 +2177,7 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
                                                    : std::min(rows, kDecodeRows));
         }
         static int sms_of[kOptInDevices] = {};
-        if (!sms_of[dev]) cudaDeviceGetAttribute(&sms_of[dev], cudaDevAttrMultiProcessorCount, dev);
+        if (!sms_of[dev]) hipDeviceGetAttribute(&sms_of[dev], hipDeviceAttributeMultiprocessorCount, dev);
         const int bm = max_seg_rows * kGroup > 16 ? 32 : 16;
         const int tiles_per_seg = (max_seg_rows * kGroup + bm - 1) / bm;
         const int slots64 = sms_of[dev] * (bm == 16 ? 3 : 2);
@@ -2298,7 +2300,7 @@ void attention_decode_int8_test_set_slices(int slices) {
     (void) mma_device(dev);   // probed first, so the probe does not reset the count
     MmaDevice& d = mma_devices[dev];
     d.slices = slices;
-    check_mma_probe(cudaMemcpyToSymbol(c_slices, &d.slices, sizeof(int)));
+    check_mma_probe(hipMemcpyToSymbol(HIP_SYMBOL(c_slices), &d.slices, sizeof(int)));
 }
 
 void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t max_keys, void* scratch, void* stream) {
@@ -2319,20 +2321,20 @@ void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t m
     size_t& smem = smem_of[dev];
     if (!smem) {
         int per_sm = 0, reserved = 0;
-        cudaDeviceGetAttribute(&per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev);
-        cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, dev);
+        hipDeviceGetAttribute(&per_sm, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor, dev);
+        hipDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, dev);
         smem = std::max(sizeof(FusedSmem<2>), (size_t) std::max(0, per_sm / 2 - reserved + 128));
-        cudaFuncSetAttribute(attn_fused_kernel<false, false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-        cudaFuncSetAttribute(attn_fused_kernel<true, false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-        cudaFuncSetAttribute(attn_fused_kernel<false, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-        cudaFuncSetAttribute(attn_fused_kernel<false, false, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-        cudaFuncSetAttribute(attn_fused_kernel<false, false, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(FusedSmem<3>));
-        cudaFuncSetAttribute(attn_fused_kernel<true, false, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(FusedSmem<3>));
-        cudaFuncSetAttribute(attn_fused_kernel<false, true, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(FusedSmem<3>));
-        cudaFuncSetAttribute(attn_fused_kernel<false, false, 3, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(FusedSmem<3>));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_fused_kernel<false, false, 2>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_fused_kernel<true, false, 2>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_fused_kernel<false, true, 2>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_fused_kernel<false, false, 2, true>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_fused_kernel<false, false, 3>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(FusedSmem<3>));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_fused_kernel<true, false, 3>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(FusedSmem<3>));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_fused_kernel<false, true, 3>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(FusedSmem<3>));
+        hipFuncSetAttribute(reinterpret_cast<const void*>(attn_fused_kernel<false, false, 3, true>), hipFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(FusedSmem<3>));
     }
     const dim3 grid((unsigned) rows, kKvHeads, kClusterSplits);
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     if (rows <= 2) {
         if (a.nvfp4) bk::launch_pdl(attn_fused_kernel<false, false, 2, true>, grid, dim3(kWarps * 32), smem, s, pa, a);
         else if (a.int8) bk::launch_pdl(attn_fused_kernel<false, true, 2>, grid, dim3(kWarps * 32), smem, s, pa, a);

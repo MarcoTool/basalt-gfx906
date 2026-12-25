@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/moe_tile.cu - a decode window's routed experts on tensor cores (moe_ffn.hpp): expert_tile.cuh's
 // products over moe_plan's groups, FP32 accumulation. NVFP4 runs on the pipelined kernels of kernels/cuda/expert_tma.cuh
 // with f16 activation rows at xh_pos; MXFP8 on expert_tile.cuh's own kernels with bf16 rows at xh_pos. An entry's bits
@@ -10,9 +11,9 @@
 #include "basalt/log.hpp"
 #include "kernels/cuda/expert_tma.cuh"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdlib>
 
@@ -24,9 +25,9 @@ namespace xt = basalt::kernels::xt;
 constexpr int kHidden = 2048, kFf = 512;   // the widths the kernels are built for (Qwen3.6-35B-A3B)
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "%s: %s", what, hipGetErrorString(e));
         std::abort();
     }
 }
@@ -49,7 +50,7 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= words) return;
     const int g = i >> 3, j = i & 7;
-    const __nv_bfloat162 h = __floats2bfloat162_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+    const __hip_bfloat162 h = __floats2bfloat162_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
@@ -115,15 +116,15 @@ template<class C>
 void set_smem(const void* kern) {
     static thread_local int set_dev = -1;
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (set_dev != dev) {
-        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(kern), hipFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
         set_dev = dev;
     }
 }
 
 template<class C>
-void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
+void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, hipStream_t s) {
     auto* kern = xt::gate_up_kernel<xt::kMxfp8, kHidden, C>;
     set_smem<C>((const void*) kern);
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS);
@@ -131,7 +132,7 @@ void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uin
 }
 
 template<class C>
-void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, hipStream_t s) {
     auto* kern = xt::down_kernel<xt::kMxfp8, kFf, C, NoFinish>;
     set_smem<C>((const void*) kern);
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
@@ -144,12 +145,12 @@ template<class C>
 int grid_of(const void* kern, int items) {
     static thread_local int set_dev = -1, resident = 0;
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (set_dev != dev) {
         int sms = 0, per = 0;
-        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kern, C::NT, C::SMEM);
+        hipFuncSetAttribute(reinterpret_cast<const void*>(kern), hipFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+        hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, kern, C::NT, C::SMEM);
         resident = sms * (per > 0 ? per : 1);
         set_dev = dev;
     }
@@ -160,7 +161,7 @@ template<class C>
 int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS); }
 
 template<class C>
-void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
+void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, hipStream_t s) {
     auto* kern = xt::gate_up_tma<kHidden, C>;
     launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, gate_up_items<C>(e, p))), dim3(C::NT), (size_t) C::SMEM, s,
                plan_of(p), layout_of(e), xh, h);
@@ -180,7 +181,7 @@ void check_shape(const Experts& e, const TilePlan& p, const char* what) {
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     if (e.type == xt::kMxfp8) {
         const int words = rows * kHidden / 2;
         launch_pdl(rows_bf16_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
@@ -205,7 +206,7 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
 
 namespace {
 template<class C>
-void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, hipStream_t s) {
     auto* kern = xt::down_tma<kFf, C>;
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
     launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, items)), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p),
@@ -217,7 +218,7 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe down_tile");
     if (e.type == xt::kMxfp8) {
-        const cudaStream_t s = (cudaStream_t) stream;
+        const hipStream_t s = (hipStream_t) stream;
         if (p.pairs < kMxNarrow) mx_down_one<MxNarrow<kFf>>(e, p, h, y, s);
         else if (p.pairs < kMxMid) mx_down_one<MxSmall<kFf>>(e, p, h, y, s);
         else if (p.pairs < kMxWide) mx_down_one<MxMid<kFf>>(e, p, h, y, s);
@@ -225,8 +226,8 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         check("moe down_tile");
         return;
     }
-    if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);
-    else down_one<DownWide>(e, p, h, y, (cudaStream_t) stream);
+    if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (hipStream_t) stream);
+    else down_one<DownWide>(e, p, h, y, (hipStream_t) stream);
     check("moe down_tile");
 }
 

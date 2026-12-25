@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/core/pooled_kv.cpp - a session's per-position caches backed from a model's KV pool (pooled_kv.hpp).
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -8,7 +9,7 @@ namespace basalt::core {
 
 bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, int64_t cs, bool to_host) {
     const auto one = [&](uint8_t* h, uint8_t* d, size_t k) {
-        return device_copy(to_host ? h : d, to_host ? d : h, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
+        return device_copy(to_host ? h : d, to_host ? d : h, k, to_host ? hipMemcpyDeviceToHost : hipMemcpyHostToDevice) == hipSuccess;
     };
     if (cs == 0) return one(host, dev + at, n);
     const auto addr = [&](size_t x) { return dev + (x / row) * (size_t) cs + x % row; };
@@ -18,9 +19,9 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
         host += k, at += k, n -= k;
     }
     if (const size_t rows = n / row; rows > 0) {
-        const cudaError_t e = to_host ? cudaMemcpy2D(host, row, addr(at), (size_t) cs, row, rows, cudaMemcpyDeviceToHost)
-                                      : cudaMemcpy2D(addr(at), (size_t) cs, host, row, row, rows, cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) return false;
+        const hipError_t e = to_host ? hipMemcpy2D(host, row, addr(at), (size_t) cs, row, rows, hipMemcpyDeviceToHost)
+                                      : hipMemcpy2D(addr(at), (size_t) cs, host, row, row, rows, hipMemcpyHostToDevice);
+        if (e != hipSuccess) return false;
         host += rows * row, at += rows * row, n -= rows * row;
     }
     return n == 0 || one(host, addr(at), n);

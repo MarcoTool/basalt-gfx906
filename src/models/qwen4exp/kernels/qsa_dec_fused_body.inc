@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // qsa_dec_fused_body.inc - the code of qsa_dec_fused.cu, included once per shape: Q4_NS names the namespace of the copy and Q4_SHAPE the
 // shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
 namespace Q4_NS {
@@ -7,7 +9,7 @@ constexpr int HD = 256, ID = Q4_SHAPE.idx_dim, R = 4, ROT = 64, THREADS = 256;
 
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
-    for (int offset = 16; offset; offset >>= 1) value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+    for (int offset = 16; offset; offset >>= 1) value += w32_shfl_xor(0xffffffffu, value, offset, 32);
     return value;
 }
 // IEEE single-precision operations without flush-to-zero, as a file built without fast math emits them
@@ -64,7 +66,7 @@ __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int
                                               uint16_t* host_scales, float* wmax) {
     const int groups = HD / KV_Q8_GROUP, g = d / KV_Q8_GROUP, t = d % KV_Q8_GROUP;
     float a = abs_ieee(x);
-    for (int o = 16; o > 0; o >>= 1) a = max_ieee(a, __shfl_xor_sync(0xffffffffu, a, o));
+    for (int o = 16; o > 0; o >>= 1) a = max_ieee(a, w32_shfl_xor(0xffffffffu, a, o));
     if ((d & 31) == 0) wmax[d >> 5] = a;
     __syncthreads();
     const float amax = max_ieee(wmax[2 * g], wmax[2 * g + 1]);
@@ -168,7 +170,7 @@ __device__ __forceinline__ void fwht_row(float (&value)[N], float* scratch, int 
     for (int bit = 1; bit < 32; bit <<= 1) {
 #pragma unroll
         for (int i = 0; i < N; ++i) {
-            const float peer = __shfl_xor_sync(0xffffffffu, value[i], bit);
+            const float peer = w32_shfl_xor(0xffffffffu, value[i], bit);
             value[i] = (d & bit) ? __fsub_rn(peer, value[i]) : __fadd_rn(value[i], peer);
         }
     }
@@ -199,23 +201,23 @@ __device__ __forceinline__ void append_q4_row(float x, int d, long long pos, int
         const uint32_t sc_byte = kv4_group_scale(amax);
         const float s = kv4_e4m3_value(sc_byte);
         const uint32_t qc = kv4_group_code(x, s);
-        const uint32_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+        const uint32_t qhi = w32_shfl_down(0xffffffffu, qc, 16);
         byte = (uint8_t) (qc | (qhi << 4));
-        const uint32_t d1 = __shfl_down_sync(0xffffffffu, sc_byte, 16);
+        const uint32_t d1 = w32_shfl_down(0xffffffffu, sc_byte, 16);
         sbits = (uint16_t) (sc_byte | (d1 << 8));
     } else {
         float amax = abs_ieee(x), mval = x;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            const float a = __shfl_xor_sync(0xffffffffu, amax, o);
-            const float v = __shfl_xor_sync(0xffffffffu, mval, o);
+            const float a = w32_shfl_xor(0xffffffffu, amax, o);
+            const float v = w32_shfl_xor(0xffffffffu, mval, o);
             if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
         }
         const float scale = div_ieee(mval, -8.0f);
         const float inv = scale != 0.0f ? div_ieee(1.0f, scale) : 0.0f;
         int q = __float2int_rz(__fmaf_rn(x, inv, 8.5f));
         q = q < 0 ? 0 : (q > 15 ? 15 : q);
-        const int qhi = __shfl_down_sync(0xffffffffu, q, 16);
+        const int qhi = w32_shfl_down(0xffffffffu, q, 16);
         byte = (uint8_t) (q | (qhi << 4));
         sbits = f16_from_f32(scale);
     }
@@ -398,9 +400,9 @@ RopeArgs rope_args(const RopeScaling& scaling) {
     return ra;
 }
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "%s: %s", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -424,9 +426,9 @@ void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const Rop
     const unsigned blocks = kv_blocks + (a.idx_raw != nullptr && a.part != 1 ? 1 : 0);
     if (blocks == 0) return;
     if (ra.rt.cos != nullptr)
-        kv_post_kernel<true, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        kv_post_kernel<true, true><<<blocks, THREADS, 0, (hipStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
     else
-        kv_post_kernel<false, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        kv_post_kernel<false, true><<<blocks, THREADS, 0, (hipStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
     check("qsa_dec_kv_post");
 }
 
@@ -443,14 +445,14 @@ void qsa_dec_kv_post_seg(const QsaDecKvPost& a, const QsaSegTable& t, int n, con
     if (blocks == 0) return;
     if (ra.rt.cos != nullptr) {
         if (int8)
-            kv_post_seg_kernel<true, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+            kv_post_seg_kernel<true, true><<<blocks, THREADS, 0, (hipStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
         else
-            kv_post_seg_kernel<true, false><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+            kv_post_seg_kernel<true, false><<<blocks, THREADS, 0, (hipStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
     } else {
         if (int8)
-            kv_post_seg_kernel<false, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+            kv_post_seg_kernel<false, true><<<blocks, THREADS, 0, (hipStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
         else
-            kv_post_seg_kernel<false, false><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+            kv_post_seg_kernel<false, false><<<blocks, THREADS, 0, (hipStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
     }
     check("qsa_dec_kv_post_seg");
 }
@@ -465,9 +467,9 @@ void qsa_dec_q_post(const QsaDecQPost& a, int n, const QsaShapes& s, const RopeS
     const unsigned blocks = (unsigned) (n * ((a.part != 2 ? s.n_head : 0) + (a.q_idx != nullptr && a.part != 1 ? s.idx_n_head : 0)));
     if (blocks == 0) return;
     if (ra.rt.cos != nullptr)
-        q_post_kernel<true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head, (int) s.idx_n_head, ra);
+        q_post_kernel<true><<<blocks, THREADS, 0, (hipStream_t) stream>>>(a, n, (int) s.n_head, (int) s.idx_n_head, ra);
     else
-        q_post_kernel<false><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head, (int) s.idx_n_head, ra);
+        q_post_kernel<false><<<blocks, THREADS, 0, (hipStream_t) stream>>>(a, n, (int) s.n_head, (int) s.idx_n_head, ra);
     check("qsa_dec_q_post");
 }
 

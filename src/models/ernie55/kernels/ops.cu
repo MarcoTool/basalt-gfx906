@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/ernie55/kernels/ops.cu - ERNIE-5.5-Flash CUDA kernels:
 //   - mHC with ERNIE's exact RMS factor 1 / (sqrt(mean) + rms_eps) and row-major destination-first comb[d, s]
 //   - mHC final contraction head (hc_head_fn, hc_head_scale, hc_head_base)
@@ -10,8 +12,8 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -71,7 +73,7 @@ constexpr int kSlots = kHcCoef + 1;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
@@ -136,7 +138,7 @@ __global__ void mhc_coef_ernie_kernel(const float* __restrict__ ws, const float*
         for (int s = 0; s < kHcSplits; ++s) acc += w[(size_t) s * kSlots + lane];
         mix[lane] = acc * inv_rms;
     }
-    __syncwarp();
+    w32_syncwarp();
 
     float* out = coef + (size_t) t * kHcCoef;
     if (lane < 4) {
@@ -150,8 +152,8 @@ __global__ void mhc_coef_ernie_kernel(const float* __restrict__ ws, const float*
     const int r = (lane >> 2) & 3, c = lane & 3;
     const unsigned all = 0xffffffffu;
     float v = mix[8 + (lane & 15)] * scale[2] + base[8 + (lane & 15)];
-    const auto row = [&](float x, int j) { return __shfl_sync(all, x, (lane & 16) | (r << 2) | j); };
-    const auto col = [&](float x, int i) { return __shfl_sync(all, x, (lane & 16) | (i << 2) | c); };
+    const auto row = [&](float x, int j) { return w32_shfl(all, x, (lane & 16) | (r << 2) | j); };
+    const auto col = [&](float x, int i) { return w32_shfl(all, x, (lane & 16) | (i << 2) | c); };
     {   // row softmax + hc_eps
         const float m = fmaxf(fmaxf(row(v, 0), row(v, 1)), fmaxf(row(v, 2), row(v, 3)));
         v = expf(v - m);
@@ -273,8 +275,8 @@ __global__ void __launch_bounds__(256) mhc_mixes_prefill_kernel(const float* __r
     const unsigned all = 0xffffffffu;
     const float m_comb = sm_dot[wid][8 + (lane & 15)] * inv_rms;
     float v = m_comb * scale[2] + base[8 + (lane & 15)];
-    const auto row = [&](float x_, int j) { return __shfl_sync(all, x_, (lane & 16) | (r << 2) | j); };
-    const auto col = [&](float x_, int i) { return __shfl_sync(all, x_, (lane & 16) | (i << 2) | c); };
+    const auto row = [&](float x_, int j) { return w32_shfl(all, x_, (lane & 16) | (r << 2) | j); };
+    const auto col = [&](float x_, int i) { return w32_shfl(all, x_, (lane & 16) | (i << 2) | c); };
     {
         const float m = fmaxf(fmaxf(row(v, 0), row(v, 1)), fmaxf(row(v, 2), row(v, 3)));
         v = expf(v - m);
@@ -503,8 +505,8 @@ __global__ void split_sigmoid_route_kernel(const float* __restrict__ logits, con
     const auto warp_best = [&](float& v, int& i) {
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, v, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, i, o);
+            const float ov = w32_shfl_xor(0xffffffffu, v, o);
+            const int oi = w32_shfl_xor(0xffffffffu, i, o);
             if (better(ov, oi, v, i)) {
                 v = ov;
                 i = oi;
@@ -563,7 +565,7 @@ __global__ void split_sigmoid_route_kernel(const float* __restrict__ logits, con
                     cand_i[slot] = 0x7fffffff;
                 }
                 if (lane == 0) picked[k] = wi == 0x7fffffff ? 0 : wi;
-                __syncwarp();
+                w32_syncwarp();
             }
         }
         __syncthreads();
@@ -813,7 +815,7 @@ void mhc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const 
                void* stream) {
     const int flat = kHcMult * n_embd;
     if (flat % (kHcSplits * 4) || sinkhorn_iters < 1) throw std::invalid_argument("ernie55 mhc_mixes: geometry");
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     if (n_tokens > 8 && (flat % 256) == 0) {
         mhc_mixes_prefill_kernel<<<(n_tokens + 7) / 8, 256, 0, st>>>(
             x, hc_fn, hc_scale, hc_base, n_tokens, flat, rms_eps, hc_eps, sinkhorn_iters, coef);
@@ -826,14 +828,14 @@ void mhc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const 
 
 void mhc_pre(const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd, float* out, void* stream) {
     const int n4 = n_embd / 4;
-    bk::launch_pdl(mhc_pre_kernel, dim3((n4 + 127) / 128, n_tokens), dim3(128), 0, (cudaStream_t) stream, x, coef, coef_stride,
+    bk::launch_pdl(mhc_pre_kernel, dim3((n4 + 127) / 128, n_tokens), dim3(128), 0, (hipStream_t) stream, x, coef, coef_stride,
                    n_embd, out);
 }
 
 void mhc_post(const float* f, const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
               float* out, void* stream, const float* f2) {
     const int n4 = n_embd / 4;
-    bk::launch_pdl(mhc_post_kernel, dim3((n4 + 127) / 128, n_tokens), dim3(128), 0, (cudaStream_t) stream, f, f2, x, coef,
+    bk::launch_pdl(mhc_post_kernel, dim3((n4 + 127) / 128, n_tokens), dim3(128), 0, (hipStream_t) stream, f, f2, x, coef,
                    coef_stride, n_embd, out);
 }
 
@@ -841,7 +843,7 @@ void mhc_contract(const float* x, const float* hc_head_fn, const float* hc_head_
                   int n_tokens, int n_embd, float rms_eps, float hc_eps, float* workspace, float* coef4, float* out,
                   void* stream) {
     const int flat = kHcMult * n_embd;
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     bk::launch_pdl(mhc_partial_kernel, dim3(kHcSplits, 4, n_tokens), dim3(kThreads), 0, st, x, hc_head_fn, flat, 4, workspace);
     bk::launch_pdl(mhc_contract_coef_kernel, dim3(n_tokens), dim3(32), 0, st, (const float*) workspace, hc_head_scale, hc_head_base,
                    flat, rms_eps, hc_eps, coef4);
@@ -849,12 +851,12 @@ void mhc_contract(const float* x, const float* hc_head_fn, const float* hc_head_
 }
 
 void broadcast_streams(const float* x, int n_tokens, int n_embd, float* out, void* stream) {
-    bk::launch_pdl(broadcast_streams_kernel, dim3((n_embd + 255) / 256, n_tokens), dim3(256), 0, (cudaStream_t) stream, x, n_embd, out);
+    bk::launch_pdl(broadcast_streams_kernel, dim3((n_embd + 255) / 256, n_tokens), dim3(256), 0, (hipStream_t) stream, x, n_embd, out);
 }
 
 void multimax_f32(float* logits, const float* ranges, const float* ts, int n_tokens, int n_vocab, void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return;
-    bk::launch_pdl(multimax_kernel, dim3((n_vocab + 255) / 256, n_tokens), dim3(256), 0, (cudaStream_t) stream, logits, ranges, ts,
+    bk::launch_pdl(multimax_kernel, dim3((n_vocab + 255) / 256, n_tokens), dim3(256), 0, (hipStream_t) stream, logits, ranges, ts,
                    n_vocab);
 }
 
@@ -862,7 +864,7 @@ void situ_glu_f32(const float* gate, const float* up, int n_tokens, int n_ff, fl
                   float* out, void* stream) {
     const int64_t n = (int64_t) n_tokens * n_ff;
     if (n <= 0) return;
-    bk::launch_pdl(situ_glu_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, gate, up, n, beta,
+    bk::launch_pdl(situ_glu_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (hipStream_t) stream, gate, up, n, beta,
                    linear_beta, out);
 }
 
@@ -871,20 +873,20 @@ void put_words(const void* src, void* dst, int n_words, void* stream) {
     if (n_words > kPutWords) throw std::invalid_argument("ernie55 put_words: n_words");
     PutWords w;
     std::memcpy(w.w, src, (size_t) n_words * sizeof(int));
-    put_words_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(w, (int*) dst, n_words);
+    put_words_kernel<<<1, 256, 0, (hipStream_t) stream>>>(w, (int*) dst, n_words);
 }
 
 void wait_word_mark(const uint32_t* word, uint32_t value, uint32_t* mark, void* stream) {
-    wait_word_mark_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value, mark);
+    wait_word_mark_kernel<<<1, 1, 0, (hipStream_t) stream>>>(word, value, mark);
 }
 
 void l2_read_ahead(const L2Ranges& r, uint32_t* mark, uint32_t value, void* stream) {
-    l2_read_ahead_kernel<<<kReadAheadBlocks, 32, 0, (cudaStream_t) stream>>>(r, mark, value);
+    l2_read_ahead_kernel<<<kReadAheadBlocks, 32, 0, (hipStream_t) stream>>>(r, mark, value);
 }
 
 void bf16_widen_f32(const uint16_t* in, float* out, int64_t n, void* stream) {
     if (n <= 0) return;
-    bf16_widen_kernel<<<(unsigned) ((n + 1023) / 1024), 256, 0, (cudaStream_t) stream>>>(in, out, n);
+    bf16_widen_kernel<<<(unsigned) ((n + 1023) / 1024), 256, 0, (hipStream_t) stream>>>(in, out, n);
 }
 
 void split_sigmoid_route(const float* logits, const float* bias, const float* scale, int n_tokens, int n_expert,
@@ -892,51 +894,51 @@ void split_sigmoid_route(const float* logits, const float* bias, const float* sc
                          kernels::ResidentTabs held, float route_prior) {
     if (n_tokens <= 0) return;
     if (n_expert <= 512 && top_k <= n_expert) {
-        bk::launch_pdl(split_sigmoid_route_sort_kernel, dim3(n_tokens), dim3(256), 0, (cudaStream_t) stream, logits, bias, scale,
+        bk::launch_pdl(split_sigmoid_route_sort_kernel, dim3(n_tokens), dim3(256), 0, (hipStream_t) stream, logits, bias, scale,
                        n_expert, top_k, renorm, ids, weights, held, route_prior);
         return;
     }
     const size_t smem = (size_t) (2 * n_expert) * sizeof(float);
-    bk::launch_pdl(split_sigmoid_route_kernel, dim3(n_tokens), dim3(256), smem, (cudaStream_t) stream, logits, bias, scale, n_expert,
+    bk::launch_pdl(split_sigmoid_route_kernel, dim3(n_tokens), dim3(256), smem, (hipStream_t) stream, logits, bias, scale, n_expert,
                    top_k, renorm, ids, weights, held, route_prior);
 }
 
 void vha_postmix_f32(const float* in, const float* mix, int n_tokens, int n_heads, int head_dim, float* out,
                      void* stream, bool head_major) {
     if (n_tokens <= 0) return;
-    bk::launch_pdl(vha_postmix_kernel, dim3((head_dim + 127) / 128, n_heads, n_tokens), dim3(128), 0, (cudaStream_t) stream, in, mix,
+    bk::launch_pdl(vha_postmix_kernel, dim3((head_dim + 127) / 128, n_heads, n_tokens), dim3(128), 0, (hipStream_t) stream, in, mix,
                    n_tokens, n_heads, head_dim, head_major, out);
 }
 
 void sigmoid_gate_mul_f32(float* z, const float* gate, int64_t n, void* stream) {
     if (n <= 0) return;
-    bk::launch_pdl(sigmoid_gate_mul_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, z, gate, n);
+    bk::launch_pdl(sigmoid_gate_mul_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (hipStream_t) stream, z, gate, n);
 }
 
 void layernorm_f32(const float* x, const float* weight, const float* bias, int n_tokens, int dim, float eps,
                    float* out, void* stream) {
     if (n_tokens <= 0) return;
     const int threads = dim <= 128 ? 128 : 256;
-    bk::launch_pdl(layernorm_kernel, dim3((unsigned) n_tokens), dim3((unsigned) threads), 0, (cudaStream_t) stream, x,
+    bk::launch_pdl(layernorm_kernel, dim3((unsigned) n_tokens), dim3((unsigned) threads), 0, (hipStream_t) stream, x,
                    weight, bias, dim, eps, out);
 }
 
 void hadamard_128_f32(float* x, int n_rows, void* stream) {
     if (n_rows <= 0) return;
-    bk::launch_pdl(hadamard_128_kernel, dim3((unsigned) n_rows), dim3(128), 0, (cudaStream_t) stream, x);
+    bk::launch_pdl(hadamard_128_kernel, dim3((unsigned) n_rows), dim3(128), 0, (hipStream_t) stream, x);
 }
 
 void weighted_sum_f32(const float* exp_out, const float* weights, int n_tokens, int top_k, int dim, float* out,
                       void* stream) {
     if (n_tokens <= 0) return;
-    bk::launch_pdl(weighted_sum_kernel, dim3((dim + 255) / 256, n_tokens), dim3(256), 0, (cudaStream_t) stream, exp_out, weights,
+    bk::launch_pdl(weighted_sum_kernel, dim3((dim + 255) / 256, n_tokens), dim3(256), 0, (hipStream_t) stream, exp_out, weights,
                    top_k, dim, out);
 }
 
 void weighted_sum_mapped_f32(const float* pair_rows, const int32_t* pair_map, const float* weights, int n_tokens,
                              int top_k, int dim, float* out, void* stream) {
     if (n_tokens <= 0) return;
-    weighted_sum_mapped_kernel<<<dim3((dim + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(
+    weighted_sum_mapped_kernel<<<dim3((dim + 255) / 256, n_tokens), 256, 0, (hipStream_t) stream>>>(
         pair_rows, pair_map, weights, top_k, dim, out);
 }
 
@@ -955,31 +957,31 @@ __global__ void group_transpose_kernel(const float* __restrict__ src, int n_toke
 
 void hca_groups_split_f32(const float* src, int n_tokens, int n_groups, int gin, float* dst, void* stream) {
     if (n_tokens <= 0) return;
-    bk::launch_pdl(group_transpose_kernel, dim3(n_tokens, n_groups), dim3(256), 0, (cudaStream_t) stream, src, n_tokens, n_groups, gin,
+    bk::launch_pdl(group_transpose_kernel, dim3(n_tokens, n_groups), dim3(256), 0, (hipStream_t) stream, src, n_tokens, n_groups, gin,
                    true, dst);
 }
 
 void hca_groups_merge_f32(const float* src, int n_tokens, int n_groups, int gout, float* dst, void* stream) {
     if (n_tokens <= 0) return;
-    bk::launch_pdl(group_transpose_kernel, dim3(n_tokens, n_groups), dim3(256), 0, (cudaStream_t) stream, src, n_tokens, n_groups, gout,
+    bk::launch_pdl(group_transpose_kernel, dim3(n_tokens, n_groups), dim3(256), 0, (hipStream_t) stream, src, n_tokens, n_groups, gout,
                    false, dst);
 }
 
 void hca_group_split_f32(const float* src, int n_tokens, int n_groups, int grp, int gin, float* dst, void* stream) {
     if (n_tokens <= 0) return;
-    hca_group_split_kernel<<<dim3((gin + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(src, n_groups, grp,
+    hca_group_split_kernel<<<dim3((gin + 255) / 256, n_tokens), 256, 0, (hipStream_t) stream>>>(src, n_groups, grp,
                                                                                                  gin, dst);
 }
 
 void hca_group_merge_f32(const float* src, int n_tokens, int n_groups, int grp, int gout, float* dst, void* stream) {
     if (n_tokens <= 0) return;
-    hca_group_merge_kernel<<<dim3((gout + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(src, n_groups, grp,
+    hca_group_merge_kernel<<<dim3((gout + 255) / 256, n_tokens), 256, 0, (hipStream_t) stream>>>(src, n_groups, grp,
                                                                                                   gout, dst);
 }
 
 void add_f32(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
-    bk::launch_pdl(add_f32_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, dst, src, n);
+    bk::launch_pdl(add_f32_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (hipStream_t) stream, dst, src, n);
 }
 
 // ---- decode windows' fused launches (the bits of the sequences they replace) --------------------------------------
@@ -993,7 +995,7 @@ struct Q81 {   // native_mmvq's q8_1 block: scale and sum as half2, 32 values
 
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    for (int m = 16; m; m >>= 1) v = fmaxf(v, w32_shfl_xor(0xffffffffu, v, m));
     return v;
 }
 
@@ -1029,11 +1031,11 @@ __device__ __forceinline__ void q8_store4(float4 y, Q81* q, size_t e0) {
     float s0 = y.x, s1 = y.y, s2 = y.z, s3 = y.w;
 #pragma unroll
     for (int m = 4; m; m >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
-        s0 += __shfl_xor_sync(0xffffffffu, s0, m);
-        s1 += __shfl_xor_sync(0xffffffffu, s1, m);
-        s2 += __shfl_xor_sync(0xffffffffu, s2, m);
-        s3 += __shfl_xor_sync(0xffffffffu, s3, m);
+        amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, m));
+        s0 += w32_shfl_xor(0xffffffffu, s0, m);
+        s1 += w32_shfl_xor(0xffffffffu, s1, m);
+        s2 += w32_shfl_xor(0xffffffffu, s2, m);
+        s3 += w32_shfl_xor(0xffffffffu, s3, m);
     }
     const float sum = (s0 + s2) + (s1 + s3);
     const float d = bk::q8_1_finite(div_approx_ftz(amax, 127.0f));
@@ -1129,7 +1131,7 @@ __global__ void __launch_bounds__(kThreads) mhc_pre_norm_kernel(const float* x, 
             for (int s = 0; s < kHcSplits; ++s) acc += __ldcg(w + (size_t) s * kSlots + lane);
             mix[lane] = acc * inv_rms;
         }
-        __syncwarp();
+        w32_syncwarp();
         float* out = coef + (size_t) t * kHcCoef;
         if (lane < 4) {
             cf[lane] = out[lane] = sigmoidf_ieee(mix[lane] * scale[0] + base[lane]) + hc_eps;
@@ -1139,8 +1141,8 @@ __global__ void __launch_bounds__(kThreads) mhc_pre_norm_kernel(const float* x, 
         const int r = (lane >> 2) & 3, c = lane & 3;
         const unsigned all = 0xffffffffu;
         float v = mix[8 + (lane & 15)] * scale[2] + base[8 + (lane & 15)];
-        const auto row = [&](float y, int j) { return __shfl_sync(all, y, (lane & 16) | (r << 2) | j); };
-        const auto col = [&](float y, int i) { return __shfl_sync(all, y, (lane & 16) | (i << 2) | c); };
+        const auto row = [&](float y, int j) { return w32_shfl(all, y, (lane & 16) | (r << 2) | j); };
+        const auto col = [&](float y, int i) { return w32_shfl(all, y, (lane & 16) | (i << 2) | c); };
         {
             const float mx = fmaxf(fmaxf(row(v, 0), row(v, 1)), fmaxf(row(v, 2), row(v, 3)));
             v = expf(v - mx);
@@ -1273,7 +1275,7 @@ void mhc_pre_norm(const float* x, const float* hc_fn, const float* hc_scale, con
     if ((kHcMult * n_embd) % (kHcSplits * 4) || n_embd % (4 * kNormThreads) || n_embd > 4 * kNormThreads * kNormVec ||
         sinkhorn_iters < 1)
         throw std::invalid_argument("ernie55 mhc_pre_norm: geometry");
-    bk::launch_pdl(mhc_pre_norm_kernel, dim3(kHcSplits, kHcCoef, n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, x,
+    bk::launch_pdl(mhc_pre_norm_kernel, dim3(kHcSplits, kHcCoef, n_tokens), dim3(kThreads), 0, (hipStream_t) stream, x,
                    hc_fn, hc_scale, hc_base, n_embd, rms_eps, hc_eps, sinkhorn_iters, norm_w, norm_eps, workspace,
                    counters, coef, x_norm, (Q81*) xq);
 }
@@ -1282,7 +1284,7 @@ void rms_norm_q8(const float* x, const float* w, int n_tokens, int cols, float e
                  const float* wts, int top_k) {
     if (n_tokens <= 0) return;
     if (cols % (4 * kNormThreads) || cols > 4 * kNormThreads * kNormVec) throw std::invalid_argument("ernie55 rms_norm_q8: cols");
-    bk::launch_pdl(norm_q8_kernel, dim3(n_tokens), dim3(kNormThreads), 0, (cudaStream_t) stream, x, wts, top_k, w, cols, eps, out,
+    bk::launch_pdl(norm_q8_kernel, dim3(n_tokens), dim3(kNormThreads), 0, (hipStream_t) stream, x, wts, top_k, w, cols, eps, out,
                    (Q81*) xq);
 }
 
@@ -1291,7 +1293,7 @@ void rms_norm_q8_ptrs(const float* const* rows, const float* w, int n_tokens, in
     if (n_tokens <= 0) return;
     if (cols % (4 * kNormThreads) || cols > 4 * kNormThreads * kNormVec || !wts || top_k <= 0)
         throw std::invalid_argument("ernie55 rms_norm_q8_ptrs: geometry");
-    bk::launch_pdl(norm_q8_ptrs_kernel, dim3(n_tokens), dim3(kNormThreads), 0, (cudaStream_t) stream, rows, wts, top_k, w,
+    bk::launch_pdl(norm_q8_ptrs_kernel, dim3(n_tokens), dim3(kNormThreads), 0, (hipStream_t) stream, rows, wts, top_k, w,
                    cols, eps, out, (Q81*) xq);
 }
 
@@ -1300,7 +1302,7 @@ void situ_glu_q8(const float* gate, const float* up, int n_tokens, int n_ff, flo
     const int64_t n = (int64_t) n_tokens * n_ff;
     if (n <= 0) return;
     if (n_ff % 32) throw std::invalid_argument("ernie55 situ_glu_q8: n_ff");
-    bk::launch_pdl(situ_glu_q8_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, gate, up, n,
+    bk::launch_pdl(situ_glu_q8_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (hipStream_t) stream, gate, up, n,
                    beta, linear_beta, (Q81*) xq);
 }
 
@@ -1308,7 +1310,7 @@ void merge_gate_q8(const float* src, const float* gate, int n_tokens, int n_grou
     const int64_t n = (int64_t) n_tokens * n_groups * gout;
     if (n <= 0) return;
     if (gout % 32) throw std::invalid_argument("ernie55 merge_gate_q8: gout");
-    bk::launch_pdl(merge_gate_q8_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, src, gate,
+    bk::launch_pdl(merge_gate_q8_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (hipStream_t) stream, src, gate,
                    n_tokens, n_groups, gout, (Q81*) xq);
 }
 

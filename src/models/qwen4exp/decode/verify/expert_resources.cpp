@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
@@ -47,7 +48,7 @@ bool Verifier::link_stamps(std::vector<unsigned long long>& out) {
     if (link_st_ == nullptr) return false;
     out.assign((size_t) (le_ - lb_) * 2, 0);
     const OnDevice on_device(device_);
-    return cudaMemcpy(out.data(), link_st_, out.size() * 8, cudaMemcpyDeviceToHost) == cudaSuccess;
+    return hipMemcpy(out.data(), link_st_, out.size() * 8, hipMemcpyDeviceToHost) == hipSuccess;
 }
 
 bool Verifier::dm_init(std::string& err) {
@@ -96,50 +97,50 @@ bool Verifier::dm_init(std::string& err) {
     d->rings = le_ - lb_;
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
-    bool ok = cudaMalloc((void**) &d->res0, (size_t) LE * 4) == cudaSuccess &&
-              cudaMalloc((void**) &d->res1, (size_t) LE * 4) == cudaSuccess &&
-              cudaMalloc((void**) &d->plan, sizeof(DmPlan)) == cudaSuccess &&
-              cudaMalloc((void**) &d->ctr, 64) == cudaSuccess && cudaMemset(d->ctr, 0, 64) == cudaSuccess &&
-              cudaMemset(d->res1, 0xff, (size_t) LE * 4) == cudaSuccess &&
+    bool ok = hipMalloc((void**) &d->res0, (size_t) LE * 4) == hipSuccess &&
+              hipMalloc((void**) &d->res1, (size_t) LE * 4) == hipSuccess &&
+              hipMalloc((void**) &d->plan, sizeof(DmPlan)) == hipSuccess &&
+              hipMalloc((void**) &d->ctr, 64) == hipSuccess && hipMemset(d->ctr, 0, 64) == hipSuccess &&
+              hipMemset(d->res1, 0xff, (size_t) LE * 4) == hipSuccess &&
               mapped((size_t) d->rings * sizeof(DmRing), (void**) &d->h_ring, (void**) &d->m_ring) &&
               mapped((size_t) d->rings * d->x_stride * 4, (void**) &d->h_x, (void**) &d->m_x) &&
               mapped((size_t) d->rings * d->xq_stride, (void**) &d->h_xq, (void**) &d->m_xq) &&
               mapped(256, (void**) &d->h_w, (void**) &d->m_w) &&
               mapped((size_t) (T * K * N) * 4, (void**) &d->h_rows, (void**) &d->m_rows) &&
-              cudaMalloc(&d->vscr, dec_moe_vram_scratch_bytes((int) lay.fmt[0].n_ff)) == cudaSuccess &&
-              cudaMalloc((void**) &d->vsync, (kDmCap + 1) * 4) == cudaSuccess &&
-              cudaMemset(d->vsync, 0, (kDmCap + 1) * 4) == cudaSuccess &&
-              cudaMalloc(&d->xq_pub, d->xq_stride) == cudaSuccess &&
-              cudaMalloc((void**) &d->pub, (size_t) d->rings * 16) == cudaSuccess &&
-              cudaMemset(d->pub, 0, (size_t) d->rings * 16) == cudaSuccess &&
-              cudaMalloc((void**) &d->cseen, 4) == cudaSuccess && cudaMemset(d->cseen, 0, 4) == cudaSuccess &&
-              cudaMalloc((void**) &d->landed, (size_t) (d->rings + 1) * 4) == cudaSuccess &&
-              cudaMemset(d->landed, 0, (size_t) (d->rings + 1) * 4) == cudaSuccess;
-    if (ok && cudaHostAlloc((void**) &d->landed_pin, DecMoe::kPinSlots * 4, cudaHostAllocPortable) != cudaSuccess) {
-        cudaGetLastError();
+              hipMalloc(&d->vscr, dec_moe_vram_scratch_bytes((int) lay.fmt[0].n_ff)) == hipSuccess &&
+              hipMalloc((void**) &d->vsync, (kDmCap + 1) * 4) == hipSuccess &&
+              hipMemset(d->vsync, 0, (kDmCap + 1) * 4) == hipSuccess &&
+              hipMalloc(&d->xq_pub, d->xq_stride) == hipSuccess &&
+              hipMalloc((void**) &d->pub, (size_t) d->rings * 16) == hipSuccess &&
+              hipMemset(d->pub, 0, (size_t) d->rings * 16) == hipSuccess &&
+              hipMalloc((void**) &d->cseen, 4) == hipSuccess && hipMemset(d->cseen, 0, 4) == hipSuccess &&
+              hipMalloc((void**) &d->landed, (size_t) (d->rings + 1) * 4) == hipSuccess &&
+              hipMemset(d->landed, 0, (size_t) (d->rings + 1) * 4) == hipSuccess;
+    if (ok && hipHostAlloc((void**) &d->landed_pin, DecMoe::kPinSlots * 4, hipHostMallocPortable) != hipSuccess) {
+        hipGetLastError();
         d->landed_pin = nullptr;
     }
     d->vram = -1;
     if (ok && hits_.slot_off != nullptr && hits_.n_slots > 0)
-        ok = cudaMalloc((void**) &d->slot_off, (size_t) hits_.n_slots * 8) == cudaSuccess &&
-             basalt::core::device_copy(d->slot_off, hits_.slot_off, (size_t) hits_.n_slots * 8, cudaMemcpyHostToDevice) == cudaSuccess;
+        ok = hipMalloc((void**) &d->slot_off, (size_t) hits_.n_slots * 8) == hipSuccess &&
+             basalt::core::device_copy(d->slot_off, hits_.slot_off, (size_t) hits_.n_slots * 8, hipMemcpyHostToDevice) == hipSuccess;
     if (ok)
-        ok = cudaMalloc((void**) &d->ptab0, (size_t) LE * 8) == cudaSuccess &&
-             cudaMemset(d->ptab0, 0, (size_t) LE * 8) == cudaSuccess &&
+        ok = hipMalloc((void**) &d->ptab0, (size_t) LE * 8) == hipSuccess &&
+             hipMemset(d->ptab0, 0, (size_t) LE * 8) == hipSuccess &&
              basalt::kernels::dec_moe_table_load(cs_);   // dm_sync's table puts on the window's stream
     if (ok && diagnostics().wait_stats)
-        ok = cudaMalloc((void**) &d->wstat, kDmStatWords * 8) == cudaSuccess &&
-             cudaMemset(d->wstat, 0, kDmStatWords * 8) == cudaSuccess;
+        ok = hipMalloc((void**) &d->wstat, kDmStatWords * 8) == hipSuccess &&
+             hipMemset(d->wstat, 0, kDmStatWords * 8) == hipSuccess;
     if (ok && (route_tail_skip_ > 0 || route_prior_ > 0.0f))
-        ok = cudaMalloc((void**) &d->route_counts, 8 * 8) == cudaSuccess && cudaMemset(d->route_counts, 0, 8 * 8) == cudaSuccess;
+        ok = hipMalloc((void**) &d->route_counts, 8 * 8) == hipSuccess && hipMemset(d->route_counts, 0, 8 * 8) == hipSuccess;
     if (!ok) { err = "verify: device-planned MoE buffers"; return false; }
     d->rows_words = (size_t) (T * K * N);
     d->tags = d->wstat == nullptr;
     d->shadow0.assign((size_t) LE, INT32_MIN);
     d->shadow1.assign((size_t) LE, -1);
     d->pin_stride = (size_t) LE * 24;   // [res0 | ptab0 | res1 | ptab1] per slot
-    if (cudaHostAlloc((void**) &d->pin, d->pin_stride * DecMoe::kPinSlots, cudaHostAllocPortable) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipHostAlloc((void**) &d->pin, d->pin_stride * DecMoe::kPinSlots, hipHostMallocPortable) != hipSuccess) {
+        hipGetLastError();
         d->pin = nullptr;
     }
     // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
@@ -170,15 +171,15 @@ bool Verifier::dm_init(std::string& err) {
             d->pq2 |= f.gu_type == 42;
         }
         d->pblocks = dec_moe_peer_blocks(d->pq2);
-        ok = d->pblocks > 0 && cudaStreamCreateWithFlags(&d->ps, cudaStreamNonBlocking) == cudaSuccess &&
+        ok = d->pblocks > 0 && hipStreamCreateWithFlags(&d->ps, hipStreamNonBlocking) == hipSuccess &&
              basalt::kernels::dec_moe_table_load(d->ps) &&
-             cudaMalloc((void**) &d->ptab, (size_t) LE * 8) == cudaSuccess &&
-             cudaMemset(d->ptab, 0, (size_t) LE * 8) == cudaSuccess &&
-             cudaMalloc((void**) &d->lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
-             basalt::core::device_copy(d->lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
-             cudaMalloc(&d->pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
-             cudaMemset(d->pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
-             cudaMalloc((void**) &d->parr, 64) == cudaSuccess;
+             hipMalloc((void**) &d->ptab, (size_t) LE * 8) == hipSuccess &&
+             hipMemset(d->ptab, 0, (size_t) LE * 8) == hipSuccess &&
+             hipMalloc((void**) &d->lay, ls.size() * sizeof(NativeExpertLayout)) == hipSuccess &&
+             basalt::core::device_copy(d->lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), hipMemcpyHostToDevice) == hipSuccess &&
+             hipMalloc(&d->pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == hipSuccess &&
+             hipMemset(d->pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == hipSuccess &&
+             hipMalloc((void**) &d->parr, 64) == hipSuccess;
         d->tag = true;
         for (size_t i = 0; i < d->rows_words; ++i) ((volatile uint32_t*) d->h_rows)[i] = basalt::kernels::dec_moe_tag_word();
         if (!ok) { err = "verify: device-planned MoE peer buffers"; return false; }
@@ -204,23 +205,23 @@ bool Verifier::dm_init(std::string& err) {
             x.dev = xpe->device();
             {   // CUDA0 reads its residency
                 const OnDevice on0(device_);
-                ok = cudaMalloc((void**) &x.res, (size_t) LE * 4) == cudaSuccess &&
-                     cudaMemset(x.res, 0xff, (size_t) LE * 4) == cudaSuccess &&
+                ok = hipMalloc((void**) &x.res, (size_t) LE * 4) == hipSuccess &&
+                     hipMemset(x.res, 0xff, (size_t) LE * 4) == hipSuccess &&
                      mapped((size_t) d->rings * sizeof(DmRing), (void**) &x.h_ring, (void**) &x.m_ring) &&
                      mapped(256, (void**) &x.h_w, (void**) &x.m_w);
             }
             {
                 const OnDevice onx(x.dev);
                 x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2) / sharing(x.dev));
-                ok = ok && cudaStreamCreateWithFlags(&x.ps, cudaStreamNonBlocking) == cudaSuccess &&
+                ok = ok && hipStreamCreateWithFlags(&x.ps, hipStreamNonBlocking) == hipSuccess &&
                      basalt::kernels::dec_moe_table_load(x.ps) &&
-                     cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&
-                     cudaMemset(x.ptab, 0, (size_t) LE * 8) == cudaSuccess &&
-                     cudaMalloc((void**) &x.lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
-                     basalt::core::device_copy(x.lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
-                     cudaMalloc(&x.pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
-                     cudaMemset(x.pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
-                     cudaMalloc((void**) &x.parr, 64) == cudaSuccess;
+                     hipMalloc((void**) &x.ptab, (size_t) LE * 8) == hipSuccess &&
+                     hipMemset(x.ptab, 0, (size_t) LE * 8) == hipSuccess &&
+                     hipMalloc((void**) &x.lay, ls.size() * sizeof(NativeExpertLayout)) == hipSuccess &&
+                     basalt::core::device_copy(x.lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), hipMemcpyHostToDevice) == hipSuccess &&
+                     hipMalloc(&x.pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == hipSuccess &&
+                     hipMemset(x.pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == hipSuccess &&
+                     hipMalloc((void**) &x.parr, 64) == hipSuccess;
                 if (ok && router_ok && d->rq != nullptr) (void) warm_router(rq_h, rs_h, &x.rq, &x.rs);
             }
             x.shadow.assign((size_t) LE, INT32_MIN);
@@ -265,30 +266,30 @@ void Verifier::dm_free() {
     }
     if (d->pdev >= 0) {
         const OnDevice on(d->pdev);
-        if (d->ps) { cudaStreamSynchronize(d->ps); cudaStreamDestroy(d->ps); }
+        if (d->ps) { hipStreamSynchronize(d->ps); hipStreamDestroy(d->ps); }
         for (void* p : {(void*) d->ptab, (void*) d->lay, d->pscr, (void*) d->parr, (void*) d->rq, (void*) d->rs})
-            if (p) cudaFree(p);
+            if (p) hipFree(p);
     }
     for (DecMoe::XPeer& x : d->xp) {
         {
             const OnDevice on(x.dev);
-            if (x.ps) { cudaStreamSynchronize(x.ps); cudaStreamDestroy(x.ps); }
+            if (x.ps) { hipStreamSynchronize(x.ps); hipStreamDestroy(x.ps); }
             for (void* p : {(void*) x.ptab, (void*) x.lay, x.pscr, (void*) x.parr, (void*) x.rq, (void*) x.rs})
-                if (p) cudaFree(p);
+                if (p) hipFree(p);
         }
-        if (x.res) cudaFree(x.res);
+        if (x.res) hipFree(x.res);
         for (void* h : {(void*) x.h_ring, (void*) x.h_w})
-            if (h) cudaFreeHost(h);
+            if (h) hipHostFree(h);
     }
     for (void* p : {(void*) d->res0, (void*) d->res1, (void*) d->plan, (void*) d->ctr, (void*) d->slot_off, d->vscr,
                     (void*) d->vsync, d->xq_pub, (void*) d->wstat,
                     (void*) d->ptab0, (void*) d->pub, (void*) d->cseen, (void*) d->landed,
                     (void*) d->route_counts})
-        if (p) cudaFree(p);
-    if (d->pin) cudaFreeHost(d->pin);
-    if (d->landed_pin) cudaFreeHost(d->landed_pin);
+        if (p) hipFree(p);
+    if (d->pin) hipHostFree(d->pin);
+    if (d->landed_pin) hipHostFree(d->landed_pin);
     for (void* h : {(void*) d->h_ring, (void*) d->h_x, (void*) d->h_xq, (void*) d->h_w, (void*) d->h_rows})
-        if (h) cudaFreeHost(h);
+        if (h) hipHostFree(h);
     delete d;
     dm_ = nullptr;
 }
@@ -297,8 +298,8 @@ std::vector<std::string> Verifier::route_report() const {
     if (dm_ == nullptr || dm_->route_counts == nullptr) return {};
     const OnDevice on(device_);
     unsigned long long c[8] = {};
-    if (basalt::core::device_copy(c, dm_->route_counts, sizeof c, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        cudaGetLastError();
+    if (basalt::core::device_copy(c, dm_->route_counts, sizeof c, hipMemcpyDeviceToHost) != hipSuccess) {
+        hipGetLastError();
         return {};
     }
     return ::basalt::core::route_report(c, route_tail_skip_, route_prior_);

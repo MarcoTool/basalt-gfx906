@@ -1,8 +1,9 @@
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/silu.cuh - SiLU's quotient g / (1 + exp(-g)) for a kernel epilogue that computes many of them.
 // Device code only (no kernel): include from a .cu.
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cmath>
 
@@ -20,12 +21,10 @@ __device__ __forceinline__ float silu_quotient(float g) {
     float t = __fmul_rn(g, -1.4426950216293334961f);
     const bool low = t < -126.0f;
     t = low ? __fmul_rn(t, 0.5f) : t;
-    float e;
-    asm("ex2.approx.f32 %0, %1;" : "=f"(e) : "f"(t));
+    float e = __builtin_amdgcn_exp2f(t);   // HIP port: ex2.approx.f32 -> v_exp_f32
     e = low ? __fmul_rn(e, e) : e;
     const float d = __fadd_rn(e, 1.0f);
-    float y;
-    asm("rcp.approx.f32 %0, %1;" : "=f"(y) : "f"(d));
+    float y = __builtin_amdgcn_rcpf(d);   // HIP port: rcp.approx.f32 -> v_rcp_f32
     y = __fmaf_rn(y, __fmaf_rn(-d, y, 1.0f), y);
     const float q0 = __fmaf_rn(g, y, 0.0f);
     float q = __fmaf_rn(y, __fmaf_rn(-d, q0, g), q0);

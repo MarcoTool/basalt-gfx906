@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/shared_expert.cu - the shared expert.
 //
 // the Python reference, transcribed:
@@ -28,8 +29,8 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -130,7 +131,7 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     }
     if (n_tok < 1 || n_ff > n_embd || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs tokens, native weights, scratch and a stream");
-    cudaStream_t cs = (cudaStream_t) stream;
+    hipStream_t cs = (hipStream_t) stream;
     if (n_tok == 1 && native_shexp_q6k_ok(nw.gate_type, nw.up_type, nw.down_type, (int) n_embd, (int) n_ff)) {
         if (gate_inp_bf16 == nullptr) throw std::invalid_argument("shared_expert_multi: the fused one-token path dots its gate");
         native_shexp_q6k(x, nw.q8_1, nw.gate_data, nw.up_data, nw.down_data, gate_inp_bf16, gate, up, g, out, (int) n_embd,
@@ -147,7 +148,7 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
     swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
-    if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
+    if (gate_inp_bf16 == nullptr && g_ready != nullptr) hipStreamWaitEvent(cs, (hipEvent_t) g_ready, 0);
     if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
         launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
@@ -157,8 +158,8 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u), THREADS, 0, cs>>>(
             out, g, (int) n_embd);
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + hipGetErrorString(e));
 }
 
 void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
@@ -175,7 +176,7 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
     if (n_tok < 1 || n_ff > n_embd || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
         (stream2 != nullptr && join == nullptr))
         throw std::invalid_argument("shared_expert_multi_rows: needs tokens, native weights, rows and a stream");
-    cudaStream_t cs = (cudaStream_t) stream;
+    hipStream_t cs = (hipStream_t) stream;
     if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
         native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
@@ -183,15 +184,15 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
     native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     if (stream2 != nullptr) {
         native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream2);
-        cudaEventRecord((cudaEvent_t) join, (cudaStream_t) stream2);
-        cudaStreamWaitEvent(cs, (cudaEvent_t) join, 0);
+        hipEventRecord((hipEvent_t) join, (hipStream_t) stream2);
+        hipStreamWaitEvent(cs, (hipEvent_t) join, 0);
     } else {
         native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
     }
     swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi_rows: ") + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("shared_expert_multi_rows: ") + hipGetErrorString(e));
 }
 
 uint64_t shared_expert_scratch_bytes(int64_t n_ff) {
@@ -271,9 +272,9 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
         swiglu_down(*native, gate, up, out, n_ff, n_embd, 1, stream);
     } else {
         if (native_projection)
-            native_swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
+            native_swiglu_kernel<<<g_ff, THREADS, 0, (hipStream_t) stream>>>(gate, up, gate, (int) n_ff);
         else
-            swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
+            swiglu_kernel<<<g_ff, THREADS, 0, (hipStream_t) stream>>>(gate, up, gate, (int) n_ff);
 
         // down: (n_ff) -> (n_embd), and THE INTERMEDIATE IS QUANTIZED TO THE DOWN WEIGHT'S OWN CONTRACT - which is
         // what `ggml_mul_mat` does for every matmul in the model.
@@ -300,12 +301,12 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     // the per-token scalar gate, then the multiply.  Note the gate is computed from `x`, the ORIGINAL hidden
     // state, not from anything the expert produced.  The dot is the FP32-activation BF16 MMVF.
     bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
-    sigmoid_scale_rows_kernel<<<dim3(g_embd, 1u), THREADS, 0, (cudaStream_t) stream>>>(out, g, (int) n_embd);
+    sigmoid_scale_rows_kernel<<<dim3(g_embd, 1u), THREADS, 0, (hipStream_t) stream>>>(out, g, (int) n_embd);
 
     if (stream == nullptr) {
-        const cudaError_t e = cudaDeviceSynchronize();
-        if (e != cudaSuccess) {
-            basalt::log::error("basalt", "shared_expert: %s", cudaGetErrorString(e));
+        const hipError_t e = hipDeviceSynchronize();
+        if (e != hipSuccess) {
+            basalt::log::error("basalt", "shared_expert: %s", hipGetErrorString(e));
             std::exit(1);
         }
     }
@@ -321,12 +322,12 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
         std::exit(1);
     }
     const unsigned grid = (unsigned) ((n_embd + THREADS - 1) / THREADS);
-    moe_combine_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(parts, weights, shared, y, (int) n_embd,
+    moe_combine_kernel<<<grid, THREADS, 0, (hipStream_t) stream>>>(parts, weights, shared, y, (int) n_embd,
                                                                    (int) k, shared != nullptr);
     if (stream == nullptr) {
-        const cudaError_t e = cudaDeviceSynchronize();
-        if (e != cudaSuccess) {
-            basalt::log::error("basalt", "moe_combine: %s", cudaGetErrorString(e));
+        const hipError_t e = hipDeviceSynchronize();
+        if (e != hipSuccess) {
+            basalt::log::error("basalt", "moe_combine: %s", hipGetErrorString(e));
             std::exit(1);
         }
     }

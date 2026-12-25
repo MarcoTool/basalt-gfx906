@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/kv.cpp - kv operations.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -69,8 +70,8 @@ int64_t Engine::read_kv_vram_room(int side, int64_t reserve) const {
     // (kv_ceiling_note runs inside a stage's kv_fit_side / kv_release_side). One card: -1, no switch.
     const basalt::core::OnDevice on(side > 0 ? stages[(size_t) side - 1]->dev : (stages.empty() ? -1 : 0));
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess && repro_budget(side)) {
-        (void) cudaGetLastError();
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != hipSuccess && repro_budget(side)) {
+        (void) hipGetLastError();
         free_b = 0;
     }
     return kv_vram_room(side, (int64_t) free_b, reserve);
@@ -216,18 +217,18 @@ bool Engine::move_routed_below(int64_t first, const char* why, std::string& e,
                                                   (int32_t) g.n_expert, first, trades);
         for (const serve_loans::RoutedTrade& t : trades) {
             const void* from = xcache.device_slot(t.from);
-            cudaMemcpyKind kind = cudaMemcpyDeviceToDevice;
+            hipMemcpyKind kind = hipMemcpyDeviceToDevice;
             if (t.from_ram) {
                 if ((from = srcp->blob(l, t.hot)) == nullptr) {
                     e = "moving an expert out of the cache's tail: its RAM copy is gone";
                     return false;
                 }
-                kind = cudaMemcpyHostToDevice;
+                kind = hipMemcpyHostToDevice;
                 ++from_ram;
             }
-            if (cudaMemcpyAsync(xcache.device_slot(t.to), from, (size_t) lay.blob_bytes(l), kind, adapt_stream) !=
-                cudaSuccess) {
-                e = std::string("moving an expert out of the cache's tail: ") + cudaGetErrorString(cudaGetLastError());
+            if (hipMemcpyAsync(xcache.device_slot(t.to), from, (size_t) lay.blob_bytes(l), kind, adapt_stream) !=
+                hipSuccess) {
+                e = std::string("moving an expert out of the cache's tail: ") + hipGetErrorString(hipGetLastError());
                 return false;
             }
             r[t.hot] = t.to;
@@ -235,8 +236,8 @@ bool Engine::move_routed_below(int64_t first, const char* why, std::string& e,
             ++moved;
         }
     }
-    if (moved > 0 && cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
-        e = std::string("moving experts out of the cache's tail: ") + cudaGetErrorString(cudaGetLastError());
+    if (moved > 0 && hipStreamSynchronize(adapt_stream) != hipSuccess) {
+        e = std::string("moving experts out of the cache's tail: ") + hipGetErrorString(hipGetLastError());
         return false;
     }
     if (!basalt::core::cuda_checkpoint("moving experts out of the cache's tail")) {
@@ -273,16 +274,16 @@ bool Engine::kv_drain(std::string& e) {
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "elastic KV: a prompt's loan is still out"; return false; }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        e = std::string("elastic KV: ") + cudaGetErrorString(cudaGetLastError());
+    if (hipDeviceSynchronize() != hipSuccess) {
+        e = std::string("elastic KV: ") + hipGetErrorString(hipGetLastError());
         return false;
     }
     // the stages' work in flight (their cache's tail and sessions) lands before the KV moves
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
         if (!st->ver.wait_commit(e)) return false;
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            e = std::string("elastic KV: ") + cudaGetErrorString(cudaGetLastError());
+        if (hipDeviceSynchronize() != hipSuccess) {
+            e = std::string("elastic KV: ") + hipGetErrorString(hipGetLastError());
             return false;
         }
     }
@@ -298,8 +299,8 @@ bool Engine::pipe_give_back(std::string& e) {
     auto free_mib = [](int dev) {
         const basalt::core::OnDevice on(dev);
         size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != hipSuccess) {
+            (void) hipGetLastError();
             return 0.0;
         }
         return (double) free_b / 1048576.0;
@@ -308,7 +309,7 @@ bool Engine::pipe_give_back(std::string& e) {
     const double before0 = free_mib(home_dev()), before1 = free_mib(dev1);
     ver_b.give_back();
     stages[0]->ver_b.give_back();
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     const double after0 = free_mib(home_dev()), after1 = free_mib(dev1);
     pipe_batch_on = stage_alt_ = pipe_ok_ = false;
     chains_[1] = Chain{};
@@ -723,9 +724,9 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
     size_t free_b = 0, total_b = 0;
     // a failed query is an error, not a measurement of no room
-    if (const cudaError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != cudaSuccess) {
-        (void) cudaGetLastError();
-        e = std::string(what) + ": the free VRAM query failed (" + cudaGetErrorString(me) + ")";
+    if (const hipError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != hipSuccess) {
+        (void) hipGetLastError();
+        e = std::string(what) + ": the free VRAM query failed (" + hipGetErrorString(me) + ")";
         return false;
     }
     int64_t reserve = (int64_t) o.vram_reserve_mib << 20;
@@ -745,9 +746,9 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     if (!kv_drain(e)) return false;
     std::string ge;
     if (pipe_give_back(ge)) {   // chain B's memory is free now: the room is read again
-        if (const cudaError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != cudaSuccess) {
-            (void) cudaGetLastError();
-            e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
+        if (const hipError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != hipSuccess) {
+            (void) hipGetLastError();
+            e = std::string(what) + ": the free VRAM recheck failed (" + hipGetErrorString(me) + ")";
             return false;
         }
         reserve = (int64_t) o.vram_reserve_mib << 20;
@@ -784,9 +785,9 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
                       (double) add / 1048576.0, (long long) before, (long long) xc.slots(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (planned) {
-        if (const cudaError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != cudaSuccess) {
-            (void) cudaGetLastError();
-            e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
+        if (const hipError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != hipSuccess) {
+            (void) hipGetLastError();
+            e = std::string(what) + ": the free VRAM recheck failed (" + hipGetErrorString(me) + ")";
             return false;
         }
         if (add > kv_vram_room(sd.idx, (int64_t) free_b, reserve)) {

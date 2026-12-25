@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/commands.cpp - the protocol commands that reach Flash-Next's tiers.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/program/qwen_forms.hpp"
@@ -23,7 +24,7 @@ int64_t Engine::gpu_slots() const {
 // the experts each card holds: the main card's cache, each layer split stage's, each tier card's
 std::vector<basalt::model::ModelSession::CardExperts> Engine::cards_experts() {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) dev = 0;
     std::vector<basalt::model::ModelSession::CardExperts> out{{dev, (int64_t) xcache.slots(), (uint64_t) xcache.mapped_bytes()}};
     for (const auto& st : stages) out.push_back({st->dev, (int64_t) st->cache.slots(), (uint64_t) st->cache.mapped_bytes()});
     if (peer.valid()) out.push_back({peer.device(), (int64_t) peer.cache().slots(), (uint64_t) peer.cache().mapped_bytes()});
@@ -143,43 +144,43 @@ Engine::~Engine() {
     ba_join();
     {
         const basalt::core::OnDevice on0(0);
-        if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
-        (void) cudaDeviceSynchronize();
-        for (cudaEvent_t event : loan_return_.events) cudaEventDestroy(event);
-        if (loan_return_.stream != nullptr) cudaStreamDestroy(loan_return_.stream);
-        if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
-        if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
-        if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
-        if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
+        if (adapt_stream != nullptr) (void) hipStreamSynchronize(adapt_stream);
+        (void) hipDeviceSynchronize();
+        for (hipEvent_t event : loan_return_.events) hipEventDestroy(event);
+        if (loan_return_.stream != nullptr) hipStreamDestroy(loan_return_.stream);
+        if (adapt_ev != nullptr) { hipEventDestroy(adapt_ev); adapt_ev = nullptr; }
+        if (p2p_ev != nullptr) { hipEventDestroy(p2p_ev); p2p_ev = nullptr; }
+        if (adapt_stream != nullptr) { hipStreamDestroy(adapt_stream); adapt_stream = nullptr; }
+        if (xq_pin != nullptr) { hipHostFree(xq_pin); xq_pin = nullptr; }
     }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
-        (void) cudaDeviceSynchronize();
+        (void) hipDeviceSynchronize();
     }
-    if (rows_host_ != nullptr) cudaFreeHost(rows_host_);   // after the streams: the copy into it is synchronous, but no stream may still read it
+    if (rows_host_ != nullptr) hipHostFree(rows_host_);   // after the streams: the copy into it is synchronous, but no stream may still read it
     for (PfPart& p : pf_parts) {   // a read beside the decoding slots that ended with its own memory still held
         if (p.own == nullptr) continue;
         const basalt::core::OnDevice on(p.dev);
-        (void) cudaDeviceSynchronize();
-        cudaFree(p.own);
+        (void) hipDeviceSynchronize();
+        hipFree(p.own);
         p.own = nullptr;
         p.own_bytes = 0;
     }
     for (float* hh : hand_hosts)
-        if (hh != nullptr) cudaFreeHost(hh);
+        if (hh != nullptr) hipHostFree(hh);
     hand_hosts.clear();
-    if (hb_host != nullptr) { cudaFreeHost(hb_host); hb_host = nullptr; }
+    if (hb_host != nullptr) { hipHostFree(hb_host); hb_host = nullptr; }
     if (d_hist != nullptr) {
         const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
-        cudaFree(d_hist);
+        hipFree(d_hist);
         d_hist = nullptr;
-        if (d_hist_b != nullptr) cudaFree(d_hist_b);
+        if (d_hist_b != nullptr) hipFree(d_hist_b);
         d_hist_b = nullptr;
     }
     for (auto& [d, p] : fixed_res_d) {
         if (p == nullptr) continue;
         const basalt::core::OnDevice on(d);
-        cudaFree(p);
+        hipFree(p);
     }
     fixed_res_d.clear();
 }

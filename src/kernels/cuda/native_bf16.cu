@@ -1,8 +1,10 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -37,7 +39,7 @@ namespace {
 __device__ __forceinline__ float mmvf_warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+        value += w32_shfl_xor(0xffffffffu, value, offset, 32);
     return value;
 }
 
@@ -52,7 +54,7 @@ __device__ __forceinline__ float mmvf_warp_scatter(float (&a)[P]) {
 #pragma unroll
     for (int off = 16; off >= P; off >>= 1)
 #pragma unroll
-        for (int i = 0; i < P; ++i) a[i] += __shfl_xor_sync(0xffffffffu, a[i], off, 32);
+        for (int i = 0; i < P; ++i) a[i] += w32_shfl_xor(0xffffffffu, a[i], off, 32);
 #pragma unroll
     for (int half = P / 2; half >= 1; half >>= 1) {
         const bool up = (lane & half) != 0;
@@ -60,7 +62,7 @@ __device__ __forceinline__ float mmvf_warp_scatter(float (&a)[P]) {
         for (int i = 0; i < half; ++i) {
             const float mine = up ? a[i + half] : a[i];
             const float other = up ? a[i] : a[i + half];
-            a[i] = mine + __shfl_xor_sync(0xffffffffu, other, half, 32);
+            a[i] = mine + w32_shfl_xor(0xffffffffu, other, half, 32);
         }
     }
     return a[0];
@@ -176,12 +178,12 @@ __device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
         for (int i = 0; i < m / 2; ++i) {
             const float send = upper ? v[i] : v[i + m / 2];
             const float keep = upper ? v[i + m / 2] : v[i];
-            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+            v[i] = keep + w32_shfl_xor(0xffffffffu, send, o);
         }
     }
     float x = v[0];
 #pragma unroll
-    for (; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+    for (; o > 0; o >>= 1) x += w32_shfl_xor(0xffffffffu, x, o);
     return x;
 }
 
@@ -273,7 +275,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
     for (int r = 0; r < R; ++r) {
         first_weight[r] = t < npairs ? wr[r][t] : 0u;
         for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+            __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
     }
     pdl_wait();
     __shared__ float partials[R][NT][32];
@@ -334,11 +336,11 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
 int sm_count() {
     static int sms[64] = {};
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (dev < 0 || dev >= 64) return 1;
     if (sms[dev] == 0) {
         int v = 0;
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        hipDeviceGetAttribute(&v, hipDeviceAttributeMultiprocessorCount, dev);
         sms[dev] = v > 0 ? v : 1;
     }
     return sms[dev];
@@ -352,7 +354,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     if (n_tok < 1 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: even n_in/ldx, aligned pointers");
-    const cudaStream_t st = (cudaStream_t) stream;
+    const hipStream_t st = (hipStream_t) stream;
     // a window wider than one tile: tiles of 8 tokens side by side, two or four weight rows a block (each activation
     // row read once per block)
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
@@ -365,9 +367,9 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         if (rb == 32) launch_pdl(bf16_f32_mmvf_x2048_kernel<32>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
         else if (rb == 16) launch_pdl(bf16_f32_mmvf_x2048_kernel<16>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
         else launch_pdl(bf16_f32_mmvf_x2048_kernel<8>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
-        const cudaError_t r2 = cudaGetLastError();
-        if (r2 != cudaSuccess)
-            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(r2));
+        const hipError_t r2 = hipGetLastError();
+        if (r2 != hipSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + hipGetErrorString(r2));
         return;
     }
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
@@ -386,9 +388,9 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         MMVF_M(160); MMVF_M(192); MMVF_M(224); MMVF_M(256);
     }
 #undef MMVF_M
-    const cudaError_t result = cudaGetLastError();
-    if (result != cudaSuccess)
-        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
+    const hipError_t result = hipGetLastError();
+    if (result != hipSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + hipGetErrorString(result));
 }
 
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
@@ -401,7 +403,7 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
-    const cudaStream_t st = (cudaStream_t) stream;
+    const hipStream_t st = (hipStream_t) stream;
 #define MMVF_CASE(N) case N: \
     launch_pdl(bf16_f32_mmvf_kernel<N>, dim3((unsigned) n_out), dim3(N), 0, st, x, w, y, (int) n_in); break
     switch (mmvf_block_size(n_in)) {
@@ -415,9 +417,9 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         MMVF_CASE(256);
     }
 #undef MMVF_CASE
-    const cudaError_t result = cudaGetLastError();
-    if (result != cudaSuccess)
-        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf launch: ") + cudaGetErrorString(result));
+    const hipError_t result = hipGetLastError();
+    if (result != hipSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf launch: ") + hipGetErrorString(result));
 }
 
 
@@ -441,7 +443,7 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
         (ldx & 1) != 0 || !x || !w0 || !w1 || !y0 || !y1 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
         (reinterpret_cast<uintptr_t>(w0) & 3u) != 0 || (reinterpret_cast<uintptr_t>(w1) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_pair: even n_in/ldx, aligned pointers, rows in both");
-    const cudaStream_t st = (cudaStream_t) stream;
+    const hipStream_t st = (hipStream_t) stream;
     const int n_out = (int) (n0 + n1);
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
     // one tile: as few rows a block as keep the launch to one wave; wider windows: the multi kernel's choice
@@ -467,9 +469,9 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
 #undef MMVF_PC
 #undef MMVF_PR
 #undef MMVF_P
-    const cudaError_t result = cudaGetLastError();
-    if (result != cudaSuccess)
-        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + cudaGetErrorString(result));
+    const hipError_t result = hipGetLastError();
+    if (result != hipSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + hipGetErrorString(result));
 }
 
 }  // namespace basalt::kernels

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/dspark.hpp - Inkling 2's DSpark drafter (the checkpoint's mtp.safetensors, the pack's dspark.*
 // tensors): three dense layers over a block of the anchor and seven mask rows, reading context keys and values made from
 // the target's features, then a recurrent Markov head over the target's head. The inference reference is vLLM's
@@ -43,7 +44,7 @@
 #include "basalt/program/options.hpp"
 #include "models/inkling2/pack.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -280,9 +281,9 @@ private:
     bool drawn_active_ = false;
     int drawn_n_ = 0;
     float* frc_ = nullptr;                  ///< the Markov head's context of the block (block inputs copy it)
-    cudaGraphExec_t g_stage_[kDsMaxLayers] = {};
-    cudaGraphExec_t g_head_[kDsBlock] = {};
-    cudaGraphExec_t g_head_tail_[kDsBlock] = {};
+    hipGraphExec_t g_stage_[kDsMaxLayers] = {};
+    hipGraphExec_t g_head_[kDsBlock] = {};
+    hipGraphExec_t g_head_tail_[kDsBlock] = {};
     bool graphs_ = true;
     float* conf_h_ = nullptr;
     // the host's record: positions [lo_, hi_) have their context in the caches; a block is in flight

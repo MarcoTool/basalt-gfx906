@@ -1,10 +1,12 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/window_gemm.cu - see include/basalt/kernels/window_gemm.hpp: the activation packs, the plan and the
 // dispatch to the kernel instantiations (window_gemm_f8.cu, window_gemm_nvfp4.cu).
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "window_gemm_kernels.hpp"
 
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <atomic>
@@ -22,9 +24,9 @@ using detail::Args;
 using detail::Kernel;
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "%s: %s", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -39,7 +41,7 @@ constexpr int kPackThreads = 512;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += w32_shfl_xor(0xffffffffu, v, o);
     return v;
 }
 // as dense_ops' block_sum (the same order, so norm_pack matches rms_norm_rows bit for bit)
@@ -71,8 +73,8 @@ __global__ void __launch_bounds__(256) pack_vec4_kernel(const float4* __restrict
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
     const float4 v = x[i];
-    const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
-    const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+    const __hip_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+    const __hip_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
     uint2 r;
     r.x = *reinterpret_cast<const unsigned*>(&a);
     r.y = *reinterpret_cast<const unsigned*>(&b);
@@ -117,10 +119,10 @@ __global__ void __launch_bounds__(kPackVecThreads) norm_pack_bf16_vec8_kernel(co
     for (int j = 0; j < kPackVecMaxChunks; ++j) {
         if (j < n_held) {
             const uint4 raw = xr[tid + j * kPackVecThreads];
-            const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
-            const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
-            const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&raw.z);
-            const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&raw.w);
+            const __hip_bfloat162 b0 = *reinterpret_cast<const __hip_bfloat162*>(&raw.x);
+            const __hip_bfloat162 b1 = *reinterpret_cast<const __hip_bfloat162*>(&raw.y);
+            const __hip_bfloat162 b2 = *reinterpret_cast<const __hip_bfloat162*>(&raw.z);
+            const __hip_bfloat162 b3 = *reinterpret_cast<const __hip_bfloat162*>(&raw.w);
             const float2 f0 = __bfloat1622float2(b0);
             const float2 f1 = __bfloat1622float2(b1);
             const float2 f2 = __bfloat1622float2(b2);
@@ -148,10 +150,10 @@ __global__ void __launch_bounds__(kPackVecThreads) norm_pack_bf16_vec8_kernel(co
                 yr[2 * idx] = y0;
                 yr[2 * idx + 1] = y1;
             }
-            const __nv_bfloat162 c0 = __floats2bfloat162_rn(y0.x, y0.y);
-            const __nv_bfloat162 c1 = __floats2bfloat162_rn(y0.z, y0.w);
-            const __nv_bfloat162 c2 = __floats2bfloat162_rn(y1.x, y1.y);
-            const __nv_bfloat162 c3 = __floats2bfloat162_rn(y1.z, y1.w);
+            const __hip_bfloat162 c0 = __floats2bfloat162_rn(y0.x, y0.y);
+            const __hip_bfloat162 c1 = __floats2bfloat162_rn(y0.z, y0.w);
+            const __hip_bfloat162 c2 = __floats2bfloat162_rn(y1.x, y1.y);
+            const __hip_bfloat162 c3 = __floats2bfloat162_rn(y1.z, y1.w);
             uint4 r;
             r.x = *reinterpret_cast<const unsigned*>(&c0);
             r.y = *reinterpret_cast<const unsigned*>(&c1);
@@ -222,12 +224,12 @@ int sm_count() {
     static std::mutex mu;
     static std::map<int, int> known;
     int dev = plan_dev.load(std::memory_order_relaxed);
-    if (dev < 0) cudaGetDevice(&dev);
+    if (dev < 0) hipGetDevice(&dev);
     std::lock_guard<std::mutex> lock(mu);
     const auto it = known.find(dev);
     if (it != known.end()) return it->second;
     int v = 0;
-    cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+    hipDeviceGetAttribute(&v, hipDeviceAttributeMultiprocessorCount, dev);
     return known[dev] = v > 0 ? v : 1;
 }
 
@@ -237,7 +239,7 @@ int resident(const Kernel& k) {
     static std::mutex mu;
     static std::map<std::pair<int, const void*>, int> known;   // per device and kernel: blocks per SM
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     int per_sm = 0;
     {
         std::lock_guard<std::mutex> lock(mu);
@@ -245,8 +247,8 @@ int resident(const Kernel& k) {
         if (it != known.end()) {
             per_sm = it->second;
         } else {
-            cudaFuncSetAttribute(k.fn, cudaFuncAttributeMaxDynamicSharedMemorySize, k.smem);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.fn, k.threads, k.smem);
+            hipFuncSetAttribute(reinterpret_cast<const void*>(k.fn), hipFuncAttributeMaxDynamicSharedMemorySize, k.smem);
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.fn, k.threads, k.smem);
             check("window gemm: occupancy");
             per_sm = known[{dev, (const void*) k.fn}] = std::max(1, per_sm);
         }
@@ -352,7 +354,7 @@ __global__ void q8_planes_kernel(const uint8_t* __restrict__ src, int64_t rows, 
 void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream) {
     if (K % 32 != 0) refuse("Q8 planes of K not a multiple of 32", Call{});
     const int64_t n = rows * (K / 32);
-    q8_planes_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) blocks, rows, K, (uint8_t*) planes);
+    q8_planes_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (hipStream_t) stream>>>((const uint8_t*) blocks, rows, K, (uint8_t*) planes);
     check("window gemm: q8 planes");
 }
 
@@ -363,10 +365,10 @@ void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* strea
     const int64_t n = (int64_t) T * K;
     if (ld_x == K && (K & 3) == 0 && (((uintptr_t) x | (uintptr_t) act) & 15) == 0) {
         const int64_t n4 = n >> 2;
-        launch_pdl(pack_vec4_kernel, dim3((unsigned) ((n4 + 255) / 256)), dim3(256), 0, (cudaStream_t) stream,
+        launch_pdl(pack_vec4_kernel, dim3((unsigned) ((n4 + 255) / 256)), dim3(256), 0, (hipStream_t) stream,
                    reinterpret_cast<const float4*>(x), n4, reinterpret_cast<uint2*>(act));
     } else {
-        launch_pdl(pack_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, ld_x, K, n,
+        launch_pdl(pack_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (hipStream_t) stream, x, ld_x, K, n,
                    (uint16_t*) act);
     }
     check("window gemm: pack");
@@ -374,7 +376,7 @@ void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* strea
 
 void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream) {
     if (T <= 0) return;
-    launch_pdl(norm_pack_kernel<float>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K, (uint16_t*) act, xn);
+    launch_pdl(norm_pack_kernel<float>, dim3(T), dim3(kPackThreads), 0, (hipStream_t) stream, x, w, eps, K, (uint16_t*) act, xn);
     check("window gemm: norm_pack");
 }
 
@@ -382,11 +384,11 @@ void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, v
     if (T <= 0) return;
     if ((K & 7) == 0 && K <= (int64_t) kPackVecMaxChunks * kPackVecThreads * 8 &&
         (((uintptr_t) x | (uintptr_t) w | (uintptr_t) act | (uintptr_t) xn) & 15) == 0) {
-        launch_pdl(norm_pack_bf16_vec8_kernel, dim3(T), dim3(kPackVecThreads), 0, (cudaStream_t) stream,
+        launch_pdl(norm_pack_bf16_vec8_kernel, dim3(T), dim3(kPackVecThreads), 0, (hipStream_t) stream,
                    reinterpret_cast<const uint4*>(x), reinterpret_cast<const float4*>(w), eps, K,
                    reinterpret_cast<uint4*>(act), reinterpret_cast<float4*>(xn));
     } else {
-        launch_pdl(norm_pack_kernel<uint16_t>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K,
+        launch_pdl(norm_pack_kernel<uint16_t>, dim3(T), dim3(kPackThreads), 0, (hipStream_t) stream, x, w, eps, K,
                    (uint16_t*) act, xn);
     }
     check("window gemm: norm_pack");
@@ -462,7 +464,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     a.partial = ws.partial;
     a.tickets = ws.tickets;
     launch_pdl(k.fn, dim3((unsigned) p.grid), dim3((unsigned) k.threads), (size_t) k.smem,
-               (cudaStream_t) stream, a);
+               (hipStream_t) stream, a);
     check("window gemm");
 }
 

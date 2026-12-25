@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/dspark_parity.cpp - the DSpark drafter's kernels against plain CPU references (double
 // accumulation) at the drafter's geometry: the target features' mixes (and a row's bits alone), the block's inputs, the
 // Markov recurrence, the screened head over the whole vocabulary (against its exact rows, its tie rule), the head folds and
@@ -10,8 +11,8 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -41,20 +42,20 @@ std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) {
 }
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
-    cudaMalloc(&p, h.size() * sizeof(T) + 16);
-    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    hipMalloc(&p, h.size() * sizeof(T) + 16);
+    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice);
     return p;
 }
 template <class T> std::vector<T> host(const T* d, size_t n) {
     std::vector<T> h(n);
-    cudaDeviceSynchronize();
-    basalt::core::device_copy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
+    hipDeviceSynchronize();
+    basalt::core::device_copy(h.data(), d, n * sizeof(T), hipMemcpyDeviceToHost);
     return h;
 }
 template <class T> T* zeros(size_t n) {
     T* p = nullptr;
-    cudaMalloc(&p, n * sizeof(T) + 16);
-    cudaMemset(p, 0, n * sizeof(T) + 16);
+    hipMalloc(&p, n * sizeof(T) + 16);
+    hipMemset(p, 0, n * sizeof(T) + 16);
     return p;
 }
 uint16_t to_bf16(float f) {   // round to nearest even
@@ -98,10 +99,10 @@ void check(const char* what, bool ok) {
 }
 double time_us(const std::function<void()>& f, int n = 50) {
     f();
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n; ++i) f();
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / n;
 }
 void timing(const char* what, double us, double bytes) {
@@ -261,17 +262,17 @@ void test_markov_step() {
     const size_t q8b = basalt::kernels::native_q8_1_bytes(kDsRank, 1);
     void* d_lq_fused = zeros<uint8_t>(q8b);
     void* d_lq_ref = zeros<uint8_t>(q8b);
-    cudaStream_t qs = nullptr;
-    cudaStreamCreate(&qs);
+    hipStream_t qs = nullptr;
+    hipStreamCreate(&qs);
     dspark_markov_step(d_ch, d_cf, d_b, d_wsp, d_w1 + (size_t) prev * kDsRank, d_state, d_out, d_lat, qs, d_lq_fused);
     basalt::kernels::native_quantize_q8_1(d_lat, d_lq_ref, kDsRank, 1, qs);
-    cudaStreamSynchronize(qs);
-    cudaStreamDestroy(qs);
+    hipStreamSynchronize(qs);
+    hipStreamDestroy(qs);
     const auto h_fused = host<uint8_t>((const uint8_t*) d_lq_fused, q8b);
     const auto h_ref = host<uint8_t>((const uint8_t*) d_lq_ref, q8b);
     check("Markov step (fused q8_1)", h_fused == h_ref);
-    cudaFree(d_lq_fused);
-    cudaFree(d_lq_ref);
+    hipFree(d_lq_fused);
+    hipFree(d_lq_ref);
     const double us = time_us([&] { dspark_markov_step(d_ch, d_cf, d_b, d_wsp, d_w1 + (size_t) prev * kDsRank, d_state, d_out, d_lat, nullptr, nullptr); });
     timing("Markov step", us, (double) kDsRnn * 2 * kDsRank * 2 + 3.0 * kDsRnn * 4);
 }
@@ -403,8 +404,8 @@ void test_head() {
                 prob_bad += std::fabs(cf[i] - 1.0 / z) > 0.05 && rel > 0.1;
             }
         }
-        cudaFree(d_hq);
-        cudaFree(d_lq);
+        hipFree(d_hq);
+        hipFree(d_lq);
         return ids;
     };
     // the exact logits against a CPU reference on a few rows
@@ -426,8 +427,8 @@ void test_head() {
             ref.push_back(30.0 * std::tanh((a + b + fb[(size_t) v]) / 30.0));
         }
         report("head: exact logits", got, ref, 1e-5);
-        cudaFree(d_hq);
-        cudaFree(d_lq);
+        hipFree(d_hq);
+        hipFree(d_lq);
     }
     for (int t = 0; t < 12; ++t) {
         std::vector<int64_t> plant(R);
@@ -449,9 +450,9 @@ void test_head() {
         std::memcpy(&h2[(size_t) 777 * (E / 32) * 34], &head[(size_t) 150000 * (E / 32) * 34], (size_t) (E / 32) * 34);
         std::memcpy(&f2[(size_t) 777 * (kDsRank / 32) * 34], &fold[(size_t) 150000 * (kDsRank / 32) * 34], (size_t) (kDsRank / 32) * 34);
         fb2[777] = fb[150000];
-        basalt::core::device_copy(d_head, h2.data(), h2.size(), cudaMemcpyHostToDevice);
-        basalt::core::device_copy(d_fold, f2.data(), f2.size(), cudaMemcpyHostToDevice);
-        basalt::core::device_copy(d_fb, fb2.data(), fb2.size() * 4, cudaMemcpyHostToDevice);
+        basalt::core::device_copy(d_head, h2.data(), h2.size(), hipMemcpyHostToDevice);
+        basalt::core::device_copy(d_fold, f2.data(), f2.size(), hipMemcpyHostToDevice);
+        basalt::core::device_copy(d_fb, fb2.data(), fb2.size() * 4, hipMemcpyHostToDevice);
         dspark_screen_pack(d_head, E, V, d_hsc, nullptr);
         dspark_screen_pack(d_fold, kDsRank, V, d_fsc, nullptr);
         dspark_screen_order(d_fb, V, d_fbp, nullptr);
@@ -460,9 +461,9 @@ void test_head() {
         bool ok = differ == 0;
         for (int i = 0; i < R; ++i) ok = ok && ids[i] == 777;
         check("head: a tie takes the lower row", ok);
-        basalt::core::device_copy(d_head, head.data(), head.size(), cudaMemcpyHostToDevice);
-        basalt::core::device_copy(d_fold, fold.data(), fold.size(), cudaMemcpyHostToDevice);
-        basalt::core::device_copy(d_fb, fb.data(), fb.size() * 4, cudaMemcpyHostToDevice);
+        basalt::core::device_copy(d_head, head.data(), head.size(), hipMemcpyHostToDevice);
+        basalt::core::device_copy(d_fold, fold.data(), fold.size(), hipMemcpyHostToDevice);
+        basalt::core::device_copy(d_fb, fb.data(), fb.size() * 4, hipMemcpyHostToDevice);
         dspark_screen_pack(d_head, E, V, d_hsc, nullptr);
         dspark_screen_pack(d_fold, kDsRank, V, d_fsc, nullptr);
         dspark_screen_order(d_fb, V, d_fbp, nullptr);
@@ -499,9 +500,9 @@ void test_head() {
     {
         uint16_t* h_w1 = nullptr;
         uint16_t* d_w1_mapped = nullptr;
-        cudaHostAlloc((void**) &h_w1, w1.size() * 2, cudaHostAllocMapped | cudaHostAllocPortable);
+        hipHostAlloc((void**) &h_w1, w1.size() * 2, hipHostMallocMapped | hipHostMallocPortable);
         std::memcpy(h_w1, w1.data(), w1.size() * 2);
-        cudaHostGetDevicePointer((void**) &d_w1_mapped, h_w1, 0);
+        hipHostGetDevicePointer((void**) &d_w1_mapped, h_w1, 0);
         DsDrawMeta dm_h{};
         dm_h.pos = 100;
         dm_h.temperature = 1.0f;
@@ -511,8 +512,8 @@ void test_head() {
         dm_h.min_keep = 1;
         dm_h.seed = 424242ull;
         DsDrawMeta* d_dm = nullptr;
-        cudaMalloc(&d_dm, sizeof(DsDrawMeta));
-        cudaMemcpy(d_dm, &dm_h, sizeof(DsDrawMeta), cudaMemcpyHostToDevice);
+        hipMalloc(&d_dm, sizeof(DsDrawMeta));
+        hipMemcpy(d_dm, &dm_h, sizeof(DsDrawMeta), hipMemcpyHostToDevice);
         int32_t* d_qids = zeros<int32_t>((size_t) R * kDsQMax);
         float* d_qp = zeros<float>((size_t) R * kDsQMax);
         dspark_head_base(h, d_hq, R, d_approx, nullptr);
@@ -547,8 +548,8 @@ void test_head() {
                                  nullptr, d_dm, d_qids + (size_t) i * kDsQMax, d_qp + (size_t) i * kDsQMax);
         });
         timing("head, 7 drafts (mapped w1, drawn)", us_m, (double) dspark_screen_bytes(E, V) + R * (double) dspark_screen_bytes(kDsRank, V));
-        cudaFree(d_dm); cudaFree(d_qids); cudaFree(d_qp);
-        cudaFreeHost(h_w1);
+        hipFree(d_dm); hipFree(d_qids); hipFree(d_qp);
+        hipHostFree(h_w1);
     }
 }
 
@@ -666,8 +667,8 @@ void test_head_batch() {
     const size_t lrow = basalt::kernels::native_q8_1_bytes(kDsRank, 1);
     const size_t scr_stride = (dspark_head_scratch_bytes(V) + 255) & ~(size_t) 255;
 
-    cudaStream_t st = nullptr;
-    cudaStreamCreate(&st);
+    hipStream_t st = nullptr;
+    hipStreamCreate(&st);
 
     std::vector<int32_t> ref_ids((size_t) BMax * 8, 0);
     std::vector<float> ref_conf((size_t) BMax * 8, 0.f);
@@ -682,9 +683,9 @@ void test_head_batch() {
         int32_t *s_prev = zeros<int32_t>(1), *s_ids = zeros<int32_t>(8);
         float* s_conf = zeros<float>(8);
         for (int b = 0; b < BMax; ++b) {
-            cudaMemsetAsync(s_st, 0, 2 * kDsRank * 4, st);
-            cudaMemcpyAsync(s_prev, &anchors[b], 4, cudaMemcpyHostToDevice, st);
-            cudaMemcpyAsync(s_w1r, w1.data() + (size_t) anchors[b] * kDsRank, kDsRank * 2, cudaMemcpyHostToDevice, st);
+            hipMemsetAsync(s_st, 0, 2 * kDsRank * 4, st);
+            hipMemcpyAsync(s_prev, &anchors[b], 4, hipMemcpyHostToDevice, st);
+            hipMemcpyAsync(s_w1r, w1.data() + (size_t) anchors[b] * kDsRank, kDsRank * 2, hipMemcpyHostToDevice, st);
             basalt::kernels::native_quantize_q8_1(d_hd + (size_t) b * R * E, s_hq, E, R, st);
             dspark_head_base(h, s_hq, R, s_approx, st);
             basalt::kernels::bf16_gemv_fp32_mmvf_multi(d_hd + (size_t) b * R * E, E, d_wh, s_ch, kDsRnn, E, kDsRnn, R, st);
@@ -695,15 +696,15 @@ void test_head_batch() {
                 basalt::kernels::native_quantize_q8_1(s_lat, s_lq + i * lrow, kDsRank, 1, st);
                 dspark_head_pick(h, s_hq, s_lq + i * lrow, s_approx, i, s_scr, s_prev, s_ids, s_conf, d_w1, s_w1r, st);
             }
-            cudaStreamSynchronize(st);
+            hipStreamSynchronize(st);
             const auto gi = host(s_ids, R);
             const auto gc = host(s_conf, R);
             std::copy(gi.begin(), gi.end(), ref_ids.begin() + (size_t) b * 8);
             std::copy(gc.begin(), gc.end(), ref_conf.begin() + (size_t) b * 8);
         }
-        cudaFree(s_hq); cudaFree(s_lq); cudaFree(s_approx); cudaFree(s_ch); cudaFree(s_cf);
-        cudaFree(s_st); cudaFree(s_lat); cudaFree(s_w1r); cudaFree(s_scr);
-        cudaFree(s_prev); cudaFree(s_ids); cudaFree(s_conf);
+        hipFree(s_hq); hipFree(s_lq); hipFree(s_approx); hipFree(s_ch); hipFree(s_cf);
+        hipFree(s_st); hipFree(s_lat); hipFree(s_w1r); hipFree(s_scr);
+        hipFree(s_prev); hipFree(s_ids); hipFree(s_conf);
     }
 
     uint8_t* b_hq = zeros<uint8_t>((size_t) BMax * R * hrow);
@@ -721,12 +722,12 @@ void test_head_batch() {
     bool ok = true;
     for (const bool pdl_on : {false, true}) {
         for (const int B : {2, 4, 8, 64}) {
-            cudaMemsetAsync(b_st, 0, (size_t) B * 2 * kDsRank * 4, st);
-            cudaMemsetAsync(b_approx, 0x7f, (size_t) B * R * dspark_screen_rows(V) * 4, st);
-            cudaMemcpyAsync(b_prev, anchors.data(), (size_t) B * 4, cudaMemcpyHostToDevice, st);
+            hipMemsetAsync(b_st, 0, (size_t) B * 2 * kDsRank * 4, st);
+            hipMemsetAsync(b_approx, 0x7f, (size_t) B * R * dspark_screen_rows(V) * 4, st);
+            hipMemcpyAsync(b_prev, anchors.data(), (size_t) B * 4, hipMemcpyHostToDevice, st);
             for (int b = 0; b < B; ++b)
-                cudaMemcpyAsync(b_w1r + (size_t) b * kDsRank, w1.data() + (size_t) anchors[b] * kDsRank,
-                                kDsRank * 2, cudaMemcpyHostToDevice, st);
+                hipMemcpyAsync(b_w1r + (size_t) b * kDsRank, w1.data() + (size_t) anchors[b] * kDsRank,
+                                kDsRank * 2, hipMemcpyHostToDevice, st);
             {
                 basalt::kernels::PdlScope pdl(pdl_on, true);
                 for (int r0 = 0; r0 < B * R; r0 += 128)   // the quantizer takes 128 rows a call
@@ -743,7 +744,7 @@ void test_head_batch() {
                                            b_prev, b_ids, b_conf, d_w1, b_w1r, st);
                 }
             }
-            cudaStreamSynchronize(st);
+            hipStreamSynchronize(st);
             const auto gi = host(b_ids, (size_t) B * 8);
             const auto gc = host(b_conf, (size_t) B * 8);
             for (int b = 0; b < B; ++b) {
@@ -758,14 +759,14 @@ void test_head_batch() {
                                            b_w1r, st);
                 }));
 
-    cudaStreamDestroy(st);
-    cudaFree(b_cols);
-    cudaFree(b_hq); cudaFree(b_lq); cudaFree(b_approx); cudaFree(b_ch); cudaFree(b_cf);
-    cudaFree(b_st); cudaFree(b_lat); cudaFree(b_w1r); cudaFree(b_scr);
-    cudaFree(b_prev); cudaFree(b_ids); cudaFree(b_conf);
-    cudaFree(d_head); cudaFree(d_fold); cudaFree(d_fb); cudaFree(d_hsc); cudaFree(d_fsc); cudaFree(d_fbp);
-    cudaFree(d_wsp); cudaFree(d_wh); cudaFree(d_wf); cudaFree(d_w1); cudaFree(d_rb);
-    cudaFree(d_hd); cudaFree(d_frc);
+    hipStreamDestroy(st);
+    hipFree(b_cols);
+    hipFree(b_hq); hipFree(b_lq); hipFree(b_approx); hipFree(b_ch); hipFree(b_cf);
+    hipFree(b_st); hipFree(b_lat); hipFree(b_w1r); hipFree(b_scr);
+    hipFree(b_prev); hipFree(b_ids); hipFree(b_conf);
+    hipFree(d_head); hipFree(d_fold); hipFree(d_fb); hipFree(d_hsc); hipFree(d_fsc); hipFree(d_fbp);
+    hipFree(d_wsp); hipFree(d_wh); hipFree(d_wf); hipFree(d_w1); hipFree(d_rb);
+    hipFree(d_hd); hipFree(d_frc);
 }
 
 void test_combine_h() {
@@ -781,8 +782,8 @@ void test_combine_h() {
     uint8_t* d_q_batch = zeros<uint8_t>((size_t) B * qrow);
     uint8_t* d_q_ref = zeros<uint8_t>(qrow);
 
-    cudaStream_t qs = nullptr;
-    cudaStreamCreate(&qs);
+    hipStream_t qs = nullptr;
+    hipStreamCreate(&qs);
     // Reference on CPU: hd + out_w * lat + out_b, quantized via native_quantize_q8_1
     bool all_ok = true;
     const int step_i = 1;
@@ -802,7 +803,7 @@ void test_combine_h() {
         float* d_ref = dev(ref);
         basalt::kernels::native_quantize_q8_1(d_ref, d_q_ref, E, 1, qs);
         const auto h_ref = host(d_q_ref, qrow);
-        cudaFree(d_ref);
+        hipFree(d_ref);
         // Check dequantized values match within 1 Q8_1 step + fp32/bf16 rounding
         for (int blk = 0; blk < E / 32; ++blk) {
             __half h1, h2;
@@ -816,7 +817,7 @@ void test_combine_h() {
             }
         }
     }
-    cudaStreamDestroy(qs);
+    hipStreamDestroy(qs);
     check("dspark combine_h solo/batch == ref", all_ok);
     const double us = time_us([&] { dspark_combine_h(d_hd, d_lat, d_ow, d_ob, d_q_solo, nullptr); });
     timing("combine_h (1 draft)", us, (double) E * kDsRank * 2 + E * 8);
@@ -849,9 +850,9 @@ void test_combine_h() {
     }
     report("head_exact (fold==null, h_eff)", got_l, ref_l, 2e-4);
 
-    cudaFree(d_hd); cudaFree(d_lat); cudaFree(d_ob); cudaFree(d_ow);
-    cudaFree(d_q_solo); cudaFree(d_q_batch); cudaFree(d_q_ref);
-    cudaFree(d_head); cudaFree(d_logits);
+    hipFree(d_hd); hipFree(d_lat); hipFree(d_ob); hipFree(d_ow);
+    hipFree(d_q_solo); hipFree(d_q_batch); hipFree(d_q_ref);
+    hipFree(d_head); hipFree(d_logits);
 }
 
 // The batched head screen (int8 tensor cores) against dspark_head_base, bit for bit, for every row of count x n_max columns
@@ -860,8 +861,8 @@ void test_combine_h() {
 void test_head_base_batch() {
     const int64_t V = kVocab;
     const int CMax = 256;
-    cudaStream_t st = nullptr;
-    cudaStreamCreate(&st);
+    hipStream_t st = nullptr;
+    hipStreamCreate(&st);
     const auto head = q8_0_rows(V, E, 1.5e-4f, 2718u);
     uint8_t* d_head = dev(head);
     void* d_hsc = zeros<uint8_t>(dspark_screen_bytes(E, V));
@@ -887,7 +888,7 @@ void test_head_base_batch() {
     const int shapes[][2] = {{1, 1}, {1, 7}, {3, 5}, {16, 7}, {33, 3}, {64, 2}, {64, 4}, {36, 7}};
     for (const auto& sh : shapes) {
         const int count = sh[0], n_max = sh[1], c = count * n_max;
-        cudaMemset(got, 0x7f, (size_t) c * n_pad * 4);
+        hipMemset(got, 0x7f, (size_t) c * n_pad * 4);
         dspark_head_base_batch(h, d_hq, count, n_max, cols, got, st);
         const auto g = host(got, (size_t) c * n_pad);
         const bool same = std::memcmp(g.data(), want.data(), (size_t) c * n_pad * 4) == 0;
@@ -898,8 +899,8 @@ void test_head_base_batch() {
     for (const int c : {8, 128, 256})
         std::printf("  head base batch %3d columns: %8.1f us\n", c,
                     time_us([&] { dspark_head_base_batch(h, d_hq, c / 4 ? c / 4 : 1, c >= 4 ? 4 : c, cols, got, st); }));
-    cudaFree(d_head); cudaFree(d_hsc); cudaFree(d_hd); cudaFree(d_hq); cudaFree(ref); cudaFree(got); cudaFree(cols);
-    cudaStreamDestroy(st);
+    hipFree(d_head); hipFree(d_hsc); hipFree(d_hd); hipFree(d_hq); hipFree(ref); hipFree(got); hipFree(cols);
+    hipStreamDestroy(st);
 }
 
 // The cache writes of the commit (dspark_kv_commit_batch) and the block (dspark_block_qk_prep_batch) into the int8 cache
@@ -982,11 +983,11 @@ void test_kv_int8() {
                             host(k8[(size_t) b], cells), host(v8[(size_t) b], cells), host(ks[(size_t) b], scales),
                             host(vs[(size_t) b], scales));
         for (int b = 0; b < B; ++b) {
-            cudaFree(k16[(size_t) b]); cudaFree(v16[(size_t) b]); cudaFree(k8[(size_t) b]); cudaFree(v8[(size_t) b]);
-            cudaFree(ks[(size_t) b]); cudaFree(vs[(size_t) b]);
+            hipFree(k16[(size_t) b]); hipFree(v16[(size_t) b]); hipFree(k8[(size_t) b]); hipFree(v8[(size_t) b]);
+            hipFree(ks[(size_t) b]); hipFree(vs[(size_t) b]);
         }
     }
-    cudaFree(dkb); cudaFree(dvb); cudaFree(dq); cudaFree(dqn); cudaFree(dkn); cudaFree(dpos); cudaFree(dmeta); cudaFree(dqo);
+    hipFree(dkb); hipFree(dvb); hipFree(dq); hipFree(dqn); hipFree(dkn); hipFree(dpos); hipFree(dmeta); hipFree(dqo);
 }
 
 }  // namespace
@@ -994,7 +995,7 @@ void test_kv_int8() {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
+    if (hipGetDeviceCount(&n) != hipSuccess || n == 0) {
         std::printf("no GPU\n");
         return 77;
     }

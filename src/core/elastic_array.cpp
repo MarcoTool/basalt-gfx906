@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/core/elastic_array.cpp - see elastic_array.hpp.
 #include "basalt/core/elastic_array.hpp"
 
@@ -5,7 +6,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <limits>
@@ -14,10 +15,10 @@ namespace basalt::core {
 
 namespace {
 // The new bytes are zero before any other stream can read them.
-bool clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = nullptr) {
-    const cudaError_t clear = cudaMemsetAsync(data, 0, bytes, stream);
-    idle = cudaStreamSynchronize(stream) == cudaSuccess;
-    return clear == cudaSuccess && idle;
+bool clear_extent(void* data, uint64_t bytes, bool& idle, hipStream_t stream = nullptr) {
+    const hipError_t clear = hipMemsetAsync(data, 0, bytes, stream);
+    idle = hipStreamSynchronize(stream) == hipSuccess;
+    return clear == hipSuccess && idle;
 }
 }  // namespace
 
@@ -25,10 +26,10 @@ ElasticArray::~ElasticArray() {
     if (!base_) return;
     const OnDevice on_device(device_);
     if (plain_) {
-        cudaFree(base_);
+        hipFree(base_);
         return;
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) return;
+    if (hipDeviceSynchronize() != hipSuccess) return;
     for (const Extent& e : extents_) vmm::unmap(base_ + e.off, e.bytes, e.handle);
     vmm::release_range(base_, reserved_);
 }
@@ -36,8 +37,8 @@ ElasticArray::~ElasticArray() {
 bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules) {
     if (bytes == 0) bytes = 1;
     int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (hipGetDevice(&dev) != hipSuccess) {
+        (void) hipGetLastError();
         dev = -1;
     }
     if (vmm::supported()) {
@@ -58,15 +59,15 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
         }
     }
     void* p = nullptr;
-    if (cudaMalloc(&p, (size_t) bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (hipMalloc(&p, (size_t) bytes) != hipSuccess) {
+        (void) hipGetLastError();
         err = "out of device memory for the array";
         return false;
     }
     bool idle = false;
     if (!clear_extent(p, bytes, idle)) {
-        if (idle) cudaFree(p);
-        (void) cudaGetLastError();
+        if (idle) hipFree(p);
+        (void) hipGetLastError();
         err = "cannot initialize the array";
         return false;
     }
@@ -119,7 +120,7 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
         return false;
     }
     bool idle = false;
-    if (!clear_extent(base_ + backed_, n, idle, (cudaStream_t) stream)) {
+    if (!clear_extent(base_ + backed_, n, idle, (hipStream_t) stream)) {
         if (!idle) extents_.push_back({backed_, n, h});
         unusable_ = !idle || !vmm::unmap(base_ + backed_, n, h);
         err = "cannot initialize the array's new backing";
@@ -133,7 +134,7 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
 void ElasticArray::trim(uint64_t bytes) {
     if (unusable_ || plain_ || !base_ || extents_.empty() || extents_.back().off < bytes) return;
     const OnDevice on_device(device_);
-    if (cudaDeviceSynchronize() != cudaSuccess) {   // a reader may still use what would go
+    if (hipDeviceSynchronize() != hipSuccess) {   // a reader may still use what would go
         unusable_ = true;
         return;
     }

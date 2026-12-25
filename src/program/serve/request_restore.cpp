@@ -261,7 +261,7 @@ Flow Request::restore() {
         uint64_t need = runtime_.disk.load_bytes(on_disk);
         // the image is held only until its cells are on the card: the RAM guard's floor, as for a park to disk. The same
         // floor admits the read that leaves the K/V in its files, which holds less still.
-        const uint64_t floor = std::max<uint64_t>(runtime_.guard_floor, basalt::platform::ram_reserve());
+        const uint64_t floor = runtime_.guard_floor;
         const auto t0 = Clock::now();
         basalt::core::SavedConversation image;
         std::string de;

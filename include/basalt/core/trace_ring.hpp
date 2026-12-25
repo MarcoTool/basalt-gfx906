@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/core/trace_ring.hpp - the per-lane SPSC event rings trace::Scope and trace::mark feed (the consumer
 // is the flight recorder).  One fixed ring per orchestration lane: lane 0 is the command thread, lanes 1..15
 // are reserved for the other orchestration threads.  The rings live in one static table, allocated once by

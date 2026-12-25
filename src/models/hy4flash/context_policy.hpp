@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/hy4flash/context_policy.hpp - how long a context the latent caches can hold, free of CUDA so a CPU test can drive
 // it. The sparse layers keep a 16-bit row of every position and a pooled key per 4 positions; the window layers a ring. This sizes
 // the address range they may grow into and refuses a context whose first positions the card cannot back.

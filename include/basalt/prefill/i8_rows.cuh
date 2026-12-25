@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // include/basalt/prefill/i8_rows.cuh - device helpers that write activation rows straight into an i8_gemm plane, for
 // the kernel that produces the rows (its epilogue), in place of a separate quantize pass over them.
 //
@@ -11,7 +13,7 @@
 // them to FP16 first (round_f16) to keep that pass's bits; otherwise the FP32 values go in as they are.
 #pragma once
 
-#include <cuda_fp16.h>
+#include <hip/hip_fp16.h>
 #include <cstdint>
 
 namespace basalt::prefill::i8 {
@@ -31,7 +33,7 @@ __device__ __forceinline__ void codes4(int8_t* dst, float a, float b, float c, f
 
 __device__ __forceinline__ float warp_amax(float a) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, w32_shfl_xor(0xffffffffu, a, o));
     return a;
 }
 /// The amax of a block of NT threads (each passing its own values' amax), on every thread. `red`: NT / 32 floats of

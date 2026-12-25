@@ -1,10 +1,11 @@
+#include "hip/hip_runtime.h"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
@@ -93,17 +94,17 @@ int weights(Context& context) {
         basalt::log::warn("basalt generate", "the model's size not computed: %s", err.c_str());
     }
     void* arena = nullptr;
-    if (const cudaError_t ce = cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
+    if (const hipError_t ce = hipMalloc(&arena, pool_bytes); ce != hipSuccess) {
         // the arena is the first large allocation and its size does not depend on the context, so what is
         // missing is held by something else: say how much was free
-        cudaGetLastError();
+        hipGetLastError();
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
-        basalt::log::error("basalt generate", "cudaMalloc(%llu) for the weight arena failed (%s): %llu MiB of %llu "
+        basalt::log::error("basalt generate", "hipMalloc(%llu) for the weight arena failed (%s): %llu MiB of %llu "
                              "MiB VRAM free on this GPU. The arena is allocated first, before the KV and expert "
                              "caches: another program (or an engine that is still exiting) holds the rest - "
                              "nvidia-smi / rocm-smi lists them",
-                     (unsigned long long) pool_bytes, cudaGetErrorString(ce), (unsigned long long) (free_b >> 20),
+                     (unsigned long long) pool_bytes, hipGetErrorString(ce), (unsigned long long) (free_b >> 20),
                      (unsigned long long) (total_b >> 20));
         return 1;
     }
@@ -165,18 +166,18 @@ int weights(Context& context) {
     if (!dense_i8.empty()) {
         const uint64_t bytes = dense_i8.bytes(0, i8_hi, true);
         void* block = nullptr;
-        if (bytes > 0 && cudaMalloc(&block, bytes) != cudaSuccess) {
+        if (bytes > 0 && hipMalloc(&block, bytes) != hipSuccess) {
             basalt::log::error("basalt generate", "dense_i8: no room for %.0f MiB of int8 projections", (double) bytes / 1048576.0);
             return 1;
         }
         // the int8-row matrices' shared activation scratch (WeightRef::native_q8_1), as wide as the widest input
         void* i8_q8_1 = nullptr;
-        if (cudaMalloc(&i8_q8_1, basalt::kernels::native_q8_1_bytes(8192)) != cudaSuccess) {
+        if (hipMalloc(&i8_q8_1, basalt::kernels::native_q8_1_bytes(8192)) != hipSuccess) {
             basalt::log::error("basalt generate", "dense_i8: no room for the activation scratch");
             return 1;
         }
         int dev = 0;
-        cudaGetDevice(&dev);
+        hipGetDevice(&dev);
         if (!dense_i8.place(*context.model_file, wt, (uint8_t*) block, 0, i8_hi, true, dev, i8_q8_1, *context.reads, err)) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
@@ -200,9 +201,9 @@ int weights(Context& context) {
         mrope_host.resize((size_t) (cells * ranges) * 3);
         for (int64_t c = 0; c < cells * ranges; ++c)
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) (c % cells);
-        if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
-            basalt::core::device_copy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
-                cudaSuccess) {
+        if (hipMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != hipSuccess ||
+            basalt::core::device_copy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), hipMemcpyHostToDevice) !=
+                hipSuccess) {
             basalt::log::error("basalt generate", "cannot allocate the image position table");
             return 1;
         }
@@ -228,8 +229,8 @@ int weights(Context& context) {
     // The engine runs its captured graphs and kernels on its own stream, not the legacy default stream: every
     // session call - `session_capture`, `session_replay`, `session_token` and `session_loop` - is handed that stream,
     // because a launch through stream 0 carries a large fixed per-launch cost.
-    cudaStream_t main_stream = nullptr;
-    if (cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking) != cudaSuccess) {
+    hipStream_t main_stream = nullptr;
+    if (hipStreamCreateWithFlags(&main_stream, hipStreamNonBlocking) != hipSuccess) {
         basalt::log::error("basalt generate", "cannot create the main stream");
         return 1;
     }

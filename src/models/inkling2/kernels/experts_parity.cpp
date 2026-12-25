@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/experts_parity.cpp - the tensor-core routed experts (experts_gate_up, then experts_down with
 // the finish in its blocks) at the real geometry (2304 x 1152, 128 experts, top 8, the softcapped SwiGLU), NVFP4 and MXFP8:
 //   - against the plain CPU reference: the dequantized weights and the activation rows as the kernels read them (f16 /
@@ -18,9 +19,9 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -46,19 +47,19 @@ int failures = 0;
 
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
-    cudaMalloc(&p, h.size() * sizeof(T) + 64);
-    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    hipMalloc(&p, h.size() * sizeof(T) + 64);
+    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice);
     return p;
 }
 template <class T> std::vector<T> host(const T* d, size_t n) {
     std::vector<T> h(n);
-    basalt::core::device_copy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
+    basalt::core::device_copy(h.data(), d, n * sizeof(T), hipMemcpyDeviceToHost);
     return h;
 }
 template <class T> T* zeros(size_t n) {
     T* p = nullptr;
-    cudaMalloc(&p, n * sizeof(T) + 64);
-    cudaMemset(p, 0, n * sizeof(T) + 64);
+    hipMalloc(&p, n * sizeof(T) + 64);
+    hipMemset(p, 0, n * sizeof(T) + 64);
     return p;
 }
 std::vector<float> randn(size_t n, float s, float mean = 0.f) {
@@ -297,7 +298,7 @@ std::vector<double> reference(const Experts& X, const Call& c, int r0, int n, co
     return out;
 }
 
-void run(const Experts& X, Call& c, const MoeFinish& f, const unsigned long long* table, cudaStream_t st) {
+void run(const Experts& X, Call& c, const MoeFinish& f, const unsigned long long* table, hipStream_t st) {
     bk::moe_plan(c.d_ids, c.rows, K, NE, table, c.ptr, c.start, c.ng, c.dst, c.tok, st);
     ExpertCall e = expert_call(X, c, table);
     experts_gate_up(e, st);
@@ -308,8 +309,8 @@ void test_format(int type) {
     const char* tag = type == 40 ? "NVFP4" : "MXFP8";
     const bool bf = type == 46;
     const Experts X = make_experts(type);
-    cudaStream_t st;
-    cudaStreamCreate(&st);
+    hipStream_t st;
+    hipStreamCreate(&st);
     char name[96];
 
     // a single conversation's window of 4 rows: the CPU reference and the kernels it replaces
@@ -318,7 +319,7 @@ void test_format(int type) {
         const std::vector<float> ring0 = randn((size_t) kConvRing * E, 0.4f);
         float* ring = dev(ring0);
         run(X, c, finish_of(c, ring), X.dtable, st);
-        cudaStreamSynchronize(st);
+        hipStreamSynchronize(st);
         const std::vector<float> got = host(c.out, (size_t) c.rows * E);
         const std::vector<double> ref = reference(X, c, 0, c.rows, ring0);
         std::snprintf(name, sizeof name, "experts %s: vs CPU (4 rows)", tag);
@@ -334,7 +335,7 @@ void test_format(int type) {
         bk::native_expert_grouped(X.L, c.ptr, c.start, c.ng, c.dst, c.tok, NE, c.rows * K, xq, scr, rows_old, st);
         moe_combine(rows_old, c.d_w, c.rows, K, y, st);
         post_conv(y, c.d_pos, c.d_taps, ring_old, c.d_resid, c.rows, out_old, st);
-        cudaStreamSynchronize(st);
+        hipStreamSynchronize(st);
         const std::vector<float> old = host(out_old, (size_t) c.rows * E);
         std::snprintf(name, sizeof name, "  the replaced kernels vs CPU");
         report(name, old, ref, 2e-2);
@@ -350,7 +351,7 @@ void test_format(int type) {
         Call c = make_call(R, bf, 0);
         for (int sg = 0; sg < S; ++sg)
             for (int t = 0; t < T; ++t) c.pos[(size_t) (sg * T + t)] = 40 + 13 * sg + t;
-        basalt::core::device_copy(c.d_pos, c.pos.data(), c.pos.size() * 4, cudaMemcpyHostToDevice);
+        basalt::core::device_copy(c.d_pos, c.pos.data(), c.pos.size() * 4, hipMemcpyHostToDevice);
         std::vector<std::vector<float>> rings(S);
         Segments segs;
         segs.at.n = S;
@@ -364,32 +365,32 @@ void test_format(int type) {
         MoeFinish f = finish_of(c, d_rings[0]);
         f.seg = segs;
         run(X, c, f, X.dtable, st);
-        cudaStreamSynchronize(st);
+        hipStreamSynchronize(st);
         const std::vector<float> batch = host(c.out, (size_t) R * E);
         bool same = true;
         for (int sg = 0; sg < S && same; ++sg) {
             Call one = make_call(T, bf, 0);
             std::copy(c.ids.begin() + (size_t) sg * T * K, c.ids.begin() + (size_t) (sg + 1) * T * K, one.ids.begin());
             std::copy(c.w.begin() + (size_t) sg * T * K, c.w.begin() + (size_t) (sg + 1) * T * K, one.w.begin());
-            basalt::core::device_copy(one.d_ids, one.ids.data(), one.ids.size() * 4, cudaMemcpyHostToDevice);
-            basalt::core::device_copy(one.d_w, one.w.data(), one.w.size() * 4, cudaMemcpyHostToDevice);
-            basalt::core::device_copy(one.xh, c.xh + (size_t) sg * T * E, (size_t) T * E * 2, cudaMemcpyDeviceToDevice);
-            basalt::core::device_copy(one.d_resid, c.d_resid + (size_t) sg * T * E, (size_t) T * E * 4, cudaMemcpyDeviceToDevice);
-            basalt::core::device_copy(one.d_taps, c.d_taps, (size_t) E * kConv * 4, cudaMemcpyDeviceToDevice);
-            basalt::core::device_copy(one.d_pos, c.d_pos + sg * T, (size_t) T * 4, cudaMemcpyDeviceToDevice);
+            basalt::core::device_copy(one.d_ids, one.ids.data(), one.ids.size() * 4, hipMemcpyHostToDevice);
+            basalt::core::device_copy(one.d_w, one.w.data(), one.w.size() * 4, hipMemcpyHostToDevice);
+            basalt::core::device_copy(one.xh, c.xh + (size_t) sg * T * E, (size_t) T * E * 2, hipMemcpyDeviceToDevice);
+            basalt::core::device_copy(one.d_resid, c.d_resid + (size_t) sg * T * E, (size_t) T * E * 4, hipMemcpyDeviceToDevice);
+            basalt::core::device_copy(one.d_taps, c.d_taps, (size_t) E * kConv * 4, hipMemcpyDeviceToDevice);
+            basalt::core::device_copy(one.d_pos, c.d_pos + sg * T, (size_t) T * 4, hipMemcpyDeviceToDevice);
             float* ring1 = dev(rings[(size_t) sg]);
             run(X, one, finish_of(one, ring1), X.dtable, st);
-            cudaStreamSynchronize(st);
+            hipStreamSynchronize(st);
             same = !std::memcmp(host(one.out, (size_t) T * E).data(), batch.data() + (size_t) sg * T * E, (size_t) T * E * 4) &&
                    host(ring1, (size_t) kConvRing * E) == host(d_rings[(size_t) sg], (size_t) kConvRing * E);
             // the same rows alone through the chain with RAM experts (the down's rows, then the finish)
             float* ring2 = dev(rings[(size_t) sg]);
-            cudaMemset(one.out, 0, (size_t) T * E * 4);
+            hipMemset(one.out, 0, (size_t) T * E * 4);
             const ExpertCall e1 = expert_call(X, one, X.dtable);
             experts_gate_up(e1, st);
             experts_down_rows(e1, finish_of(one, ring2), T, st);
             experts_finish(e1, finish_of(one, ring2), T, st);
-            cudaStreamSynchronize(st);
+            hipStreamSynchronize(st);
             same = same && !std::memcmp(host(one.out, (size_t) T * E).data(), batch.data() + (size_t) sg * T * E, (size_t) T * E * 4) &&
                    host(ring2, (size_t) kConvRing * E) == host(d_rings[(size_t) sg], (size_t) kConvRing * E);
         }
@@ -405,8 +406,8 @@ void test_format(int type) {
         const std::vector<float> ring0 = randn((size_t) kConvRing * E, 0.4f);
         const auto chain = [&](Call& c, bool rows_path) {   // outputs, ring and the down's rows; the outputs poisoned first
             float* ring = dev(ring0);
-            cudaMemset(c.out, 0xff, (size_t) c.rows * E * 4);
-            cudaMemset(c.part, 0xff, (size_t) c.rows * K * E * 4);
+            hipMemset(c.out, 0xff, (size_t) c.rows * E * 4);
+            hipMemset(c.part, 0xff, (size_t) c.rows * K * E * 4);
             const MoeFinish f = finish_of(c, ring);
             bk::moe_plan(c.d_ids, c.rows, K, NE, X.dtable, c.ptr, c.start, c.ng, c.dst, c.tok, st);
             const ExpertCall e = expert_call(X, c, X.dtable);
@@ -417,7 +418,7 @@ void test_format(int type) {
             } else {
                 experts_down(e, f, c.rows, st);
             }
-            cudaStreamSynchronize(st);
+            hipStreamSynchronize(st);
             return std::make_tuple(host(c.out, (size_t) c.rows * E), host(ring, (size_t) kConvRing * E),
                                    host(c.part, (size_t) c.rows * K * E));
         };
@@ -433,11 +434,11 @@ void test_format(int type) {
             std::copy(c8.x.begin(), c8.x.begin() + (size_t) t * E, one.x.begin());
             std::copy(c8.resid.begin(), c8.resid.begin() + (size_t) t * E, one.resid.begin());
             one.taps = c8.taps;
-            basalt::core::device_copy(one.d_ids, one.ids.data(), one.ids.size() * 4, cudaMemcpyHostToDevice);
-            basalt::core::device_copy(one.d_w, one.w.data(), one.w.size() * 4, cudaMemcpyHostToDevice);
-            basalt::core::device_copy(one.xh, c8.xh, (size_t) t * E * 2, cudaMemcpyDeviceToDevice);
-            basalt::core::device_copy(one.d_resid, one.resid.data(), one.resid.size() * 4, cudaMemcpyHostToDevice);
-            basalt::core::device_copy(one.d_taps, one.taps.data(), one.taps.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(one.d_ids, one.ids.data(), one.ids.size() * 4, hipMemcpyHostToDevice);
+            basalt::core::device_copy(one.d_w, one.w.data(), one.w.size() * 4, hipMemcpyHostToDevice);
+            basalt::core::device_copy(one.xh, c8.xh, (size_t) t * E * 2, hipMemcpyDeviceToDevice);
+            basalt::core::device_copy(one.d_resid, one.resid.data(), one.resid.size() * 4, hipMemcpyHostToDevice);
+            basalt::core::device_copy(one.d_taps, one.taps.data(), one.taps.size() * 4, hipMemcpyHostToDevice);
             // the ring the t rows leave: ring0 with their slots as the 8-row window wrote them
             std::vector<float> ring_t = ring0;
             for (int r = 0; r < t; ++r) {
@@ -472,7 +473,7 @@ void test_format(int type) {
         const std::vector<float> ring0 = randn((size_t) kConvRing * E, 0.4f);
         float* ring = dev(ring0);
         run(X, c, finish_of(c, ring), X.dtable, st);
-        cudaStreamSynchronize(st);
+        hipStreamSynchronize(st);
         const std::vector<float> all_on = host(c.out, (size_t) c.rows * E);
         const std::vector<float> part = host(c.part, (size_t) c.rows * K * E);
         std::vector<unsigned long long> off = X.table;
@@ -485,14 +486,14 @@ void test_format(int type) {
         std::vector<float> pre((size_t) c.rows * K * E, 0.f);   // the off-card pairs' rows, as the merge leaves them
         for (int i = 0; i < c.rows * K; ++i)
             if (!off[(size_t) c.ids[(size_t) i]]) std::copy(part.begin() + (size_t) i * E, part.begin() + (size_t) (i + 1) * E, pre.begin() + (size_t) i * E);
-        basalt::core::device_copy(c2.part, pre.data(), pre.size() * 4, cudaMemcpyHostToDevice);
+        basalt::core::device_copy(c2.part, pre.data(), pre.size() * 4, hipMemcpyHostToDevice);
         float* ring2 = dev(ring0);
         bk::moe_plan(c2.d_ids, c2.rows, K, NE, doff, c2.ptr, c2.start, c2.ng, c2.dst, c2.tok, st);
         ExpertCall e = expert_call(X, c2, doff);
         experts_gate_up(e, st);
         experts_down_rows(e, finish_of(c2, ring2), c2.rows, st);
         experts_finish(e, finish_of(c2, ring2), c2.rows, st);
-        cudaStreamSynchronize(st);
+        hipStreamSynchronize(st);
         std::snprintf(name, sizeof name, "experts %s: a third off the card = all on it", tag);
         same_bits(name, host(c2.out, (size_t) c.rows * E).data(), all_on.data(), (size_t) c.rows * E * 4);
         // and every expert off the card: the down writes nothing, the finish reads the rows given
@@ -508,7 +509,7 @@ void test_format(int type) {
         experts_gate_up(e3, st);
         experts_down_rows(e3, finish_of(c3, ring3), c3.rows, st);
         experts_finish(e3, finish_of(c3, ring3), c3.rows, st);
-        cudaStreamSynchronize(st);
+        hipStreamSynchronize(st);
         std::snprintf(name, sizeof name, "experts %s: every expert off the card", tag);
         same_bits(name, host(c3.out, (size_t) c.rows * E).data(), all_on.data(), (size_t) c.rows * E * 4);
         const std::vector<int32_t> tk = host(c3.tickets, expert_tickets());
@@ -516,21 +517,21 @@ void test_format(int type) {
         std::printf("%-48s %s\n", "  the tickets after the calls", zero ? "zero" : "FAIL");
         failures += !zero;
     }
-    cudaStreamDestroy(st);
+    hipStreamDestroy(st);
 }
 
 // `same`: every row routes the same 8 experts (a batch of one conversation repeated: few groups, many entries each)
 void bench(int type, bool same) {
     const bool bf = type == 46;
     const Experts X = make_experts(type);
-    cudaStream_t st;
-    cudaStreamCreate(&st);
+    hipStream_t st;
+    hipStreamCreate(&st);
     for (const int R : {1, 4, 8, 64, 256, 320}) {
         Call c = make_call(R, bf, 100);
         if (same) {
             for (int r = 0; r < R; ++r)
                 for (int q = 0; q < K; ++q) c.ids[(size_t) r * K + q] = 3 + 7 * q;
-            basalt::core::device_copy(c.d_ids, c.ids.data(), c.ids.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(c.d_ids, c.ids.data(), c.ids.size() * 4, hipMemcpyHostToDevice);
         }
         float* ring = zeros<float>((size_t) kConvRing * E);
         MoeFinish f = finish_of(c, ring);
@@ -548,23 +549,23 @@ void bench(int type, bool same) {
             experts_gate_up(e, st);
             experts_down(e, f, R, st);
         }
-        cudaStreamSynchronize(st);
+        hipStreamSynchronize(st);
         const int n = 50;
-        cudaEvent_t a, b, m;
-        cudaEventCreate(&a);
-        cudaEventCreate(&b);
-        cudaEventCreate(&m);
+        hipEvent_t a, b, m;
+        hipEventCreate(&a);
+        hipEventCreate(&b);
+        hipEventCreate(&m);
         float gu = 0.f, dn = 0.f;
         for (int i = 0; i < n; ++i) {
             float t0 = 0.f, t1 = 0.f;
-            cudaEventRecord(a, st);
+            hipEventRecord(a, st);
             experts_gate_up(e, st);
-            cudaEventRecord(m, st);
+            hipEventRecord(m, st);
             experts_down(e, f, R, st);
-            cudaEventRecord(b, st);
-            cudaEventSynchronize(b);
-            cudaEventElapsedTime(&t0, a, m);
-            cudaEventElapsedTime(&t1, m, b);
+            hipEventRecord(b, st);
+            hipEventSynchronize(b);
+            hipEventElapsedTime(&t0, a, m);
+            hipEventElapsedTime(&t1, m, b);
             gu += t0;
             dn += t1;
         }
@@ -573,7 +574,7 @@ void bench(int type, bool same) {
                     type == 40 ? "NVFP4" : "MXFP8", same ? " (one routing)" : "", R, ug, ud, distinct.size(), bytes / ((ug + ud) * 1e3),
                     flop / ((ug + ud) * 1e6));
     }
-    cudaStreamDestroy(st);
+    hipStreamDestroy(st);
 }
 
 // --bench-small: a single conversation's window of T = 1..8 rows over 128 distinct experts (every row routes 8 of them at
@@ -589,13 +590,13 @@ float median(std::vector<float> v) {
 void bench_small(int type) {
     const bool bf = type == 46;
     const Experts X = make_experts(type, NE, false);
-    cudaStream_t st;
-    cudaStreamCreate(&st);
+    hipStream_t st;
+    hipStreamCreate(&st);
     const size_t flush_bytes = (size_t) 192 << 20;
     void* flush = zeros<uint8_t>(flush_bytes);
-    cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
+    hipEvent_t a, b;
+    hipEventCreate(&a);
+    hipEventCreate(&b);
     constexpr int kCalls = 8, kIters = 120;
     for (int T = 1; T <= 8; ++T) {
         std::vector<Call> calls;
@@ -615,16 +616,16 @@ void bench_small(int type) {
                 const ExpertCall e = expert_call(X, c, X.dtable);
                 const MoeFinish f = finish_of(c, rings[(size_t) (it % kCalls)]);
                 pre(e, f, c);
-                if (cold) cudaMemsetAsync(flush, it & 255, flush_bytes, st);
-                cudaEventRecord(a, st);
+                if (cold) hipMemsetAsync(flush, it & 255, flush_bytes, st);
+                hipEventRecord(a, st);
                 {
                     bk::PdlScope pdl(true, true);   // chained as in the engine's graph
                     body(e, f, c);
                 }
-                cudaEventRecord(b, st);
-                cudaEventSynchronize(b);
+                hipEventRecord(b, st);
+                hipEventSynchronize(b);
                 float ms = 0.f;
-                cudaEventElapsedTime(&ms, a, b);
+                hipEventElapsedTime(&ms, a, b);
                 if (it >= 4) t.push_back(1e3f * ms);
             }
             return median(t);
@@ -644,20 +645,20 @@ void bench_small(int type) {
         };
         const float t_gu = timed(true, none, gu), t_dn = timed(true, gu, dn), t_fin = timed(true, path, fin);
         const float t_path = timed(true, none, path), t_card = timed(true, none, card), t_hot = timed(false, path, path);
-        if (cudaGetLastError() != cudaSuccess) ++failures;
+        if (hipGetLastError() != hipSuccess) ++failures;
         const double bytes = distinct * (double) X.L.bytes;
         std::printf("bench experts %s T=%d: gate/up %6.1f  down %6.1f  finish %5.1f  path %6.1f  card %6.1f  hot %6.1f us"
                     "  %5.1f experts  %4.0f GB/s\n",
                     type == 40 ? "NVFP4" : "MXFP8", T, t_gu, t_dn, t_fin, t_path, t_card, t_hot, distinct, bytes / (t_path * 1e3));
     }
-    cudaStreamDestroy(st);
+    hipStreamDestroy(st);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
+    if (hipGetDeviceCount(&n_dev) != hipSuccess || n_dev == 0) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/hy4flash/kernels/kernels_parity.cpp - the Hy4-flash decode kernels against plain CPU references (double
 // accumulation) at the model's geometry: the identity hyper-connections, the per-head Q8_0 products, the MLA
 // preparation and attention with a sink, the router and the Engram apply. Exit 77 without a GPU.
@@ -15,8 +16,8 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -40,18 +41,18 @@ std::vector<float> randn(size_t n, float s = 1.f) {
 }
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
-    cudaMalloc(&p, h.size() * sizeof(T) + 16);
-    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    hipMalloc(&p, h.size() * sizeof(T) + 16);
+    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice);
     return p;
 }
 template <class T> std::vector<T> host(const T* d, size_t n) {
     std::vector<T> h(n);
-    basalt::core::device_copy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
+    basalt::core::device_copy(h.data(), d, n * sizeof(T), hipMemcpyDeviceToHost);
     return h;
 }
 float* devf(size_t n) {
     float* p = nullptr;
-    cudaMalloc(&p, n * 4 + 16);
+    hipMalloc(&p, n * 4 + 16);
     return p;
 }
 double sig(double x) { return 1.0 / (1.0 + std::exp(-x)); }
@@ -165,13 +166,13 @@ void test_hc() {
             for (float& v : w) v += 1.0f;
             float *da = dev(ra), *db = dev(rb), *dw = dev(w), *dsum = devf((size_t) T * E), *dn = devf((size_t) T * E);
             float *d3 = devf((size_t) T * 4 * E), *d1 = devf((size_t) T * 4 * E);
-            cudaStream_t st;
-            cudaStreamCreate(&st);
+            hipStream_t st;
+            hipStreamCreate(&st);
             add_vectors(da, db, dsum, T * E, st);
             bk::rms_norm_rows(dsum, dw, dn, T, E, 1e-6f, st);
             bk::hc_post(dn, dx, coef, stride, T, E, d3, st);
             add_norm_hc_post(da, db, dw, 1e-6f, dx, coef, stride, T, E, d1, st);
-            cudaStreamSynchronize(st);
+            hipStreamSynchronize(st);
             std::vector<float> h3 = host(d3, (size_t) T * 4 * E), h1 = host(d1, (size_t) T * 4 * E);
             const bool fused_same = std::memcmp(h3.data(), h1.data(), h3.size() * 4) == 0;
             std::printf("%-30s %s\n", "add_norm_hc_post", fused_same ? "bitwise" : "FAIL");
@@ -180,13 +181,13 @@ void test_hc() {
             bk::rms_norm_rows(da, dw, dn, T, E, 1e-6f, st);
             bk::hc_post(dn, dx, coef, stride, T, E, d3, st);
             add_norm_hc_post(da, nullptr, dw, 1e-6f, dx, coef, stride, T, E, d1, st);
-            cudaStreamSynchronize(st);
+            hipStreamSynchronize(st);
             h3 = host(d3, (size_t) T * 4 * E);
             h1 = host(d1, (size_t) T * 4 * E);
             const bool norm_same = std::memcmp(h3.data(), h1.data(), h3.size() * 4) == 0;
             std::printf("%-30s %s\n", "add_norm_hc_post (no add)", norm_same ? "bitwise" : "FAIL");
             failures += !norm_same;
-            cudaStreamDestroy(st);
+            hipStreamDestroy(st);
         }
     }
 }
@@ -200,8 +201,8 @@ void test_add_norm_rows() {
     for (float& v : w) v += 1.0f;
     float *da = dev(ra), *db = dev(rb), *dw = dev(w), *dx = dev(x), *dc = dev(cf), *dsum = devf((size_t) T * E), *dn = devf((size_t) T * E);
     float *d3 = devf((size_t) T * 4 * E), *d1 = devf((size_t) T * 4 * E);
-    cudaStream_t st;
-    cudaStreamCreate(&st);
+    hipStream_t st;
+    hipStreamCreate(&st);
     bool same = true;
     for (const float* b : {(const float*) db, (const float*) nullptr}) {
         if (b) add_vectors(da, db, dsum, T * E, st);
@@ -209,30 +210,30 @@ void test_add_norm_rows() {
         bk::hc_post(dn, dx, dc, stride, T, E, d3, st);
         const std::vector<float> want = host(d3, (size_t) T * 4 * E);
         for (int rows : {1, 2, 8, 12}) {
-            cudaMemset(d1, 0, (size_t) T * 4 * E * 4);
+            hipMemset(d1, 0, (size_t) T * 4 * E * 4);
             add_norm_hc_post(da, b, dw, 1e-6f, dx, dc, stride, rows, E, d1, st);
-            cudaStreamSynchronize(st);
+            hipStreamSynchronize(st);
             same = same && std::memcmp(host(d1, (size_t) rows * 4 * E).data(), want.data(), (size_t) rows * 4 * E * 4) == 0;
         }
         // row 5 alone (4 blocks) against row 5 of the 12-row call (one block)
         add_norm_hc_post(da + 5 * E, b ? db + 5 * E : nullptr, dw, 1e-6f, dx + 5 * 4 * E, dc + 5 * stride, stride, 1, E, d1, st);
-        cudaStreamSynchronize(st);
+        hipStreamSynchronize(st);
         same = same && std::memcmp(host(d1, (size_t) 4 * E).data(), want.data() + (size_t) 5 * 4 * E, (size_t) 4 * E * 4) == 0;
     }
     std::printf("%-30s %s\n", "add_norm_hc_post 1/2/8/12 rows", same ? "bitwise" : "FAIL");
     failures += !same;
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
+    hipEvent_t e0, e1;
+    hipEventCreate(&e0);
+    hipEventCreate(&e1);
     add_norm_hc_post(da, db, dw, 1e-6f, dx, dc, stride, 2, E, d1, st);
-    cudaEventRecord(e0, st);
+    hipEventRecord(e0, st);
     for (int i = 0; i < 200; ++i) add_norm_hc_post(da, db, dw, 1e-6f, dx, dc, stride, 2, E, d1, st);
-    cudaEventRecord(e1, st);
-    cudaEventSynchronize(e1);
+    hipEventRecord(e1, st);
+    hipEventSynchronize(e1);
     float ms = 0;
-    cudaEventElapsedTime(&ms, e0, e1);
+    hipEventElapsedTime(&ms, e0, e1);
     std::printf("bench: add_norm_hc_post 2 rows %.2f us a launch (back to back)\n", 1000.0 * ms / 200);
-    cudaStreamDestroy(st);
+    hipStreamDestroy(st);
 }
 
 void test_router() {
@@ -240,7 +241,7 @@ void test_router() {
     std::vector<float> x = randn(E), gate = randn((size_t) NE * E, 0.05f), bias = randn(NE, 0.3f);
     float *dx = dev(x), *dg = dev(gate), *db = dev(bias), *dl = devf(NE), *dw = devf(K);
     int32_t* di = nullptr;
-    cudaMalloc(&di, K * 4);
+    hipMalloc(&di, K * 4);
     bk::RouterArgs ra;
     ra.n_expert = NE;
     ra.n_embd = E;
@@ -288,10 +289,10 @@ void test_router() {
         float *dw32 = devf((size_t) T * K), *dw16 = devf((size_t) T * K);
         uint16_t* dg16 = nullptr;
         int32_t *di32 = nullptr, *di16 = nullptr;
-        cudaMalloc(&dg16, g16.size() * 2);
-        cudaMemcpy(dg16, g16.data(), g16.size() * 2, cudaMemcpyHostToDevice);
-        cudaMalloc(&di32, (size_t) T * K * 4);
-        cudaMalloc(&di16, (size_t) T * K * 4);
+        hipMalloc(&dg16, g16.size() * 2);
+        hipMemcpy(dg16, g16.data(), g16.size() * 2, hipMemcpyHostToDevice);
+        hipMalloc(&di32, (size_t) T * K * 4);
+        hipMalloc(&di16, (size_t) T * K * 4);
         bk::router(dxt, dg32, db, T, ra, dl32, di32, dw32, nullptr);
         bk::router_bf16(dxt, dg16, db, T, ra, dl16, di16, dw16, nullptr);
         const std::vector<float> l32 = host(dl32, (size_t) T * NE), l16 = host(dl16, (size_t) T * NE);
@@ -300,27 +301,27 @@ void test_router() {
         const bool eq = l32 == l16 && w32 == w16 && i32 == i16;
         std::printf("router_bf16 bit-exact T=%-5d  %s\n", T, eq ? "equal" : "FAIL");
         failures += !eq;
-        cudaFree(dxt); cudaFree(dg32); cudaFree(dg16); cudaFree(dl32); cudaFree(dl16);
-        cudaFree(dw32); cudaFree(dw16); cudaFree(di32); cudaFree(di16);
+        hipFree(dxt); hipFree(dg32); hipFree(dg16); hipFree(dl32); hipFree(dl16);
+        hipFree(dw32); hipFree(dw16); hipFree(di32); hipFree(di16);
     }
 }
 
 void bench_hc_plain() {
     const int E = 3072, TMAX = 16384;
-    cudaStream_t st;
-    cudaStreamCreate(&st);
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
+    hipStream_t st;
+    hipStreamCreate(&st);
+    hipEvent_t e0, e1;
+    hipEventCreate(&e0);
+    hipEventCreate(&e1);
     auto time_us = [&](int iters, auto&& fn) {
         fn();
-        cudaStreamSynchronize(st);
-        cudaEventRecord(e0, st);
+        hipStreamSynchronize(st);
+        hipEventRecord(e0, st);
         for (int i = 0; i < iters; ++i) fn();
-        cudaEventRecord(e1, st);
-        cudaEventSynchronize(e1);
+        hipEventRecord(e1, st);
+        hipEventSynchronize(e1);
         float ms = 0.f;
-        cudaEventElapsedTime(&ms, e0, e1);
+        hipEventElapsedTime(&ms, e0, e1);
         return (double) ms * 1e3 / iters;
     };
     // hc_mixes_plain (8 mixes, 4 * 3072 = 12288 floats/tok)
@@ -329,19 +330,19 @@ void bench_hc_plain() {
         const int n_mix = 8, stride = bk::hc_plain_coef_stride(n_mix);
         float *dx = devf((size_t) TMAX * 4 * E), *dfn = devf((size_t) n_mix * 4 * E), *ds = devf(2), *db = devf(n_mix);
         float *ws = devf(bk::hc_plain_workspace_floats(TMAX, n_mix)), *coef = devf((size_t) TMAX * stride);
-        cudaMemset(dx, 0, (size_t) TMAX * 4 * E * 4);
-        cudaMemset(dfn, 0, (size_t) n_mix * 4 * E * 4);
+        hipMemset(dx, 0, (size_t) TMAX * 4 * E * 4);
+        hipMemset(dfn, 0, (size_t) n_mix * 4 * E * 4);
         for (int T : {1, 2, 6, 128, 2048, 16384}) {
             const int iters = T >= 2048 ? 10 : 50;
             const double us = time_us(iters, [&] { bk::hc_mixes_plain(dx, dfn, ds, db, T, n_mix, a, ws, coef, st); });
             const double bytes = ((double) T * 4 * E + (double) n_mix * 4 * E) * 4.0;
             std::printf("bench: hc_mixes_plain T=%-5d: %8.1f us (%.1f GB/s)\n", T, us, bytes / (us * 1e3));
         }
-        cudaFree(dx); cudaFree(dfn); cudaFree(ds); cudaFree(db); cudaFree(ws); cudaFree(coef);
+        hipFree(dx); hipFree(dfn); hipFree(ds); hipFree(db); hipFree(ws); hipFree(coef);
     }
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    cudaStreamDestroy(st);
+    hipEventDestroy(e0);
+    hipEventDestroy(e1);
+    hipStreamDestroy(st);
 }
 
 // The kernel's own arithmetic on the CPU: the q8_1 rounding of each 32 values, exact integer block sums, the blocks added in
@@ -523,8 +524,8 @@ void test_mla() {
             cells_list.assign((size_t) T * stride, 0);
             const int max_cells = 1100;
             void* work = nullptr;
-            cudaMalloc(&work, mla_attend_work_bytes(heads, max_cells, T));
-            cudaMemset(work, 0, mla_attend_work_bytes(heads, max_cells, T));
+            hipMalloc(&work, mla_attend_work_bytes(heads, max_cells, T));
+            hipMemset(work, 0, mla_attend_work_bytes(heads, max_cells, T));
             std::vector<int32_t> fill(T, 0);
             for (int use_cells = 0; use_cells < 3; ++use_cells) {   // spans, cell lists, lists with some rows filled (spans from 0)
                 std::vector<std::vector<int>> lists(T);
@@ -597,10 +598,10 @@ void test_mla() {
                     const bool same = std::memcmp(host(d1, (size_t) heads * a.rank).data(), win.data() + (size_t) heads * a.rank, (size_t) heads * a.rank * 4) == 0;
                     std::printf("%-30s %s\n", "  row independence", same ? "bitwise" : "FAIL");
                     failures += !same;
-                    cudaFree(d1);
+                    hipFree(d1);
                 }
             }
-            cudaFree(work);
+            hipFree(work);
         }
     }
 }
@@ -654,8 +655,8 @@ void test_engram() {
         vld[0] = 0.f;
         vld[17] = 0.f;
         uint8_t* draw = nullptr;
-        cudaMalloc(&draw, raw.size());
-        cudaMemcpy(draw, raw.data(), raw.size(), cudaMemcpyHostToDevice);
+        hipMalloc(&draw, raw.size());
+        hipMemcpy(draw, raw.data(), raw.size(), hipMemcpyHostToDevice);
         float *dnrm = dev(nrm), *dvld = dev(vld), *dout = devf((size_t) RT * NC * W);
         engram_norm_e4m3(draw, dnrm, dvld, RT, NC, W, dout, nullptr);
         const std::vector<float> gpu = host(dout, (size_t) RT * NC * W);
@@ -692,43 +693,43 @@ void test_engram() {
         }
         report("engram_norm_e4m3 vs host", gpu, cpu_d, 1e-6);
         std::printf("%-30s %d diff bits (%s)\n", "engram_norm_e4m3 exact", diff_bits, diff_bits == 0 ? "bit-exact" : "within tol");
-        cudaFree(draw); cudaFree(dnrm); cudaFree(dvld); cudaFree(dout);
+        hipFree(draw); hipFree(dnrm); hipFree(dvld); hipFree(dout);
     }
     // Multi-matrix q8x_mmvq vs native_q8_0_mmvq (bit-exact check for n_in = 3072 and 6144).
     {
-        cudaStream_t qst = nullptr;
-        cudaStreamCreate(&qst);
+        hipStream_t qst = nullptr;
+        hipStreamCreate(&qst);
         for (int n_in : {3072, 6144}) {
             const int n0 = 1024, n1 = 576;
             const Q8 w0 = make_q8(n0, n_in);
             const Q8 w1 = make_q8(n1, n_in);
             void *dw0 = nullptr, *dw1 = nullptr;
-            cudaMalloc(&dw0, w0.bytes.size());
-            cudaMalloc(&dw1, w1.bytes.size());
-            cudaMemcpy(dw0, w0.bytes.data(), w0.bytes.size(), cudaMemcpyHostToDevice);
-            cudaMemcpy(dw1, w1.bytes.data(), w1.bytes.size(), cudaMemcpyHostToDevice);
+            hipMalloc(&dw0, w0.bytes.size());
+            hipMalloc(&dw1, w1.bytes.size());
+            hipMemcpy(dw0, w0.bytes.data(), w0.bytes.size(), hipMemcpyHostToDevice);
+            hipMemcpy(dw1, w1.bytes.data(), w1.bytes.size(), hipMemcpyHostToDevice);
             for (int nc : {1, 2, 6, 8}) {
                 if (n_in == 6144 && nc > 1) continue;
                 const std::vector<float> x = randn((size_t) nc * n_in, 0.5f);
                 float *dx = dev(x), *y0r = devf((size_t) nc * n0), *y1r = devf((size_t) nc * n1),
                       *y0g = devf((size_t) nc * n0), *y1g = devf((size_t) nc * n1);
                 void* xq = nullptr;
-                cudaMalloc(&xq, bk::native_q8_1_bytes(n_in, nc));
+                hipMalloc(&xq, bk::native_q8_1_bytes(n_in, nc));
                 bk::native_quantize_q8_1(dx, xq, n_in, nc, qst);
                 bk::native_q8_0_mmvq(dw0, xq, y0r, n_in, n0, nc, qst);
                 bk::native_q8_0_mmvq(dw1, xq, y1r, n_in, n1, nc, qst);
                 const Q8xMat mats[2] = {{dw0, xq, y0g, n0}, {dw1, xq, y1g, n1}};
                 q8x_mmvq(mats, 2, n_in, nc, qst);
-                cudaStreamSynchronize(qst);
+                hipStreamSynchronize(qst);
                 const bool eq = host(y0r, (size_t) nc * n0) == host(y0g, (size_t) nc * n0) &&
                                 host(y1r, (size_t) nc * n1) == host(y1g, (size_t) nc * n1);
                 std::printf("q8x_mmvq K=%-4d nc=%d           %s\n", n_in, nc, eq ? "equal" : "FAIL");
                 failures += !eq;
-                cudaFree(dx); cudaFree(xq); cudaFree(y0r); cudaFree(y1r); cudaFree(y0g); cudaFree(y1g);
+                hipFree(dx); hipFree(xq); hipFree(y0r); hipFree(y1r); hipFree(y0g); hipFree(y1g);
             }
-            cudaFree(dw0); cudaFree(dw1);
+            hipFree(dw0); hipFree(dw1);
         }
-        cudaStreamDestroy(qst);
+        hipStreamDestroy(qst);
     }
 }
 
@@ -741,7 +742,7 @@ void test_indexer() {
     const int first = 1228, G = 3, NP = 5000;
     float *dv = dev(vals), *dg = dev(gates), *da = dev(ape), *dn = dev(nw);
     uint16_t* dp = nullptr;
-    cudaMalloc(&dp, (size_t) (first / P + G) * D * 2);
+    hipMalloc(&dp, (size_t) (first / P + G) * D * 2);
     idx_pool(dv, dg, da, dn, a, RING, first, G, dp, nullptr);
     std::vector<uint16_t> gh = host(dp + (size_t) (first / P) * D, (size_t) G * D);
     std::vector<float> got(gh.size());
@@ -837,7 +838,7 @@ void test_indexer() {
         float* ds2 = dev(s2);
         const int tail0 = NP * P, tail_n = 3;
         int32_t* dc = nullptr;
-        cudaMalloc(&dc, (size_t) (K * P + tail_n) * 4);
+        hipMalloc(&dc, (size_t) (K * P + tail_n) * 4);
         idx_select(ds2, NP, K, P, tail0, tail_n, dc, nullptr);
         std::vector<int32_t> cells = host(dc, (size_t) K * P + tail_n);
         std::vector<int> order(NP);
@@ -871,34 +872,34 @@ void bench_indexer_batch() {
     float *dq = dev(q), *dw = dev(w), *ds = devf((size_t) rows * NP);
     uint16_t* dk = dev(keys);
     int32_t *dm = dev(meta), *dc = nullptr;
-    cudaMalloc(&dc, (size_t) rows * cs * 4);
-    cudaStream_t st;
-    cudaStreamCreate(&st);
-    cudaEvent_t e0, e1, e2;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
-    cudaEventCreate(&e2);
+    hipMalloc(&dc, (size_t) rows * cs * 4);
+    hipStream_t st;
+    hipStreamCreate(&st);
+    hipEvent_t e0, e1, e2;
+    hipEventCreate(&e0);
+    hipEventCreate(&e1);
+    hipEventCreate(&e2);
     idx_scores_rows(dq, dw, dk, dm, NP, rows, a, ds, NP, st);
     idx_select_rows(ds, NP, dm, rows, K, P, dc, cs, st);
-    cudaEventRecord(e0, st);
+    hipEventRecord(e0, st);
     for (int it = 0; it < 10; ++it) idx_scores_rows(dq, dw, dk, dm, NP, rows, a, ds, NP, st);
-    cudaEventRecord(e1, st);
+    hipEventRecord(e1, st);
     for (int it = 0; it < 10; ++it) idx_select_rows(ds, NP, dm, rows, K, P, dc, cs, st);
-    cudaEventRecord(e2, st);
-    cudaEventSynchronize(e2);
+    hipEventRecord(e2, st);
+    hipEventSynchronize(e2);
     float m1 = 0.f, m2 = 0.f;
-    cudaEventElapsedTime(&m1, e0, e1);
-    cudaEventElapsedTime(&m2, e1, e2);
+    hipEventElapsedTime(&m1, e0, e1);
+    hipEventElapsedTime(&m2, e1, e2);
     const double flop = 2.0 * 2.0 * rows * a.heads * (double) NP * a.dim;   // q in two fp16 halves
     std::printf("%-30s scores %.0f us (%.1f TFLOP/s), select %.0f us, per 64 rows x 131072 pools\n", "indexer batch microbench",
                 m1 * 100.f, flop / (m1 / 10.0 * 1e-3) / 1e12, m2 * 100.f);
-    cudaFree(dq);
-    cudaFree(dw);
-    cudaFree(ds);
-    cudaFree(dk);
-    cudaFree(dm);
-    cudaFree(dc);
-    cudaStreamDestroy(st);
+    hipFree(dq);
+    hipFree(dw);
+    hipFree(ds);
+    hipFree(dk);
+    hipFree(dm);
+    hipFree(dc);
+    hipStreamDestroy(st);
 }
 
 void test_select_long() {
@@ -919,38 +920,38 @@ void test_select_long() {
         }
         float* ds = dev(sr);
         int32_t *dm = dev(meta), *dc = nullptr;
-        cudaMalloc(&dc, (size_t) rows * cs * 4);
+        hipMalloc(&dc, (size_t) rows * cs * 4);
         idx_select_rows(ds, NP, dm, rows, K, P, dc, cs, nullptr);
         std::vector<int32_t> got = host(dc, (size_t) rows * cs);
         int32_t* d1 = nullptr;
-        cudaMalloc(&d1, (size_t) cs * 4);
+        hipMalloc(&d1, (size_t) cs * 4);
         idx_select(ds, NP, K, P, NP * P, tail_n, d1, nullptr);
         std::vector<int32_t> one = host(d1, (size_t) cs);
         if (ties == 0) {   // microbench: one row of 262,144 pools, and a decode window of 8 rows
-            cudaEvent_t e0, e1;
-            cudaEventCreate(&e0);
-            cudaEventCreate(&e1);
+            hipEvent_t e0, e1;
+            hipEventCreate(&e0);
+            hipEventCreate(&e1);
             float ms1 = 0.f, ms8 = 0.f;
             std::vector<int32_t> m8;
             for (int r = 0; r < 8; ++r) m8.insert(m8.end(), {NP, NP * P, tail_n});
             int32_t* dm8 = dev(m8);
             float* ds8 = devf((size_t) 8 * NP);
-            for (int r = 0; r < 8; ++r) basalt::core::device_copy(ds8 + (size_t) r * NP, ds, (size_t) NP * 4, cudaMemcpyDeviceToDevice);
+            for (int r = 0; r < 8; ++r) basalt::core::device_copy(ds8 + (size_t) r * NP, ds, (size_t) NP * 4, hipMemcpyDeviceToDevice);
             int32_t* dc8 = nullptr;
-            cudaMalloc(&dc8, (size_t) 8 * cs * 4);
+            hipMalloc(&dc8, (size_t) 8 * cs * 4);
             idx_select(ds, NP, K, P, NP * P, tail_n, d1, nullptr);
-            cudaEventRecord(e0);
+            hipEventRecord(e0);
             for (int it = 0; it < 20; ++it) idx_select_rows(ds8, NP, dm8, 1, K, P, dc8, cs, 0);
-            cudaEventRecord(e1);
-            cudaEventSynchronize(e1);
-            cudaEventElapsedTime(&ms1, e0, e1);
-            cudaEventRecord(e0);
+            hipEventRecord(e1);
+            hipEventSynchronize(e1);
+            hipEventElapsedTime(&ms1, e0, e1);
+            hipEventRecord(e0);
             for (int it = 0; it < 20; ++it) idx_select_rows(ds8, NP, dm8, 8, K, P, dc8, cs, 0);
-            cudaEventRecord(e1);
-            cudaEventSynchronize(e1);
-            cudaEventElapsedTime(&ms8, e0, e1);
+            hipEventRecord(e1);
+            hipEventSynchronize(e1);
+            hipEventElapsedTime(&ms8, e0, e1);
             std::printf("%-30s %.1f us per row alone, %.1f us per window of 8 rows\n", "  microbench", ms1 * 1000.f / 20.f, ms8 * 1000.f / 20.f);
-            cudaFree(dm8); cudaFree(ds8); cudaFree(dc8);
+            hipFree(dm8); hipFree(ds8); hipFree(dc8);
         }
         bool ok = true;
         for (int r = 0; r < rows; ++r) {
@@ -969,7 +970,7 @@ void test_select_long() {
         }
         std::printf("%-30s %s\n", ties == 0 ? "idx_select 262144 pools" : ties == 1 ? "  ties near the cut" : "  more ties than k", ok ? "equal" : "FAIL");
         failures += !ok;
-        cudaFree(ds); cudaFree(dm); cudaFree(dc); cudaFree(d1);
+        hipFree(ds); hipFree(dm); hipFree(dc); hipFree(d1);
     }
 }
 
@@ -984,8 +985,8 @@ void test_fp8() {
     float *dq = dev(q), *dqa = dev(qabs), *dkv = dev(kvraw), *dn = dev(norm), *ds = dev(sinks);
     float *dqcur = devf((size_t) T * a.heads * W), *dlat = devf((size_t) T * a.heads * a.rank);
     uint8_t* dc = nullptr;
-    cudaMalloc(&dc, (size_t) cap * kFp8RowBytes);
-    cudaMemset(dc, 0, (size_t) cap * kFp8RowBytes);
+    hipMalloc(&dc, (size_t) cap * kFp8RowBytes);
+    hipMemset(dc, 0, (size_t) cap * kFp8RowBytes);
     mla_prepare(dq, dqa, dkv, dn, a, pos0, T, 0, dqcur, dc, nullptr);
     std::vector<uint8_t> rows = host(dc, (size_t) cap * kFp8RowBytes);
     auto e4m3 = [](uint8_t b) {
@@ -1047,8 +1048,8 @@ void test_fp8() {
     rs.firsts = df;
     rs.counts = dcnt;
     void* work = nullptr;
-    cudaMalloc(&work, mla_attend_work_bytes(a.heads, cap, T));
-    cudaMemset(work, 0, mla_attend_work_bytes(a.heads, cap, T));
+    hipMalloc(&work, mla_attend_work_bytes(a.heads, cap, T));
+    hipMemset(work, 0, mla_attend_work_bytes(a.heads, cap, T));
     mla_attend(dqcur, dc, rs, T, ds, a, 0, cap, work, dlat, nullptr);
     std::vector<float> got = host(dlat, (size_t) T * a.heads * a.rank), qcur = host(dqcur, (size_t) T * a.heads * W);
     std::vector<double> ref;
@@ -1084,10 +1085,10 @@ void test_query() {
             for (int ty = 0; ty < 3; ++ty) {
                 const size_t rb = ty == 0 ? (size_t) W * 4 : ty == 1 ? (size_t) W * 2 : (size_t) kFp8RowBytes;
                 uint8_t *c1 = nullptr, *c2 = nullptr;
-                cudaMalloc(&c1, cap * rb);
-                cudaMalloc(&c2, cap * rb);
-                cudaMemset(c1, 0, cap * rb);
-                cudaMemset(c2, 0, cap * rb);
+                hipMalloc(&c1, cap * rb);
+                hipMalloc(&c2, cap * rb);
+                hipMemset(c1, 0, cap * rb);
+                hipMemset(c2, 0, cap * rb);
                 q8_0_heads_gemv(dkb, dq, Q, heads * Q, heads, a.rank, a.nope, T, dqa, nullptr);
                 for (int t = 0; t < T; ++t) {   // mla_prepare takes consecutive positions: a row at a time
                     const size_t qo = (size_t) t * heads;
@@ -1104,8 +1105,8 @@ void test_query() {
                 std::snprintf(name, sizeof name, "mla_query %d heads, %d rows, %s", heads, T, ty == 0 ? "fp32" : ty == 1 ? "fp16" : "fp8");
                 std::printf("%-30s query %s, rows %s\n", name, sq ? "bitwise" : "FAIL", sc ? "bitwise" : "FAIL");
                 failures += !sq + !sc;
-                cudaFree(c1);
-                cudaFree(c2);
+                hipFree(c1);
+                hipFree(c2);
             }
         }
     }
@@ -1142,8 +1143,8 @@ void test_mla_long() {
     uint16_t* dc = dev(cbf);
     int32_t *df = dev(firsts), *dcnt = dev(counts), *dcl = dev(cells);
     void* work = nullptr;
-    cudaMalloc(&work, mla_attend_work_bytes(a.heads, stride, T));
-    cudaMemset(work, 0, mla_attend_work_bytes(a.heads, stride, T));
+    hipMalloc(&work, mla_attend_work_bytes(a.heads, stride, T));
+    hipMemset(work, 0, mla_attend_work_bytes(a.heads, stride, T));
     RowSpans rs;
     rs.firsts = df;
     rs.counts = dcnt;
@@ -1167,29 +1168,29 @@ void test_mla_long() {
     const bool same = std::memcmp(host(d1, (size_t) a.heads * a.rank).data(), got.data() + (size_t) 4 * a.heads * a.rank, (size_t) a.heads * a.rank * 4) == 0;
     std::printf("%-30s %s\n", "  row independence", same ? "bitwise" : "FAIL");
     failures += !same;
-    cudaFree(work);
+    hipFree(work);
 }
 
 // Microbench of a window's attention kernels at the model's geometry (the weights rotate through more than the L2 holds):
 // time per call and bandwidth over the bytes each must read.
 void bench_mla() {
-    cudaStream_t st;
-    cudaStreamCreate(&st);
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
+    hipStream_t st;
+    hipStreamCreate(&st);
+    hipEvent_t e0, e1;
+    hipEventCreate(&e0);
+    hipEventCreate(&e1);
     const size_t pool = (size_t) 256 << 20;
     uint8_t* wp = nullptr;
-    cudaMalloc(&wp, pool);
-    cudaMemset(wp, 0x11, pool);
+    hipMalloc(&wp, pool);
+    hipMemset(wp, 0x11, pool);
     auto timed = [&](int reps, auto&& fn) {
         fn(0);
-        cudaEventRecord(e0, st);
+        hipEventRecord(e0, st);
         for (int i = 0; i < reps; ++i) fn(i);
-        cudaEventRecord(e1, st);
-        cudaEventSynchronize(e1);
+        hipEventRecord(e1, st);
+        hipEventSynchronize(e1);
         float ms = 0;
-        cudaEventElapsedTime(&ms, e0, e1);
+        hipEventElapsedTime(&ms, e0, e1);
         return 1000.0 * ms / reps;
     };
     for (int heads : {32, 64}) {
@@ -1204,14 +1205,14 @@ void bench_mla() {
         for (int t = 0; t < 8; ++t) pos[t] = 100 + t;
         int32_t* dpos = dev(pos);
         uint16_t* cache = nullptr;
-        cudaMalloc(&cache, (size_t) 4096 * W * 2);
+        hipMalloc(&cache, (size_t) 4096 * W * 2);
         for (int T : {1, 2, 6}) {
             const double uq = timed(200, [&](int i) { mla_query(wp + (size_t) (i % nkb) * kb, dq, dkv, dn, a, dpos, T, 0, qc, cache, st); });
             const double uv = timed(200, [&](int i) { q8_0_heads_gemv(wp + (size_t) (i % nvb) * vb, lat, a.rank, heads * a.rank, heads, 256, a.rank, T, vo, st); });
             std::printf("bench: %d heads, %d rows: mla_query %.1f us (%.0f GB/s of k_b), v_b %.1f us (%.0f GB/s)\n", heads, T, uq, kb / uq / 1e3, uv,
                         vb / uv / 1e3);
         }
-        cudaFree(cache);
+        hipFree(cache);
     }
     // attention: SWA (64 heads, 512 cells) and sparse (32 heads, 2,048 cells; and 100 at a short context), BF16 rows
     for (auto [heads, n, ring] : {std::tuple<int, int, int>{64, 512, 520}, {32, 2048, 0}, {32, 100, 0}}) {
@@ -1228,8 +1229,8 @@ void bench_mla() {
         int32_t *df = dev(firsts), *dc = dev(counts), *dl = dev(cl);
         const int maxc = ring ? 512 : stride;
         void* work = nullptr;
-        cudaMalloc(&work, mla_attend_work_bytes(heads, maxc, 8));
-        cudaMemset(work, 0, mla_attend_work_bytes(heads, maxc, 8));
+        hipMalloc(&work, mla_attend_work_bytes(heads, maxc, 8));
+        hipMemset(work, 0, mla_attend_work_bytes(heads, maxc, 8));
         RowSpans rs;
         rs.firsts = df;
         rs.counts = dc;
@@ -1244,32 +1245,32 @@ void bench_mla() {
             const double bytes = (double) n * W * 2;   // a row's cells, read once for all heads (the rows of a window overlap)
             std::printf("bench: attend %d heads, %d cells, %d rows: %.1f us (%.0f GB/s of the cells)\n", heads, n, T, u, bytes / u / 1e3);
         }
-        cudaFree(work);
+        hipFree(work);
     }
-    cudaFree(wp);
-    cudaStreamDestroy(st);
+    hipFree(wp);
+    hipStreamDestroy(st);
 }
 
 // The wait with a mark and the L2 read-ahead: the wait holds its stream until the host's word and then marks; the read-ahead
 // stops at the mark and writes nothing; and the gate product's time (2 rows, 64 heads) with its rows in memory and read ahead.
 void test_read_ahead() {
-    cudaStream_t st;
-    cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
+    hipStream_t st;
+    hipStreamCreateWithFlags(&st, hipStreamNonBlocking);
+    hipEvent_t e0, e1;
+    hipEventCreate(&e0);
+    hipEventCreate(&e1);
     uint32_t *h_word = nullptr, *d_word = nullptr, *mark = nullptr;
-    cudaHostAlloc((void**) &h_word, 64, cudaHostAllocMapped);
-    cudaHostGetDevicePointer((void**) &d_word, h_word, 0);
+    hipHostAlloc((void**) &h_word, 64, hipHostMallocMapped);
+    hipHostGetDevicePointer((void**) &d_word, h_word, 0);
     *(volatile uint32_t*) h_word = 0;
-    cudaMalloc(&mark, 8);
-    cudaMemset(mark, 0, 8);
+    hipMalloc(&mark, 8);
+    hipMemset(mark, 0, 8);
     wait_word_mark(d_word, 7, mark, st);
     std::vector<uint32_t> m0(2);
-    basalt::core::device_copy(m0.data(), mark, 8, cudaMemcpyDeviceToHost);   // another stream: the wait is still holding its own
-    const bool held = cudaStreamQuery(st) == cudaErrorNotReady && m0[0] == 0;
+    basalt::core::device_copy(m0.data(), mark, 8, hipMemcpyDeviceToHost);   // another stream: the wait is still holding its own
+    const bool held = hipStreamQuery(st) == hipErrorNotReady && m0[0] == 0;
     *(volatile uint32_t*) h_word = 7;
-    cudaStreamSynchronize(st);
+    hipStreamSynchronize(st);
     std::vector<uint32_t> m1 = host(mark, 2);
     const bool marked = m1[0] == 7 && m1[1] == 0;
     std::printf("%-30s held %s, marked %s  %s\n", "wait_word_mark", held ? "yes" : "no", marked ? "yes" : "no", held && marked ? "ok" : "FAIL");
@@ -1281,8 +1282,8 @@ void test_read_ahead() {
     std::vector<uint8_t> wbytes(wb);
     for (size_t i = 0; i < wb; ++i) wbytes[i] = q.bytes[i % q.bytes.size()];
     uint8_t *w = dev(wbytes), *flush = nullptr;
-    cudaMalloc(&flush, flush_b);
-    cudaMemset(flush, 0, flush_b);
+    hipMalloc(&flush, flush_b);
+    hipMemset(flush, 0, flush_b);
     L2Ranges r, rf;
     r.p[0] = w;
     r.n[0] = (wb / 2) & ~15ull;
@@ -1294,12 +1295,12 @@ void test_read_ahead() {
         double us = 0;
         for (int i = 0; i < 20; ++i) {
             before();
-            cudaEventRecord(e0, st);
+            hipEventRecord(e0, st);
             fn();
-            cudaEventRecord(e1, st);
-            cudaEventSynchronize(e1);
+            hipEventRecord(e1, st);
+            hipEventSynchronize(e1);
             float ms = 0;
-            cudaEventElapsedTime(&ms, e0, e1);
+            hipEventElapsedTime(&ms, e0, e1);
             us += 1000.0 * ms / 20;
         }
         return us;
@@ -1315,7 +1316,7 @@ void test_read_ahead() {
     failures += !(kept && stopped < 0.5 * ra);
     float *x = dev(randn((size_t) R * n_in)), *y = devf((size_t) R * n_out);
     void* xq = nullptr;
-    cudaMalloc(&xq, bk::native_q8_1_bytes(n_in, R));
+    hipMalloc(&xq, bk::native_q8_1_bytes(n_in, R));
     bk::native_quantize_q8_1(x, xq, n_in, R, st);
     const auto product = [&] { bk::native_mmvq(8, w, xq, y, n_in, n_out, R, st); };
     const double u_cold = timed(cold, product);
@@ -1325,14 +1326,14 @@ void test_read_ahead() {
     std::printf("bench: gate product %d -> %d, %d rows: %.1f us from memory (%.0f GB/s), %.1f us read ahead (%.0f GB/s), same bits %s\n", n_in, n_out,
                 R, u_cold, wb / u_cold / 1e3, u_ahead, wb / u_ahead / 1e3, same ? "yes" : "NO");
     failures += !same;
-    cudaFree(w);
-    cudaFree(flush);
-    cudaFree(x);
-    cudaFree(y);
-    cudaFree(xq);
-    cudaFree(mark);
-    cudaFreeHost(h_word);
-    cudaStreamDestroy(st);
+    hipFree(w);
+    hipFree(flush);
+    hipFree(x);
+    hipFree(y);
+    hipFree(xq);
+    hipFree(mark);
+    hipHostFree(h_word);
+    hipStreamDestroy(st);
 }
 
 // A chunk of rows (the tensor-core kernel) over FP8 rows: against the plain reference over the decoded rows, against the window
@@ -1347,10 +1348,10 @@ void test_fp8_chunk() {
     float *dq = dev(q), *dqa = dev(qabs), *dkv = dev(kvraw), *dn = dev(norm), *ds = dev(sinks);
     float *dqcur = devf((size_t) N * a.heads * W), *dlat = devf((size_t) T * a.heads * a.rank), *d1 = devf((size_t) 9 * a.heads * a.rank);
     void* work = nullptr;
-    cudaMalloc(&work, mla_attend_work_bytes(a.heads, N, T));
-    cudaMemset(work, 0, mla_attend_work_bytes(a.heads, N, T));
+    hipMalloc(&work, mla_attend_work_bytes(a.heads, N, T));
+    hipMemset(work, 0, mla_attend_work_bytes(a.heads, N, T));
     uint8_t* dc = nullptr;
-    cudaMalloc(&dc, (size_t) N * kFp8RowBytes);
+    hipMalloc(&dc, (size_t) N * kFp8RowBytes);
     mla_prepare(dq, dqa, dkv, dn, a, 0, N, 0, dqcur, dc, nullptr);
     std::vector<uint8_t> rows = host(dc, (size_t) N * kFp8RowBytes);
     std::vector<float> dec((size_t) N * W), qcur = host(dqcur, (size_t) T * a.heads * W);
@@ -1417,9 +1418,9 @@ void test_fp8_chunk() {
             std::printf("%-30s %s\n", "  row independence", same ? "bitwise" : "FAIL");
             failures += !same;
         }
-        cudaFree(df); cudaFree(dcnt); cudaFree(dcl);
+        hipFree(df); hipFree(dcnt); hipFree(dcl);
     }
-    cudaFree(dq); cudaFree(dqa); cudaFree(dkv); cudaFree(dn); cudaFree(ds); cudaFree(dqcur); cudaFree(dlat); cudaFree(d1); cudaFree(dc); cudaFree(work);
+    hipFree(dq); hipFree(dqa); hipFree(dkv); hipFree(dn); hipFree(ds); hipFree(dqcur); hipFree(dlat); hipFree(d1); hipFree(dc); hipFree(work);
 }
 
 void test_mmq_dense() {
@@ -1434,13 +1435,13 @@ void test_mmq_dense() {
     uint8_t* dw = dev(w.bytes);
     float *dx = dev(x), *dy = devf((size_t) R * rows);
     void* xq = nullptr;
-    cudaMalloc(&xq, mmq::q8_bytes(R, K));
+    hipMalloc(&xq, mmq::q8_bytes(R, K));
     int32_t *bounds = nullptr, *ident = nullptr;
-    cudaMalloc(&bounds, 8);
-    cudaMalloc(&ident, R * 4);
+    hipMalloc(&bounds, 8);
+    hipMalloc(&ident, R * 4);
     mmq::iota(ident, R, nullptr);
     const int32_t b[2] = {0, R};
-    basalt::core::device_copy(bounds, b, 8, cudaMemcpyHostToDevice);
+    basalt::core::device_copy(bounds, b, 8, hipMemcpyHostToDevice);
     mmq::load(8, rows);
     mmq::quantize(dx, nullptr, xq, 8, K, K, R, nullptr);
     mmq::Product p;
@@ -1459,7 +1460,7 @@ void test_mmq_dense() {
     p.ld_dst = rows;
     mmq::Context ctx;
     ctx.run(p, nullptr);
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     std::vector<float> got = host(dy, (size_t) R * rows);
     std::vector<double> ref((size_t) R * rows);
     for (int t = 0; t < R; ++t)
@@ -1498,8 +1499,8 @@ void test_mmq_expert(int type, const char* label) {
     float *dx = dev(x), *dy = devf((size_t) R * rows);
     int32_t *db = dev(bounds), *dt = dev(tok), *ident = nullptr;
     void* xq = nullptr;
-    cudaMalloc(&xq, mmq::q8_bytes(R, K));
-    cudaMalloc(&ident, R * 4);
+    hipMalloc(&xq, mmq::q8_bytes(R, K));
+    hipMalloc(&ident, R * 4);
     mmq::iota(ident, R, nullptr);
     mmq::load(type, rows);
     mmq::quantize(dx, dt, xq, type, K, K, R, nullptr);
@@ -1519,7 +1520,7 @@ void test_mmq_expert(int type, const char* label) {
     p.ld_dst = rows;
     mmq::Context ctx;
     ctx.run(p, nullptr);
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     std::vector<float> got = host(dy, (size_t) R * rows);
     std::vector<double> ref((size_t) R * rows);
     for (int e = 0; e < NE; ++e)
@@ -1570,12 +1571,12 @@ void test_prompt_vs_decode_nvfp4() {
     std::vector<float> x = randn((size_t) R * L);
     std::vector<int32_t> bounds = {0, R0, R0 + R1, R}, tok(R);
     for (int i = 0; i < R; ++i) tok[i] = i;
-    cudaStream_t st = nullptr;
-    cudaStreamCreate(&st);   // the native kernels take an explicit stream
+    hipStream_t st = nullptr;
+    hipStreamCreate(&st);   // the native kernels take an explicit stream
     uint8_t* dw = dev(blobs);
     float* dx = dev(x);
     int32_t *db = dev(bounds), *dt = dev(tok), *ident = nullptr;
-    cudaMalloc(&ident, R * 4);
+    hipMalloc(&ident, R * 4);
     mmq::iota(ident, R, st);
     // the decode path: one group per expert
     std::vector<unsigned long long> gp(NE);
@@ -1584,8 +1585,8 @@ void test_prompt_vs_decode_nvfp4() {
     unsigned long long* dgp = dev(gp);
     int32_t* dng = dev(ng);
     void *x8 = nullptr, *scr = nullptr;
-    cudaMalloc(&x8, bk::native_q8_1_bytes(L, 1) * R);
-    cudaMalloc(&scr, bk::native_expert_scratch_bytes(R, F));
+    hipMalloc(&x8, bk::native_q8_1_bytes(L, 1) * R);
+    hipMalloc(&scr, bk::native_expert_scratch_bytes(R, F));
     float* dec = devf((size_t) R * L);
     const size_t row_q8 = bk::native_q8_1_bytes(L, 1);
     if (peer_only)   // the peer's own quantizer, as PeerExperts runs it before the grouped kernel
@@ -1596,8 +1597,8 @@ void test_prompt_vs_decode_nvfp4() {
     bk::native_expert_grouped_clamped(lay, limit, dgp, db, dng, dt, dt, NE, R, x8, scr, dec, st);
     // the prompt path's chain
     void *xq1 = nullptr, *xq2 = nullptr;
-    cudaMalloc(&xq1, mmq::q8_bytes(R, L));
-    cudaMalloc(&xq2, mmq::q8_bytes(R, F));
+    hipMalloc(&xq1, mmq::q8_bytes(R, L));
+    hipMalloc(&xq2, mmq::q8_bytes(R, F));
     float *gu = devf((size_t) R * 2 * F), *h = devf((size_t) R * F), *out = devf((size_t) R * L);
     mmq::load(kNvfp4, 2 * F);
     mmq::load(kNvfp4, L);
@@ -1614,10 +1615,10 @@ void test_prompt_vs_decode_nvfp4() {
         mmq::Product d = p;
         d.w = dw + lay.down_off; d.w_rows = L; d.w_cols = F; d.xq = xq2; d.dst = out; d.ld_dst = L;
         ctx.run(d, st);
-        cudaStreamSynchronize(st);
+        hipStreamSynchronize(st);
         return host(out, (size_t) R * L);
     };
-    cudaStreamSynchronize(st);
+    hipStreamSynchronize(st);
     const std::vector<float> want = host(dec, (size_t) R * L);
     const std::vector<double> ref(want.begin(), want.end());
     const std::vector<float> got = chain(&tails);
@@ -1634,7 +1635,7 @@ void test_prompt_vs_decode_nvfp4() {
     failures += !caught;
     // Zero-copy w_ptrs + single-pass xlat quantize + gather_q8 + fused swiglu_clamped_quantize vs baseline chain.
     void* xq_all = nullptr;
-    cudaMalloc(&xq_all, mmq::q8_bytes(R, L));
+    hipMalloc(&xq_all, mmq::q8_bytes(R, L));
     std::vector<const void*> h_gu_ptrs(NE), h_dn_ptrs(NE);
     for (int e = 0; e < NE; ++e) {
         h_gu_ptrs[(size_t) e] = dw + (size_t) e * stride;
@@ -1663,7 +1664,7 @@ void test_prompt_vs_decode_nvfp4() {
     d_zc.dst = out;
     d_zc.ld_dst = L;
     ctx.run(d_zc, st);
-    cudaStreamSynchronize(st);
+    hipStreamSynchronize(st);
     const std::vector<float> got_zc = host(out, (size_t) R * L);
     const bool zc_bitwise = std::memcmp(got_zc.data(), got.data(), got.size() * sizeof(float)) == 0;
     const std::vector<double> got_ref(got.begin(), got.end());
@@ -1677,26 +1678,26 @@ void test_prompt_vs_decode_nvfp4() {
         float *dg = dev(gs), *du = dev(us), *dh = nullptr;
         void *xq_ref = nullptr, *xq_f = nullptr;
         const size_t qb = mmq::q8_bytes(R, F), qused = qb - mmq::q8_bytes(0, F);
-        cudaMalloc(&dh, (size_t) R * F * sizeof(float));
-        cudaMalloc(&xq_ref, qb);
-        cudaMalloc(&xq_f, qb);
+        hipMalloc(&dh, (size_t) R * F * sizeof(float));
+        hipMalloc(&xq_ref, qb);
+        hipMalloc(&xq_f, qb);
         bk::swiglu_scaled(dg, du, nullptr, nullptr, dh, R, F, F, st);
         mmq::quantize(dh, nullptr, xq_ref, kQ8_0, F, F, R, st);
         mmq::swiglu_clamped_quantize(dg, du, xq_f, kQ8_0, R, F, 0.0f, st, nullptr, /*exact_exp=*/true);
-        cudaStreamSynchronize(st);
+        hipStreamSynchronize(st);
         const std::vector<uint8_t> hr = host((const uint8_t*) xq_ref, qused), hf = host((const uint8_t*) xq_f, qused);
         const bool sep_bitwise = std::memcmp(hr.data(), hf.data(), qused) == 0;
         std::printf("%-30s %s\n", "prompt shared fused vs 2-step", sep_bitwise ? "bitwise identical  ok" : "DIFFERS  FAIL");
         failures += !sep_bitwise;
-        cudaFree(dg);
-        cudaFree(du);
-        cudaFree(dh);
-        cudaFree(xq_ref);
-        cudaFree(xq_f);
+        hipFree(dg);
+        hipFree(du);
+        hipFree(dh);
+        hipFree(xq_ref);
+        hipFree(xq_f);
     }
-    cudaFree(xq_all);
-    cudaFree(d_gu_ptrs);
-    cudaFree(d_dn_ptrs);
+    hipFree(xq_all);
+    hipFree(d_gu_ptrs);
+    hipFree(d_dn_ptrs);
 }
 
 // 2-term W4A8 FP4 expert pipeline (1536x1536, NE=140, clamped & unclamped SwiGLU, fp16 H/down + weighted_sum_tokens_f16)
@@ -1733,8 +1734,8 @@ void test_fp4_batch_nvfp4() {
             h_rw[r * K + k] = 0.25f + 0.1f * k;
         }
     }
-    cudaStream_t st = nullptr;
-    cudaStreamCreate(&st);
+    hipStream_t st = nullptr;
+    hipStreamCreate(&st);
     uint8_t* dw = dev(blobs);
     float *dx = dev(x), *drw = dev(h_rw);
     int32_t* dids = dev(h_ids);
@@ -1748,16 +1749,16 @@ void test_fp4_batch_nvfp4() {
     float *gsx = devf(R), *gsh = devf(fp4::scale_count(NP, NE)), *out_fp4 = devf((size_t) R * L);
     int32_t *bounds = nullptr, *tile_off = nullptr, *blk_off = nullptr;
     int32_t *tok = nullptr, *dst = nullptr, *exp_arr = nullptr;
-    cudaMalloc(&a4x, 2 * fp4::token_bytes(R, L));
-    cudaMalloc(&a4h, fp4::a4_bytes(NP, 2 * F, NE));
-    cudaMalloc(&h16, (size_t) NP * F * 2);
-    cudaMalloc(&sort_scr, bk::moe_sort_scratch(NP, NE));
-    cudaMalloc(&bounds, (NE + 1) * 4);
-    cudaMalloc(&tile_off, (NE + 1) * 4);
-    cudaMalloc(&blk_off, (NE + 1) * 4);
-    cudaMalloc(&tok, NP * 4);
-    cudaMalloc(&dst, NP * 4);
-    cudaMalloc(&exp_arr, NP * 4);
+    hipMalloc(&a4x, 2 * fp4::token_bytes(R, L));
+    hipMalloc(&a4h, fp4::a4_bytes(NP, 2 * F, NE));
+    hipMalloc(&h16, (size_t) NP * F * 2);
+    hipMalloc(&sort_scr, bk::moe_sort_scratch(NP, NE));
+    hipMalloc(&bounds, (NE + 1) * 4);
+    hipMalloc(&tile_off, (NE + 1) * 4);
+    hipMalloc(&blk_off, (NE + 1) * 4);
+    hipMalloc(&tok, NP * 4);
+    hipMalloc(&dst, NP * 4);
+    hipMalloc(&exp_arr, NP * 4);
 
     auto run_fp4_chain = [&](float limit) {
         fp4::quantize_tokens(dx, R, L, L, a4x, gsx, st, /*two=*/true);
@@ -1775,7 +1776,7 @@ void test_fp4_batch_nvfp4() {
         dn.a4 = a4h; dn.gs = gsh; dn.tile_off = tile_off; dn.dst_f16 = h16; dn.dst_ids = dst; dn.ld_dst = L;
         fp4::run(dn, st);
         weighted_sum_tokens_f16(h16, drw, R, K, L, out_fp4, st);
-        cudaStreamSynchronize(st);
+        hipStreamSynchronize(st);
         return host(out_fp4, (size_t) R * L);
     };
 
@@ -1784,12 +1785,12 @@ void test_fp4_batch_nvfp4() {
     mmq::load(kNvfp4, L);
     mmq::Context ctx;
     void *xq1 = nullptr, *xq2 = nullptr;
-    cudaMalloc(&xq1, mmq::q8_bytes(NP, L));
-    cudaMalloc(&xq2, mmq::q8_bytes(NP, F));
+    hipMalloc(&xq1, mmq::q8_bytes(NP, L));
+    hipMalloc(&xq2, mmq::q8_bytes(NP, F));
     float *gu = devf((size_t) NP * 2 * F), *dm_ref = devf((size_t) NP * L), *out_ref = devf((size_t) R * L);
     int32_t *ident = nullptr, *pair_map = nullptr;
-    cudaMalloc(&ident, (NP + 128) * 4);
-    cudaMalloc(&pair_map, NP * 4);
+    hipMalloc(&ident, (NP + 128) * 4);
+    hipMalloc(&pair_map, NP * 4);
     mmq::iota(ident, NP + 128, st);
     std::vector<const void*> h_gu_ptrs(NE), h_dn_ptrs(NE);
     for (int e = 0; e < NE; ++e) {
@@ -1805,7 +1806,7 @@ void test_fp4_batch_nvfp4() {
         const std::vector<int32_t> hdst = host(dst, NP);
         std::vector<int32_t> hmap(NP);
         for (int i = 0; i < NP; ++i) hmap[hdst[i]] = i;
-        basalt::core::device_copy(pair_map, hmap.data(), NP * 4, cudaMemcpyHostToDevice);
+        basalt::core::device_copy(pair_map, hmap.data(), NP * 4, hipMemcpyHostToDevice);
         int64_t maxr = 0;
         for (int e = 0; e < NE; ++e) maxr = std::max<int64_t>(maxr, hb[e + 1] - hb[e]);
         mmq::quantize(dx, tok, xq1, kNvfp4, L, L, NP, st);
@@ -1823,7 +1824,7 @@ void test_fp4_batch_nvfp4() {
         d.w_ptrs = d_dn_ptrs; d.w_rows = L; d.w_cols = F; d.xq = xq2; d.dst = dm_ref; d.ld_dst = L;
         ctx.run(d, st);
         weighted_sum_tokens(dm_ref, pair_map, drw, R, K, L, out_ref, st);
-        cudaStreamSynchronize(st);
+        hipStreamSynchronize(st);
         return host(out_ref, (size_t) R * L);
     };
 
@@ -1858,14 +1859,14 @@ void test_fp4_batch_nvfp4() {
     std::printf("%-30s max|c-u|=%.3e  %s\n", "fp4 2term swiglu_limit active", diff_cu, ok_clamp ? "ok" : "FAIL");
     failures += (!ok_c) + (!ok_u) + (!ok_clamp);
 
-    cudaFree(dw); cudaFree(dx); cudaFree(drw); cudaFree(dids); cudaFree(d_blobs);
-    cudaFree(a4x); cudaFree(a4h); cudaFree(h16); cudaFree(sort_scr);
-    cudaFree(gsx); cudaFree(gsh); cudaFree(out_fp4);
-    cudaFree(bounds); cudaFree(tile_off); cudaFree(blk_off);
-    cudaFree(tok); cudaFree(dst); cudaFree(exp_arr);
-    cudaFree(xq1); cudaFree(xq2); cudaFree(gu); cudaFree(dm_ref); cudaFree(out_ref);
-    cudaFree(ident); cudaFree(pair_map); cudaFree(d_gu_ptrs); cudaFree(d_dn_ptrs);
-    cudaStreamDestroy(st);
+    hipFree(dw); hipFree(dx); hipFree(drw); hipFree(dids); hipFree(d_blobs);
+    hipFree(a4x); hipFree(a4h); hipFree(h16); hipFree(sort_scr);
+    hipFree(gsx); hipFree(gsh); hipFree(out_fp4);
+    hipFree(bounds); hipFree(tile_off); hipFree(blk_off);
+    hipFree(tok); hipFree(dst); hipFree(exp_arr);
+    hipFree(xq1); hipFree(xq2); hipFree(gu); hipFree(dm_ref); hipFree(out_ref);
+    hipFree(ident); hipFree(pair_map); hipFree(d_gu_ptrs); hipFree(d_dn_ptrs);
+    hipStreamDestroy(st);
 }
 
 void test_fused_q8_planes() {
@@ -1880,18 +1881,18 @@ void test_fused_q8_planes() {
         void *act_f = nullptr, *act_r = nullptr, *act_sub = nullptr, *dw_raw = nullptr, *dw_pl = nullptr;
         uint16_t* dsc = nullptr;
         const size_t act_b = q8::act_bytes(R, C), act_sub_b = q8::act_bytes(R_sub, C);
-        cudaMalloc(&act_f, act_b);
-        cudaMalloc(&act_r, act_b);
-        cudaMalloc(&act_sub, act_sub_b);
-        cudaMalloc(&dw_raw, w.bytes.size());
-        cudaMalloc(&dw_pl, w.bytes.size());
-        cudaMalloc(&dsc, q8::scale_plane_bytes(M, C));
-        basalt::core::device_copy(dw_raw, w.bytes.data(), w.bytes.size(), cudaMemcpyHostToDevice);
+        hipMalloc(&act_f, act_b);
+        hipMalloc(&act_r, act_b);
+        hipMalloc(&act_sub, act_sub_b);
+        hipMalloc(&dw_raw, w.bytes.size());
+        hipMalloc(&dw_pl, w.bytes.size());
+        hipMalloc(&dsc, q8::scale_plane_bytes(M, C));
+        basalt::core::device_copy(dw_raw, w.bytes.data(), w.bytes.size(), hipMemcpyHostToDevice);
         bk::wgemm::q8_planes(dw_raw, M, C, dw_pl, nullptr);
         q8::transpose_scales(reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(dw_pl) + (size_t) M * C), M, C, dsc, nullptr);
-        cudaMemset(act_f, 0, act_b);
-        cudaMemset(act_r, 0, act_b);
-        cudaMemset(act_sub, 0, act_sub_b);
+        hipMemset(act_f, 0, act_b);
+        hipMemset(act_r, 0, act_b);
+        hipMemset(act_sub, 0, act_sub_b);
         if (swiglu) {
             swiglu_q8_planes(dg, dx, R, C, act_f, nullptr);
             swiglu_q8_planes(dg, dx, R_sub, C, act_sub, nullptr);
@@ -1899,14 +1900,14 @@ void test_fused_q8_planes() {
         } else {
             mul_sigmoid_q8_planes(dg, dx, R, C, act_f, nullptr);
             mul_sigmoid_q8_planes(dg, dx, R_sub, C, act_sub, nullptr);
-            basalt::core::device_copy(dtmp, dx, (size_t) R * C * 4, cudaMemcpyDeviceToDevice);
+            basalt::core::device_copy(dtmp, dx, (size_t) R * C * 4, hipMemcpyDeviceToDevice);
             mul_sigmoid(dg, dtmp, R * C, nullptr);
         }
         q8::quantize(dtmp, R, C, C, act_r, nullptr);
         q8::gemm(static_cast<const int8_t*>(dw_pl), dsc, M, C, act_f, R, dy_f, M, q8::Epilogue::Store, nullptr);
         q8::gemm(static_cast<const int8_t*>(dw_pl), dsc, M, C, act_r, R, dy_r, M, q8::Epilogue::Store, nullptr);
         q8::gemm(static_cast<const int8_t*>(dw_pl), dsc, M, C, act_sub, R_sub, dy_sub, M, q8::Epilogue::Store, nullptr);
-        cudaDeviceSynchronize();
+        hipDeviceSynchronize();
         const std::vector<uint8_t> af = host(static_cast<const uint8_t*>(act_f), act_b);
         const std::vector<uint8_t> ar = host(static_cast<const uint8_t*>(act_r), act_b);
         const std::vector<float> yf = host(dy_f, (size_t) R * M);
@@ -1934,8 +1935,8 @@ void test_fused_q8_planes() {
                     label, C, bit_eq ? "exact" : "DIFF", row_inv ? "exact" : "DIFF",
                     max_abs, max_rel, ok ? "ok" : "FAIL");
         failures += !ok;
-        cudaFree(dg); cudaFree(dx); cudaFree(dtmp); cudaFree(dy_f); cudaFree(dy_r); cudaFree(dy_sub);
-        cudaFree(act_f); cudaFree(act_r); cudaFree(act_sub); cudaFree(dw_raw); cudaFree(dw_pl); cudaFree(dsc);
+        hipFree(dg); hipFree(dx); hipFree(dtmp); hipFree(dy_f); hipFree(dy_r); hipFree(dy_sub);
+        hipFree(act_f); hipFree(act_r); hipFree(act_sub); hipFree(dw_raw); hipFree(dw_pl); hipFree(dsc);
     };
     check_case("mul_sigmoid_q8_planes", false, 16384);
     check_case("swiglu_q8_planes", true, 1536);
@@ -1946,31 +1947,31 @@ void test_fused_q8_planes() {
         float *dg = dev(hg), *dx = dev(hx);
         void* act = nullptr;
         const size_t act_b = q8::act_bytes(rows, cols);
-        cudaMalloc(&act, act_b);
-        cudaStream_t st = nullptr;
-        cudaStreamCreate(&st);
-        cudaEvent_t t0, t1;
-        cudaEventCreate(&t0); cudaEventCreate(&t1);
+        hipMalloc(&act, act_b);
+        hipStream_t st = nullptr;
+        hipStreamCreate(&st);
+        hipEvent_t t0, t1;
+        hipEventCreate(&t0); hipEventCreate(&t1);
         const int iters = 40;
         for (int i = 0; i < 5; ++i) {
             if (swiglu) swiglu_q8_planes(dg, dx, rows, cols, act, st);
             else mul_sigmoid_q8_planes(dg, dx, rows, cols, act, st);
         }
-        cudaStreamSynchronize(st);
-        cudaEventRecord(t0, st);
+        hipStreamSynchronize(st);
+        hipEventRecord(t0, st);
         for (int i = 0; i < iters; ++i) {
             if (swiglu) swiglu_q8_planes(dg, dx, rows, cols, act, st);
             else mul_sigmoid_q8_planes(dg, dx, rows, cols, act, st);
         }
-        cudaEventRecord(t1, st);
-        cudaEventSynchronize(t1);
+        hipEventRecord(t1, st);
+        hipEventSynchronize(t1);
         float ms = 0.f;
-        cudaEventElapsedTime(&ms, t0, t1);
+        hipEventElapsedTime(&ms, t0, t1);
         const double us = (double) ms * 1e3 / iters;
         const double bytes = 2.0 * (double) rows * cols * 4.0 + (double) rows * cols + (double) rows * (cols / 32) * 4.0;
         std::printf("bench: %-22s %dx%d: %.1f us (%.1f GB/s)\n", label, rows, cols, us, bytes / (us * 1e3));
-        cudaEventDestroy(t0); cudaEventDestroy(t1); cudaStreamDestroy(st);
-        cudaFree(dg); cudaFree(dx); cudaFree(act);
+        hipEventDestroy(t0); hipEventDestroy(t1); hipStreamDestroy(st);
+        hipFree(dg); hipFree(dx); hipFree(act);
     };
     bench_fused("mul_sigmoid_q8_planes", false, 2048, 16384);
     bench_fused("swiglu_q8_planes", true, 2048, 1536);
@@ -1980,9 +1981,9 @@ void test_fused_q8_planes() {
 
 int main() {
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.major < 12) {
+    if (hipGetDeviceCount(&n) != hipSuccess || n == 0) return 77;
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, 0) == hipSuccess && prop.major < 12) {
         // an older peer card (a -DPEER_ADA=ON build) runs only the expert tier: its MMQ products and the prompt chain
         std::printf("compute capability %d.%d: the expert-tier kernels only\n", prop.major, prop.minor);
         peer_only = true;

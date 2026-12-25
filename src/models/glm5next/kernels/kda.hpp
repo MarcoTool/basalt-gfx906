@@ -14,7 +14,7 @@
 // j), so one thread owns one row: its two dot products, its rank-1 update and its output value are all local.
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 namespace basalt::models::glm5next {
 
@@ -27,7 +27,7 @@ namespace basalt::models::glm5next {
 ///   beta  [n_heads] f32
 ///   out   [n_heads][dv] f32      the read o, before the gated RMS norm
 void kda_step(const float* state, const float* q, const float* k, const float* v, const float* g, const float* beta,
-              float* out, int n_heads, int dk, int dv, cudaStream_t stream);
+              float* out, int n_heads, int dk, int dv, hipStream_t stream);
 
 /// kda_step over `rows` consecutive tokens in one launch, the same bits as one kda_step a token: token t's q, k, v, g
 /// and beta, and its heads' dot(q, k), are row t of `fronts` (kda_front_rows' layout, dv == dk), its read
@@ -36,6 +36,6 @@ void kda_step(const float* state, const float* q, const float* k, const float* v
 /// `state`) also gets the state as it stood after the first token: the state a drafted window falls back to when the
 /// engine keeps only that token.
 bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
-              cudaStream_t stream, float* first = nullptr);
+              hipStream_t stream, float* first = nullptr);
 
 }  // namespace basalt::models::glm5next

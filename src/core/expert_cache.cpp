@@ -1,9 +1,10 @@
+#include "hip/hip_runtime.h"
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_cache.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 #include "basalt/core/vmm.hpp"
 
 #include <algorithm>
@@ -181,7 +182,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         segs_[i] = vmm::map(base_ + seg_off_[i], (uint64_t) seg_size_[i]);
         if (segs_[i] == 0) {
             char buf[200];
-            std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %zu of %zu (%.2f GiB) of the "
+            std::snprintf(buf, sizeof buf, "ExpertCache: hipMalloc failed: segment %zu of %zu (%.2f GiB) of the "
                           "segmented cache could not be allocated", i + 1, segs_.size(),
                           (double) seg_size_[i] / 1073741824.0);
             err = buf;   // "cudaMalloc failed": the auto cache's smaller-retry path reads it as an allocation failure
@@ -194,7 +195,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 }
 
 void ExpertCache::release_segmented() {
-    if (base_ != nullptr) cudaDeviceSynchronize();
+    if (base_ != nullptr) hipDeviceSynchronize();
     for (size_t i = 0; i < segs_.size(); ++i)
         if (segs_[i] != 0) vmm::unmap(base_ + seg_off_[i], (uint64_t) seg_size_[i], segs_[i]);
     if (base_ != nullptr && reserved_ > 0) vmm::release_range(base_, reserved_);
@@ -251,8 +252,8 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     int64_t keep = 0;   // the segments [0, keep) hold the first keep_bytes
     while (keep < (int64_t) segs_.size() && seg_off_[(size_t) keep] < keep_bytes) ++keep;
     if (keep >= mapped_segs_) return true;
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
+    if (hipDeviceSynchronize() != hipSuccess) {
+        err = std::string("the device failed before the cache shrank: ") + hipGetErrorString(hipGetLastError());
         return false;
     }
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
@@ -280,7 +281,7 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
         const size_t i = (size_t) mapped_segs_;
         segs_[i] = vmm::map(base_ + seg_off_[i], (uint64_t) seg_size_[i]);
         if (segs_[i] == 0) {
-            (void) cudaGetLastError();
+            (void) hipGetLastError();
             err = "the driver has no VRAM for another expert-cache segment";
             live_slots_ = slots_within(mapped_bytes());
             return false;
@@ -316,7 +317,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     // `device_slot()` walks off the end. So the free-VRAM figure is read and compared BEFORE the allocation,
     // and the two numbers are named in the refusal.
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) == hipSuccess) {
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
@@ -332,18 +333,20 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 
     if (seg_req_ > 0 || tail_req_ > 0) {   // physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
-    } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
+    } else if (hipMalloc((void**) &base_, (size_t) want) != hipSuccess) {
         base_ = nullptr;
         char buf[256];
-        std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc(%.2f GiB) failed: %s",
-                      (double) want / 1073741824.0, cudaGetErrorString(cudaGetLastError()));
+        std::snprintf(buf, sizeof buf, "ExpertCache: hipMalloc(%.2f GiB) failed: %s",
+                      (double) want / 1073741824.0, hipGetErrorString(hipGetLastError()));
         err = buf;
         return false;
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
-        err = "ExpertCache: cudaMemset of the slot arena failed";
+    if (zero_stream_ ? (hipMemsetAsync(base_, 0, (size_t) want, zero_stream_) != hipSuccess ||
+                        hipStreamSynchronize(zero_stream_) != hipSuccess)
+                     : hipMemset(base_, 0, (size_t) want) != hipSuccess) {
+        err = "ExpertCache: hipMemset of the slot arena failed";
         close();
         return false;
     }
@@ -402,7 +405,7 @@ void ExpertCache::close() {
     if (!segs_.empty()) {
         release_segmented();
     } else if (base_ != nullptr) {
-        cudaFree(base_);
+        hipFree(base_);
         base_ = nullptr;
     }
     residency_.clear();
@@ -477,10 +480,10 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
         err = "ExpertCache::fill_slot: the host blob is null";
         return false;
     }
-    const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice,
-                                          (cudaStream_t) stream);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(e);
+    const hipError_t e = hipMemcpyAsync(dst, host_blob, n, hipMemcpyHostToDevice,
+                                          (hipStream_t) stream);
+    if (e != hipSuccess) {
+        err = std::string("ExpertCache::fill_slot: ") + hipGetErrorString(e);
         return false;
     }
     ++fills_;
@@ -498,9 +501,9 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         err = "ExpertCache::fill_slot_blocking: the host blob is null";
         return false;
     }
-    const cudaError_t e = basalt::core::device_copy(dst, host_blob, n, cudaMemcpyHostToDevice);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::fill_slot_blocking: ") + cudaGetErrorString(e);
+    const hipError_t e = basalt::core::device_copy(dst, host_blob, n, hipMemcpyHostToDevice);
+    if (e != hipSuccess) {
+        err = std::string("ExpertCache::fill_slot_blocking: ") + hipGetErrorString(e);
         return false;
     }
     ++fills_;
@@ -515,9 +518,9 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
-    const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
+    const hipError_t e = hipMemcpyAsync(dst, host_blob, n, hipMemcpyHostToDevice, (hipStream_t) 0);
+    if (e != hipSuccess) {
+        err = std::string("ExpertCache::fill_slot_queued: ") + hipGetErrorString(e);
         return false;
     }
     ++fills_;
@@ -525,9 +528,9 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
 }
 
 bool ExpertCache::sync_queued(std::string& err) {
-    const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
+    const hipError_t e = hipStreamSynchronize((hipStream_t) 0);
+    if (e != hipSuccess) {
+        err = std::string("ExpertCache::sync_queued: ") + hipGetErrorString(e);
         return false;
     }
     return true;
@@ -544,9 +547,9 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
     // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
     // comparison meaningful.
     std::vector<uint8_t> got((size_t) nb);
-    const cudaError_t e = basalt::core::device_copy(got.data(), src, (size_t) nb, cudaMemcpyDeviceToHost);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::verify_slot: ") + cudaGetErrorString(e);
+    const hipError_t e = basalt::core::device_copy(got.data(), src, (size_t) nb, hipMemcpyDeviceToHost);
+    if (e != hipSuccess) {
+        err = std::string("ExpertCache::verify_slot: ") + hipGetErrorString(e);
         return false;
     }
     if (std::memcmp(got.data(), host_blob, (size_t) nb) != 0) {

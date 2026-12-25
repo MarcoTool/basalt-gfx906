@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/expert_plan.cuh - the device step moe_plan (expert_plan.hpp) and the models' fused router plans share:
 // each routed pair's entry in its expert's group.
 #pragma once
@@ -18,7 +19,7 @@ __device__ __forceinline__ void plan_entries(const int32_t* sid, int n, int k, i
         const int i = base + tid;
         int x = i < n ? sid[i] : -1;
         if (x >= 0 && !blob[x]) x = -1;
-        const unsigned m = __match_any_sync(0xffffffffu, x);
+        const unsigned m = w32_match_any(0xffffffffu, x);
         const int lower = __popc(m & ((1u << lane) - 1u));
         if (x >= 0 && lower == 0) wcnt[w * n_expert + x] = __popc(m);
         __syncthreads();

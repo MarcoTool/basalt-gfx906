@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/deepseek41/context_policy.hpp - how long a context the compressed caches can hold, free of CUDA so a CPU
 // test can drive it. The caches grow with the position; this sizes the address range they may grow into and refuses
 // a context the card cannot back.

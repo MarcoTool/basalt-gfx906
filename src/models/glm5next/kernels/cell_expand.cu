@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/glm5next/kernels/cell_expand.cu - see cell_expand.hpp: selected pools -> token-cell ids.
 //
 // One block per token; a thread per output slot walks n_sel. Each pool slot gathers its member cell from pool_idxs
@@ -5,7 +6,7 @@
 // Pure index arithmetic, so a CPU oracle reproduces it exactly.
 #include "models/glm5next/kernels/cell_expand.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 
@@ -51,7 +52,7 @@ __global__ void cell_expand_kernel(const int32_t* __restrict__ top_pools, const 
 
 void cell_expand(const int32_t* top_pools, const int32_t* pool_idxs, const int32_t* tail_idxs, int32_t sentinel,
                  int32_t* ids_out, int n_tokens, int n_pool, int kpool, int n_top_pool, bool use_tail,
-                 cudaStream_t stream) {
+                 hipStream_t stream) {
     // No pool is not the same as nothing to write: before a sequence has filled its first pool, the tail is the whole
     // attended set, and ids_out has to say so - the buffer outlives the window, and slots left alone carry the cells of
     // whatever window ran here last. Only kpool and n_tokens can make the work empty.

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/dflash2.cu - Inkling 2's DFlash 2 block-diffusion drafter kernels
 // (include/basalt/models/inkling2/dflash2_kernels.hpp).
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
@@ -6,9 +8,9 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <cmath>
 #include <stdexcept>
@@ -38,8 +40,8 @@ struct Q81 {
 static_assert(sizeof(Q81) == 36, "ggml's block_q8_1");
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 dflash2 ") + what + ": " + cudaGetErrorString(e));
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("inkling2 dflash2 ") + what + ": " + hipGetErrorString(e));
 }
 
 __device__ __forceinline__ float bf16f(uint16_t u) { return __uint_as_float((uint32_t) u << 16); }
@@ -57,13 +59,13 @@ __device__ __forceinline__ float softcap_val(float v, float cap) {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m > 0; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    for (int m = 16; m > 0; m >>= 1) v = fmaxf(v, w32_shfl_xor(0xffffffffu, v, m));
     return v;
 }
 
@@ -514,10 +516,10 @@ __global__ void __launch_bounds__(256) top16_part_kernel(const float* logits, in
         int wl = lane, wj = bj;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            const int ol = __shfl_xor_sync(0xffffffffu, wl, o);
-            const int oj = __shfl_xor_sync(0xffffffffu, wj, o);
+            const float ov = w32_shfl_xor(0xffffffffu, bv, o);
+            const int oi = w32_shfl_xor(0xffffffffu, bi, o);
+            const int ol = w32_shfl_xor(0xffffffffu, wl, o);
+            const int oj = w32_shfl_xor(0xffffffffu, wj, o);
             if (better_cand(ov, oi, bv, bi)) {
                 bv = ov;
                 bi = oi;
@@ -797,8 +799,8 @@ __global__ void __launch_bounds__(512) select_kernel(const int32_t* meta, int me
             const bool my_real = token_id(bi);
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                const float ov = w32_shfl_xor(0xffffffffu, bv, o);
+                const int32_t oi = w32_shfl_xor(0xffffffffu, bi, o);
                 if (better_cand(ov, oi, bv, bi)) {
                     bv = ov;
                     bi = oi;
@@ -831,41 +833,41 @@ __global__ void __launch_bounds__(512) select_kernel(const int32_t* meta, int me
 
 void dflash2_pack_tap_bf16(const float* tap, int64_t tap_stride, int rows, void* act_bf16, void* stream) {
     if (rows <= 0) return;
-    launch_pdl(pack_tap_bf16_kernel, dim3((unsigned) rows, 36u), dim3(256), 0, (cudaStream_t) stream, tap, tap_stride,
+    launch_pdl(pack_tap_bf16_kernel, dim3((unsigned) rows, 36u), dim3(256), 0, (hipStream_t) stream, tap, tap_stride,
                static_cast<uint16_t*>(act_bf16));
-    if (!stream) cudaDeviceSynchronize();
+    if (!stream) hipDeviceSynchronize();
     check("pack_tap_bf16");
 }
 
 void dflash2_pack_tap_q8_1(const float* tap, int64_t tap_stride, int rows, void* act_q8_1, void* stream) {
     if (rows <= 0) return;
-    launch_pdl(pack_tap_q8_1_kernel, dim3((unsigned) rows, 36u), dim3(256), 0, (cudaStream_t) stream, tap, tap_stride,
+    launch_pdl(pack_tap_q8_1_kernel, dim3((unsigned) rows, 36u), dim3(256), 0, (hipStream_t) stream, tap, tap_stride,
                static_cast<Q81*>(act_q8_1));
-    if (!stream) cudaDeviceSynchronize();
+    if (!stream) hipDeviceSynchronize();
     check("pack_tap_q8_1");
 }
 
 void dflash2_split_fc_q8(const void* fc_q8_full, void* fc_q8_parts, void* stream) {
     constexpr int64_t total = (int64_t) kWidth * kDf2Targets * kHeadNb;
-    split_fc_q8_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+    split_fc_q8_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (hipStream_t) stream>>>(
         static_cast<const uint8_t*>(fc_q8_full), static_cast<uint8_t*>(fc_q8_parts));
-    if (!stream) cudaDeviceSynchronize();
+    if (!stream) hipDeviceSynchronize();
     check("split_fc_q8");
 }
 
 void dflash2_make_mask(const uint16_t* embedding, int32_t mask_id, const float* embed_norm, float eps, float* mask_out,
                        void* stream) {
-    make_mask_kernel<<<1, kThreads, 0, (cudaStream_t) stream>>>(embedding, mask_id, embed_norm, eps, mask_out);
-    if (!stream) cudaDeviceSynchronize();
+    make_mask_kernel<<<1, kThreads, 0, (hipStream_t) stream>>>(embedding, mask_id, embed_norm, eps, mask_out);
+    if (!stream) hipDeviceSynchronize();
     check("make_mask");
 }
 
 void dflash2_block_inputs_batch(const uint16_t* embedding, const int32_t* meta, const float* embed_norm, float eps,
                                 const float* mask, int block, int count, float* x, void* stream) {
     if (count <= 0 || block <= 0) return;
-    launch_pdl(block_inputs_batch_kernel, dim3((unsigned) block, (unsigned) count), dim3(kThreads), 0, (cudaStream_t) stream,
+    launch_pdl(block_inputs_batch_kernel, dim3((unsigned) block, (unsigned) count), dim3(kThreads), 0, (hipStream_t) stream,
                embedding, meta, embed_norm, eps, mask, block, x);
-    if (!stream) cudaDeviceSynchronize();
+    if (!stream) hipDeviceSynchronize();
     check("block_inputs_batch");
 }
 
@@ -873,9 +875,9 @@ void dflash2_conv2_pack(const float* z, const float* dyn, int64_t ld_dyn, const 
                         void* act_bf16, float* y_opt, void* stream) {
     const int rows = count * block;
     if (rows <= 0) return;
-    launch_pdl(conv2_pack_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, z, dyn, ld_dyn, base, block,
+    launch_pdl(conv2_pack_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (hipStream_t) stream, z, dyn, ld_dyn, base, block,
                static_cast<uint16_t*>(act_bf16), y_opt);
-    if (!stream) cudaDeviceSynchronize();
+    if (!stream) hipDeviceSynchronize();
     check("conv2_pack");
 }
 
@@ -883,8 +885,8 @@ void dflash2_conv2_add(const float* z, const float* dyn, int64_t ld_dyn, const f
                        float* x, void* stream) {
     const int rows = count * block;
     if (rows <= 0) return;
-    launch_pdl(conv2_add_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, z, dyn, ld_dyn, base, block, x);
-    if (!stream) cudaDeviceSynchronize();
+    launch_pdl(conv2_add_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (hipStream_t) stream, z, dyn, ld_dyn, base, block, x);
+    if (!stream) hipDeviceSynchronize();
     check("conv2_add");
 }
 
@@ -893,9 +895,9 @@ void dflash2_conv2_add_norm_pack(const float* z, const float* dyn, int64_t ld_dy
                                  void* stream) {
     const int rows = count * block;
     if (rows <= 0) return;
-    launch_pdl(conv2_add_norm_pack_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, z, dyn, ld_dyn,
+    launch_pdl(conv2_add_norm_pack_kernel, dim3((unsigned) rows), dim3(512), 0, (hipStream_t) stream, z, dyn, ld_dyn,
                base, block, x, norm_w, eps, static_cast<uint16_t*>(act_bf16), xn_out);
-    if (!stream) cudaDeviceSynchronize();
+    if (!stream) hipDeviceSynchronize();
     check("conv2_add_norm_pack");
 }
 
@@ -905,8 +907,8 @@ void dflash2_block_qk_prep_batch(const float* q, const float* kb, const float* v
     const int rows = count * block;
     if (rows <= 0) return;
     launch_pdl(block_qk_prep_batch_kernel, dim3((unsigned) rows, (unsigned) (kDf2Heads + kDf2KvHeads)), dim3(kDf2HeadDim), 0,
-               (cudaStream_t) stream, q, kb, vb, q_norm, k_norm, eps, make_df2_rope(rope_base), meta, block, q_out, kv, cap);
-    if (!stream) cudaDeviceSynchronize();
+               (hipStream_t) stream, q, kb, vb, q_norm, k_norm, eps, make_df2_rope(rope_base), meta, block, q_out, kv, cap);
+    if (!stream) hipDeviceSynchronize();
     check("block_qk_prep_batch");
 }
 
@@ -914,9 +916,9 @@ void dflash2_norm_draft_pack(const float* x, const float* norm_w, float eps, int
                              void* act_bf16, void* hq_q8_1, float* hd_opt, void* stream) {
     const int rows = count * n_drafts;
     if (rows <= 0) return;
-    launch_pdl(norm_draft_pack_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, x, norm_w, eps, block,
+    launch_pdl(norm_draft_pack_kernel, dim3((unsigned) rows), dim3(512), 0, (hipStream_t) stream, x, norm_w, eps, block,
                n_drafts, static_cast<uint16_t*>(act_bf16), static_cast<Q81*>(hq_q8_1), hd_opt);
-    if (!stream) cudaDeviceSynchronize();
+    if (!stream) hipDeviceSynchronize();
     check("norm_draft_pack");
 }
 
@@ -934,11 +936,11 @@ void dflash2_top16(const float* logits, const void* head_q8, bool head_planes, c
     if (chunks > 64) throw std::runtime_error("inkling2 dflash2 top16: vocabulary exceeds 64 * 4096");
     auto* part = static_cast<float2*>(scratch);
     float2* part_lse = tail_lse_out ? part + (size_t) rows * chunks * kDf2TopK : nullptr;
-    launch_pdl(top16_part_kernel, dim3((unsigned) rows, (unsigned) chunks), dim3(256), 0, (cudaStream_t) stream, logits,
+    launch_pdl(top16_part_kernel, dim3((unsigned) rows, (unsigned) chunks), dim3(256), 0, (hipStream_t) stream, logits,
                cols, ld, cap, part, part_lse);
-    launch_pdl(top16_rescore_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, part, part_lse, chunks,
+    launch_pdl(top16_rescore_kernel, dim3((unsigned) rows), dim3(512), 0, (hipStream_t) stream, part, part_lse, chunks,
                head_q8, head_planes, static_cast<const Q81*>(hq), n_vocab, cap, cand_out, tail_lse_out, col_map, cols);
-    if (!stream) cudaDeviceSynchronize();
+    if (!stream) hipDeviceSynchronize();
     check("top16");
 }
 
@@ -947,9 +949,9 @@ void dflash2_select(const int32_t* meta, int meta_stride, const int32_t* cand, c
                     int ids_stride, float* conf_out, int conf_stride, void* stream, const int32_t* col_of,
                     const uint16_t* pred_all, const uint16_t* succ_all) {
     if (count <= 0 || n_drafts <= 0) return;
-    launch_pdl(select_kernel, dim3((unsigned) count), dim3(512), 0, (cudaStream_t) stream, meta, meta_stride, cand,
+    launch_pdl(select_kernel, dim3((unsigned) count), dim3(512), 0, (hipStream_t) stream, meta, meta_stride, cand,
                tail_lse, g, pred, succ, n_drafts, cap, ids_out, ids_stride, conf_out, conf_stride, col_of, pred_all, succ_all);
-    if (!stream) cudaDeviceSynchronize();
+    if (!stream) hipDeviceSynchronize();
     check("select");
 }
 

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/dense/stage.cpp - a second card that holds a dense model's last layers and reads them for the main card.  As the
 // prompt split it reads a long prompt's chunks through its layers while the main card reads the next chunk's first layers.
 //
@@ -39,7 +40,7 @@ public:
     void* main_mem = nullptr;                    // on the main card: the residuals going out, the drafter features kept
     uint16_t* mout[kSlots] = {};
     std::vector<float*> mtail;                   // the main card's features of the ring's chunks, the last chunk's last
-    cudaStream_t m_out = nullptr, l_in = nullptr;   // main card: residuals out; stage card: residuals in
+    hipStream_t m_out = nullptr, l_in = nullptr;   // main card: residuals out; stage card: residuals in
     uint8_t* hand[kSlots] = {};                  // page-locked: a chunk's residual (BF16)
     std::vector<uint8_t*> tap_rows;              // page-locked: [tail chunk][target layer on the card] BF16 rows
     int n_taps = 0;                              // the block drafter's target layers at or past lo
@@ -47,18 +48,18 @@ public:
     core::StagedCopy state_in;                   // a read's starting state, main card to dev
     // main card: m_done (chunk's residual copied out on the main stream), handed (it is in RAM)
     // stage card: lin_ready (landed), lin_free (taken by the read), l_done (read), taps_ready
-    cudaEvent_t m_done[kSlots] = {}, handed[kSlots] = {};
-    cudaEvent_t lin_ready[kSlots] = {}, lin_free[kSlots] = {}, l_done[kSlots] = {}, taps_ready = nullptr;
-    std::vector<cudaEvent_t> stage_ev;           // each stage chunk's read on the stage's card, begin and end
+    hipEvent_t m_done[kSlots] = {}, handed[kSlots] = {};
+    hipEvent_t lin_ready[kSlots] = {}, lin_free[kSlots] = {}, l_done[kSlots] = {}, taps_ready = nullptr;
+    std::vector<hipEvent_t> stage_ev;           // each stage chunk's read on the stage's card, begin and end
     // the prompt split's: its session (every GDN layer's state, the cells of attention layers >= lo), the cells and state going
     // back
     SessionState st;
-    cudaStream_t l_out = nullptr, m_back = nullptr;   // stage card: cells and state out; main card: them in
+    hipStream_t l_out = nullptr, m_back = nullptr;   // stage card: cells and state out; main card: them in
     uint8_t* kv[kSlots] = {};                    // page-locked: a chunk's cells of the stage's attention layers
     uint8_t* state = nullptr;                    // page-locked: the stage's GDN states
     size_t kv_bytes = 0, state_bytes = 0;
     // main card: kv_free, back; stage card: kv_ready, state_ready
-    cudaEvent_t kv_free[kSlots] = {}, back = nullptr, kv_ready[kSlots] = {}, state_ready = nullptr;
+    hipEvent_t kv_free[kSlots] = {}, back = nullptr, kv_ready[kSlots] = {}, state_ready = nullptr;
     ~Stage();
 
     /// The stage on CUDA device `d` with layers [l, n) of `w` (their weights already on `d`), its chunk scratch, the landing
@@ -84,42 +85,42 @@ void StageDeleter::operator()(Stage* p) const { delete p; }
 Stage::~Stage() {
     {
         const core::OnDevice on(dev);
-        cudaDeviceSynchronize();
-        for (cudaEvent_t* set : {lin_ready, lin_free, l_done, kv_ready})
-            for (int k = 0; k < kSlots; ++k) if (set[k]) cudaEventDestroy(set[k]);
-        for (cudaEvent_t e : {state_ready, taps_ready}) if (e) cudaEventDestroy(e);
-        for (cudaEvent_t e : stage_ev) if (e) cudaEventDestroy(e);
-        for (cudaStream_t s : {st.stream, l_in, l_out}) if (s) cudaStreamDestroy(s);
+        hipDeviceSynchronize();
+        for (hipEvent_t* set : {lin_ready, lin_free, l_done, kv_ready})
+            for (int k = 0; k < kSlots; ++k) if (set[k]) hipEventDestroy(set[k]);
+        for (hipEvent_t e : {state_ready, taps_ready}) if (e) hipEventDestroy(e);
+        for (hipEvent_t e : stage_ev) if (e) hipEventDestroy(e);
+        for (hipStream_t s : {st.stream, l_in, l_out}) if (s) hipStreamDestroy(s);
         model.reset();
         arena.reserve(0);
     }
     {
         const core::OnDevice on(main_dev);
-        for (cudaStream_t s : {m_out, m_back}) if (s) { cudaStreamSynchronize(s); cudaStreamDestroy(s); }
-        for (cudaEvent_t* set : {m_done, handed, kv_free})
-            for (int k = 0; k < kSlots; ++k) if (set[k]) cudaEventDestroy(set[k]);
-        if (back) cudaEventDestroy(back);
-        if (main_mem) cudaFree(main_mem);
+        for (hipStream_t s : {m_out, m_back}) if (s) { hipStreamSynchronize(s); hipStreamDestroy(s); }
+        for (hipEvent_t* set : {m_done, handed, kv_free})
+            for (int k = 0; k < kSlots; ++k) if (set[k]) hipEventDestroy(set[k]);
+        if (back) hipEventDestroy(back);
+        if (main_mem) hipFree(main_mem);
     }
-    for (uint8_t* p : hand) if (p) cudaFreeHost(p);
-    for (uint8_t* p : kv) if (p) cudaFreeHost(p);
-    for (uint8_t* p : tap_rows) if (p) cudaFreeHost(p);
-    if (state) cudaFreeHost(state);
-    if (pos3) cudaFreeHost(pos3);
-    if (hand_mem) cudaFreeHost(hand_mem);
+    for (uint8_t* p : hand) if (p) hipHostFree(p);
+    for (uint8_t* p : kv) if (p) hipHostFree(p);
+    for (uint8_t* p : tap_rows) if (p) hipHostFree(p);
+    if (state) hipHostFree(state);
+    if (pos3) hipHostFree(pos3);
+    if (hand_mem) hipHostFree(hand_mem);
 }
 
 void Stage::send(Model& m, SessionState& st, int k, bool again, float* tail) {
     const size_t bytes = (size_t) kChunk * m.g.n_embd * 2;
-    const cudaStream_t ms = st.stream;
-    if (again) cudaStreamWaitEvent(ms, handed[k], 0);
-    cudaMemcpyAsync(mout[k], m.cs.x, bytes, cudaMemcpyDeviceToDevice, ms);
-    if (tail) cudaMemcpyAsync(tail, m.cs.dacc, bytes * 2, cudaMemcpyDeviceToDevice, ms);
-    cudaEventRecord(m_done[k], ms);
-    cudaStreamWaitEvent(m_out, m_done[k], 0);
-    if (again) cudaStreamWaitEvent(m_out, lin_ready[k], 0);
-    cudaMemcpyAsync(hand[k], mout[k], bytes, cudaMemcpyDeviceToHost, m_out);
-    cudaEventRecord(handed[k], m_out);
+    const hipStream_t ms = st.stream;
+    if (again) hipStreamWaitEvent(ms, handed[k], 0);
+    hipMemcpyAsync(mout[k], m.cs.x, bytes, hipMemcpyDeviceToDevice, ms);
+    if (tail) hipMemcpyAsync(tail, m.cs.dacc, bytes * 2, hipMemcpyDeviceToDevice, ms);
+    hipEventRecord(m_done[k], ms);
+    hipStreamWaitEvent(m_out, m_done[k], 0);
+    if (again) hipStreamWaitEvent(m_out, lin_ready[k], 0);
+    hipMemcpyAsync(hand[k], mout[k], bytes, hipMemcpyDeviceToHost, m_out);
+    hipEventRecord(handed[k], m_out);
 }
 
 void Stage::read(SessionState& ps, int i, int k, bool again, int64_t p, const int32_t* p3, const int32_t* bnd, int l0,
@@ -128,33 +129,33 @@ void Stage::read(SessionState& ps, int i, int k, bool again, int64_t p, const in
     Model& lm = *model;
     const int n = lm.le;   // a middle card of a split stops at its own last layer
     const size_t bytes = (size_t) T * lm.g.n_embd * 2;
-    const cudaStream_t ls = ps.stream;
+    const hipStream_t ls = ps.stream;
     // lands beside the read of the chunk before
-    cudaStreamWaitEvent(l_in, handed[k], 0);
-    if (again) cudaStreamWaitEvent(l_in, lin_free[k], 0);
-    cudaMemcpyAsync(lin[k], hand[k], bytes, cudaMemcpyHostToDevice, l_in);
-    cudaEventRecord(lin_ready[k], l_in);
+    hipStreamWaitEvent(l_in, handed[k], 0);
+    if (again) hipStreamWaitEvent(l_in, lin_free[k], 0);
+    hipMemcpyAsync(lin[k], hand[k], bytes, hipMemcpyHostToDevice, l_in);
+    hipEventRecord(lin_ready[k], l_in);
     // the read of its last layers; the rows of the drafter's target layers among them out for the ring's chunks
-    cudaStreamWaitEvent(ls, lin_ready[k], 0);
-    cudaMemcpyAsync(lm.cs.x, lin[k], bytes, cudaMemcpyDeviceToDevice, ls);
-    cudaEventRecord(lin_free[k], ls);
+    hipStreamWaitEvent(ls, lin_ready[k], 0);
+    hipMemcpyAsync(lm.cs.x, lin[k], bytes, hipMemcpyDeviceToDevice, ls);
+    hipEventRecord(lin_free[k], ls);
     chunk_start(lm, ps, nullptr, nullptr, T, p3, bnd);
-    cudaEventRecord(stage_ev[2 * (size_t) i], ls);
+    hipEventRecord(stage_ev[2 * (size_t) i], ls);
     int at = l0;
     if (tail >= 0) {
         for (size_t q = 0; q < tap_layers.size(); ++q) {
             const int tl = tap_layers[q];
             if (tl >= n) break;
             chunk_layers(lm, ps, T, p, at, tl + 1, nullptr, read_last);
-            cudaMemcpyAsync(tap_rows[(size_t) tail * (size_t) n_taps + q], lm.cs.x, bytes, cudaMemcpyDeviceToHost, ls);
+            hipMemcpyAsync(tap_rows[(size_t) tail * (size_t) n_taps + q], lm.cs.x, bytes, hipMemcpyDeviceToHost, ls);
             at = tl + 1;
         }
-        cudaEventRecord(taps_ready, ls);
+        hipEventRecord(taps_ready, ls);
     }
     chunk_layers(lm, ps, T, p, at, n, nullptr, read_last);
-    if (last) cudaMemcpyAsync(last, lm.cs.x, (size_t) T * lm.g.n_embd * 2, cudaMemcpyDeviceToHost, ls);
-    cudaEventRecord(stage_ev[2 * (size_t) i + 1], ls);
-    cudaEventRecord(l_done[k], ls);
+    if (last) hipMemcpyAsync(last, lm.cs.x, (size_t) T * lm.g.n_embd * 2, hipMemcpyDeviceToHost, ls);
+    hipEventRecord(stage_ev[2 * (size_t) i + 1], ls);
+    hipEventRecord(l_done[k], ls);
 }
 
 namespace {
@@ -174,7 +175,7 @@ constexpr size_t kStatePiece = 8u << 20;   // the pieces a read's starting state
 // page-locked host memory (portable: both cards copy to and from it)
 bool pin(uint8_t*& at, size_t bytes) {
     void* v = nullptr;
-    if (bytes > 0 && cudaHostAlloc(&v, bytes, cudaHostAllocPortable) != cudaSuccess) return false;
+    if (bytes > 0 && hipHostAlloc(&v, bytes, hipHostMallocPortable) != hipSuccess) return false;
     at = (uint8_t*) v;
     return true;
 }
@@ -247,7 +248,7 @@ bool take_cells(Arena& a, SessionState& s, const Geometry& g, bool int8, int ai0
 }  // namespace
 
 bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::string& err, int layer_end) {
-    cudaGetDevice(&main_dev);
+    hipGetDevice(&main_dev);
     dev = d;
     lo = l;
     max_context = main.o.max_context;
@@ -298,10 +299,10 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
             for (uint16_t*& b : lin) b = arena.take<uint16_t>(T * H);
         }
         bool ok = true;
-        for (cudaStream_t* s : {&l_in}) ok = ok && cudaStreamCreateWithFlags(s, cudaStreamNonBlocking) == cudaSuccess;
-        for (cudaEvent_t* set : {lin_ready, lin_free, l_done})
-            for (int k = 0; k < kSlots; ++k) ok = ok && cudaEventCreateWithFlags(&set[k], cudaEventDisableTiming) == cudaSuccess;
-        ok = ok && cudaEventCreateWithFlags(&taps_ready, cudaEventDisableTiming) == cudaSuccess;
+        for (hipStream_t* s : {&l_in}) ok = ok && hipStreamCreateWithFlags(s, hipStreamNonBlocking) == hipSuccess;
+        for (hipEvent_t* set : {lin_ready, lin_free, l_done})
+            for (int k = 0; k < kSlots; ++k) ok = ok && hipEventCreateWithFlags(&set[k], hipEventDisableTiming) == hipSuccess;
+        ok = ok && hipEventCreateWithFlags(&taps_ready, hipEventDisableTiming) == hipSuccess;
         if (!ok) {
             err = "cannot create its streams and events";
             return false;
@@ -310,16 +311,16 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
     {
         const core::OnDevice on(main_dev);
         const size_t bytes = stage_main_bytes(g, block ? bd : BlockDrafter{});
-        if (cudaMalloc(&main_mem, bytes) != cudaSuccess) {
+        if (hipMalloc(&main_mem, bytes) != hipSuccess) {
             err = "out of device memory for its buffers on the main card";
             return false;
         }
         uint8_t* at = (uint8_t*) main_mem;
         for (uint16_t*& b : mout) { b = (uint16_t*) at; at += T * H * 2; }
         for (int j = 0; j < (n_tail ? n_tail + 1 : 0); ++j) { mtail.push_back((float*) at); at += T * H * 4; }
-        bool ok = cudaStreamCreateWithFlags(&m_out, cudaStreamNonBlocking) == cudaSuccess;
-        for (cudaEvent_t* set : {m_done, handed})
-            for (int k = 0; k < kSlots; ++k) ok = ok && cudaEventCreateWithFlags(&set[k], cudaEventDisableTiming) == cudaSuccess;
+        bool ok = hipStreamCreateWithFlags(&m_out, hipStreamNonBlocking) == hipSuccess;
+        for (hipEvent_t* set : {m_done, handed})
+            for (int k = 0; k < kSlots; ++k) ok = ok && hipEventCreateWithFlags(&set[k], hipEventDisableTiming) == hipSuccess;
         if (!ok) {
             err = "cannot create its streams and events";
             return false;
@@ -339,8 +340,8 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
     {   // a chunk's events
         const core::OnDevice on(dev);
         for (int j = 0; j < 2; ++j) {
-            cudaEvent_t e = nullptr;
-            if (cudaEventCreate(&e) != cudaSuccess) {
+            hipEvent_t e = nullptr;
+            if (hipEventCreate(&e) != hipSuccess) {
                 err = "cannot create CUDA events";
                 return false;
             }
@@ -377,16 +378,16 @@ StagePtr make_prompt_split(Model& main, int dev, int l_min, const Weights& w, st
         for (uint16_t*& b : L.lin) b = L.arena.take<uint16_t>(T * H);
         if (!L.lin[Stage::kSlots - 1]) return fail("its buffers do not fit their arena");
         bool ok = true;
-        for (cudaStream_t* st : {&s.stream, &L.l_out}) ok = ok && cudaStreamCreateWithFlags(st, cudaStreamNonBlocking) == cudaSuccess;
-        for (int k = 0; k < Stage::kSlots; ++k) ok = ok && cudaEventCreateWithFlags(&L.kv_ready[k], cudaEventDisableTiming) == cudaSuccess;
-        ok = ok && cudaEventCreateWithFlags(&L.state_ready, cudaEventDisableTiming) == cudaSuccess;
+        for (hipStream_t* st : {&s.stream, &L.l_out}) ok = ok && hipStreamCreateWithFlags(st, hipStreamNonBlocking) == hipSuccess;
+        for (int k = 0; k < Stage::kSlots; ++k) ok = ok && hipEventCreateWithFlags(&L.kv_ready[k], hipEventDisableTiming) == hipSuccess;
+        ok = ok && hipEventCreateWithFlags(&L.state_ready, hipEventDisableTiming) == hipSuccess;
         if (!ok) return fail("cannot create its streams and events");
     }
     {
         const core::OnDevice on(L.main_dev);
-        bool ok = cudaStreamCreateWithFlags(&L.m_back, cudaStreamNonBlocking) == cudaSuccess;
-        for (int k = 0; k < Stage::kSlots; ++k) ok = ok && cudaEventCreateWithFlags(&L.kv_free[k], cudaEventDisableTiming) == cudaSuccess;
-        ok = ok && cudaEventCreateWithFlags(&L.back, cudaEventDisableTiming) == cudaSuccess;
+        bool ok = hipStreamCreateWithFlags(&L.m_back, hipStreamNonBlocking) == hipSuccess;
+        for (int k = 0; k < Stage::kSlots; ++k) ok = ok && hipEventCreateWithFlags(&L.kv_free[k], hipEventDisableTiming) == hipSuccess;
+        ok = ok && hipEventCreateWithFlags(&L.back, hipEventDisableTiming) == hipSuccess;
         if (!ok) return fail("cannot create its streams and events");
     }
     L.kv_bytes = (size_t) (g.attn_layers() - count_kind(g, l_min, Mixer::Attention)) * T * cell_bytes(g, main.o.kv_int8);
@@ -433,15 +434,15 @@ bool warm_prompt_split(Model& m, std::string& err) {
     const core::OnDevice on(L.dev);
     std::memset(L.pos3, 0, ((size_t) kChunk * 3 + 4) * sizeof(int32_t));
     L.pos3[1] = kChunk;
-    const cudaStream_t ls = L.st.stream;
+    const hipStream_t ls = L.st.stream;
     const int gi0 = count_kind(g, L.lo, Mixer::Gdn);
-    cudaMemsetAsync(L.lin[0], 0, T * H * 2, ls);
-    cudaMemcpyAsync(lm.cs.x, L.lin[0], T * H * 2, cudaMemcpyDeviceToDevice, ls);
+    hipMemsetAsync(L.lin[0], 0, T * H * 2, ls);
+    hipMemcpyAsync(lm.cs.x, L.lin[0], T * H * 2, hipMemcpyDeviceToDevice, ls);
     chunk_start(lm, L.st, nullptr, nullptr, kChunk, L.pos3 + 4, L.pos3);
     chunk_layers(lm, L.st, kChunk, 0, L.lo, g.n_layers, nullptr);
-    cudaMemsetAsync(L.st.gdn + (size_t) gi0 * L.st.gdn_floats, 0, (size_t) (g.gdn_layers() - gi0) * L.st.gdn_floats * 4, ls);
-    if (cudaStreamSynchronize(ls) != cudaSuccess) {
-        err = "CUDA" + std::to_string(L.dev) + ": warming the prompt layers failed: " + cudaGetErrorString(cudaGetLastError());
+    hipMemsetAsync(L.st.gdn + (size_t) gi0 * L.st.gdn_floats, 0, (size_t) (g.gdn_layers() - gi0) * L.st.gdn_floats * 4, ls);
+    if (hipStreamSynchronize(ls) != hipSuccess) {
+        err = "CUDA" + std::to_string(L.dev) + ": warming the prompt layers failed: " + hipGetErrorString(hipGetLastError());
         return false;
     }
     return true;
@@ -481,15 +482,15 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
     bnd[2] = 0;
     bnd[3] = t_last;
     for (int t = 0; t < n; ++t) pos3[t * 3] = pos3[t * 3 + 1] = pos3[t * 3 + 2] = (int32_t) (pos + t + st.rope_delta);
-    const cudaStream_t ms = st.stream, ls = L.st.stream;
-    if (cudaStreamSynchronize(ms) != cudaSuccess) {
-        err = m.o.arch + ": " + cudaGetErrorString(cudaGetLastError());
+    const hipStream_t ms = st.stream, ls = L.st.stream;
+    if (hipStreamSynchronize(ms) != hipSuccess) {
+        err = m.o.arch + ": " + hipGetErrorString(hipGetLastError());
         return false;
     }
     {   // the stage's layers start from the session's state: empty at the start, else copied from the main card
         const core::OnDevice on(L.dev);
         if (pos == 0) {
-            cudaMemsetAsync(L.st.gdn + gdn_off, 0, gdn_bytes, ls);
+            hipMemsetAsync(L.st.gdn + gdn_off, 0, gdn_bytes, ls);
         } else {
             bool ok = L.state_in.copy(L.st.gdn + gdn_off, st.gdn + gdn_off, gdn_bytes, err);
             for (const Region& r : cell_regions(m, st, L.st, ai0, 0, pos))
@@ -500,8 +501,8 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
     {
         const core::OnDevice on(L.dev);
         while (L.stage_ev.size() < 2 * (size_t) lc) {
-            cudaEvent_t e = nullptr;
-            if (cudaEventCreate(&e) != cudaSuccess) {
+            hipEvent_t e = nullptr;
+            if (hipEventCreate(&e) != hipSuccess) {
                 err = "cannot create CUDA events";
                 return false;
             }
@@ -510,22 +511,22 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
     }
     std::vector<int64_t> tail_pos;   // the first cells of the stage's chunks the ring keeps rows of
     // Chunks are queued no more than kAhead past the stage's finished ones; each finished one is reported, and `stop` asked.
-    cudaError_t e = cudaSuccess;
+    hipError_t e = hipSuccess;
     bool stopped = false;
     int reaped = 0;   // stage chunks seen finished
     const auto reap = [&](int upto) {
-        for (; reaped < upto && e == cudaSuccess; ++reaped) {
+        for (; reaped < upto && e == hipSuccess; ++reaped) {
             {
                 const core::OnDevice on(L.dev);
-                e = cudaEventSynchronize(L.stage_ev[2 * (size_t) reaped + 1]);
+                e = hipEventSynchronize(L.stage_ev[2 * (size_t) reaped + 1]);
             }
-            if (e == cudaSuccess && progress) progress((reaped + 1) * T);
+            if (e == hipSuccess && progress) progress((reaped + 1) * T);
         }
     };
     for (int i = 0; i < lc; ++i) {
         if (i >= kAhead) {
             reap(i - kAhead + 1);
-            if (e != cudaSuccess) break;
+            if (e != hipSuccess) break;
             if (stop && stop()) {
                 stopped = true;
                 break;
@@ -545,32 +546,32 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
         std::vector<Region> cells = cell_regions(m, st, L.st, ai0, p, T);
         {   // its cells out beside the next chunk's read
             const core::OnDevice on(L.dev);
-            cudaStreamWaitEvent(L.l_out, L.l_done[k], 0);
-            if (again) cudaStreamWaitEvent(L.l_out, L.kv_free[k], 0);
+            hipStreamWaitEvent(L.l_out, L.l_done[k], 0);
+            if (again) hipStreamWaitEvent(L.l_out, L.kv_free[k], 0);
             size_t off = 0;
             for (const Region& r : cells) {
-                cudaMemcpyAsync(L.kv[k] + off, r.stage, r.bytes(), cudaMemcpyDeviceToHost, L.l_out);
+                hipMemcpyAsync(L.kv[k] + off, r.stage, r.bytes(), hipMemcpyDeviceToHost, L.l_out);
                 off += r.bytes();
             }
-            cudaEventRecord(L.kv_ready[k], L.l_out);
+            hipEventRecord(L.kv_ready[k], L.l_out);
         }
-        cudaStreamWaitEvent(L.m_back, L.kv_ready[k], 0);
+        hipStreamWaitEvent(L.m_back, L.kv_ready[k], 0);
         size_t off = 0;
         for (const Region& r : cells) {
-            cudaMemcpy2DAsync(r.main, r.pitch, L.kv[k] + off, r.width, r.width, r.rows, cudaMemcpyHostToDevice, L.m_back);
+            hipMemcpy2DAsync(r.main, r.pitch, L.kv[k] + off, r.width, r.width, r.rows, hipMemcpyHostToDevice, L.m_back);
             off += r.bytes();
         }
-        cudaEventRecord(L.kv_free[k], L.m_back);
+        hipEventRecord(L.kv_free[k], L.m_back);
         if (tail) tail_pos.push_back(p);
     }
-    if (stopped || e != cudaSuccess) {   // what is queued runs out, so that no copy is left in flight: the session holds part of the prompt
+    if (stopped || e != hipSuccess) {   // what is queued runs out, so that no copy is left in flight: the session holds part of the prompt
         for (int d : {L.main_dev, L.dev}) {
             const core::OnDevice on(d);
-            const cudaError_t s = cudaDeviceSynchronize();
-            if (e == cudaSuccess) e = s;
+            const hipError_t s = hipDeviceSynchronize();
+            if (e == hipSuccess) e = s;
         }
-        if (e != cudaSuccess) {
-            err = m.o.arch + ": the prompt split failed: " + cudaGetErrorString(e);
+        if (e != hipSuccess) {
+            err = m.o.arch + ": the prompt split failed: " + hipGetErrorString(e);
             return false;
         }
         basalt::log::info("basalt dense", "prompt split: stopped, %d of %d tokens read", reaped * T, n);
@@ -578,13 +579,13 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
     }
     {   // the stage's recurrent state after its last chunk goes back
         const core::OnDevice on(L.dev);
-        cudaStreamWaitEvent(L.l_out, L.l_done[(lc - 1) % S], 0);
-        cudaMemcpyAsync(L.state, L.st.gdn + gdn_off, gdn_bytes, cudaMemcpyDeviceToHost, L.l_out);
-        cudaEventRecord(L.state_ready, L.l_out);
+        hipStreamWaitEvent(L.l_out, L.l_done[(lc - 1) % S], 0);
+        hipMemcpyAsync(L.state, L.st.gdn + gdn_off, gdn_bytes, hipMemcpyDeviceToHost, L.l_out);
+        hipEventRecord(L.state_ready, L.l_out);
     }
-    cudaStreamWaitEvent(L.m_back, L.state_ready, 0);
-    cudaMemcpyAsync(st.gdn + gdn_off, L.state, gdn_bytes, cudaMemcpyHostToDevice, L.m_back);
-    cudaEventRecord(L.back, L.m_back);
+    hipStreamWaitEvent(L.m_back, L.state_ready, 0);
+    hipMemcpyAsync(st.gdn + gdn_off, L.state, gdn_bytes, hipMemcpyHostToDevice, L.m_back);
+    hipEventRecord(L.back, L.m_back);
     // the main card's chunks: the first one's first layers beside the stage's last chunk, the rest once the state is back,
     // then the others whole
     const int64_t pf = pos + (int64_t) lc * T;
@@ -592,31 +593,31 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
     const int32_t* bf = tf == T ? bnd : bnd + 2;
     chunk_start(m, st, tokens + (size_t) lc * T, nullptr, tf, pos3 + (size_t) lc * T * 3, bf);
     chunk_layers(m, st, tf, pf, 0, l0, mtaps);
-    cudaStreamWaitEvent(ms, L.back, 0);
+    hipStreamWaitEvent(ms, L.back, 0);
     chunk_layers(m, st, tf, pf, l0, g.n_layers, mtaps);
     // the drafter's features of the stage's chunks its ring keeps: the main card's own taps, then the projections of the
     // rows of the target layers the card read, as a read on the main card makes them; their cells in order, before the
     // main card's chunks' (chunk_finish), so every slot of the ring ends as a read on the main card leaves it
     if (!tail_pos.empty()) {
         float* kept = L.mtail.back();
-        cudaMemcpyAsync(kept, m.cs.dacc, (size_t) tf * H * 4, cudaMemcpyDeviceToDevice, ms);
-        cudaStreamWaitEvent(ms, L.taps_ready, 0);
-        cudaMemcpyAsync(m.cs.bounds, bnd, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, ms);   // whole chunks' rows
+        hipMemcpyAsync(kept, m.cs.dacc, (size_t) tf * H * 4, hipMemcpyDeviceToDevice, ms);
+        hipStreamWaitEvent(ms, L.taps_ready, 0);
+        hipMemcpyAsync(m.cs.bounds, bnd, 2 * sizeof(int32_t), hipMemcpyHostToDevice, ms);   // whole chunks' rows
         for (size_t j = 0; j < tail_pos.size(); ++j) {
-            cudaMemcpyAsync(m.cs.dacc, L.mtail[j], (size_t) T * H * 4, cudaMemcpyDeviceToDevice, ms);
+            hipMemcpyAsync(m.cs.dacc, L.mtail[j], (size_t) T * H * 4, hipMemcpyDeviceToDevice, ms);
             for (size_t q = 0; q < ltaps.size(); ++q) {
-                cudaMemcpyAsync(m.cs.x, L.tap_rows[j * (size_t) L.n_taps + q], (size_t) T * H * 2, cudaMemcpyHostToDevice, ms);
+                hipMemcpyAsync(m.cs.x, L.tap_rows[j * (size_t) L.n_taps + q], (size_t) T * H * 2, hipMemcpyHostToDevice, ms);
                 chunk_tap(m, st, T, bd, (size_t) ltaps[q]);
             }
             block_ctx_chunk(m, st, m.cs.dacc, T, tail_pos[j]);
         }
-        cudaMemcpyAsync(m.cs.dacc, kept, (size_t) tf * H * 4, cudaMemcpyDeviceToDevice, ms);
-        cudaMemcpyAsync(m.cs.bounds, bf, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, ms);
+        hipMemcpyAsync(m.cs.dacc, kept, (size_t) tf * H * 4, hipMemcpyDeviceToDevice, ms);
+        hipMemcpyAsync(m.cs.bounds, bf, 2 * sizeof(int32_t), hipMemcpyHostToDevice, ms);
     }
     if (!chunk_finish(m, st, tf, pf, err)) return false;
     // the stage's last chunks' reports, then the main card's whole chunks, one at a time: a stop is met between them
     reap(lc);
-    for (int c = lc; c < chunks && e == cudaSuccess; ++c) {
+    for (int c = lc; c < chunks && e == hipSuccess; ++c) {
         const int tc = c == chunks - 1 ? t_last : T;
         if (c > lc) {
             const int64_t pc = pos + (int64_t) c * T;
@@ -624,20 +625,20 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
             chunk_layers(m, st, tc, pc, 0, g.n_layers, mtaps);
             if (!chunk_finish(m, st, tc, pc, err)) return false;
         }
-        e = cudaStreamSynchronize(ms);
-        if (e != cudaSuccess) break;
+        e = hipStreamSynchronize(ms);
+        if (e != hipSuccess) break;
         if (progress) progress(c * T + tc);
         if (c + 1 < chunks && stop && stop()) {
             stopped = true;
             break;
         }
     }
-    if (e == cudaSuccess) {
+    if (e == hipSuccess) {
         const core::OnDevice on(L.dev);
-        e = cudaDeviceSynchronize();
+        e = hipDeviceSynchronize();
     }
-    if (e != cudaSuccess) {
-        err = m.o.arch + ": the prompt split failed: " + cudaGetErrorString(e);
+    if (e != hipSuccess) {
+        err = m.o.arch + ": the prompt split failed: " + hipGetErrorString(e);
         return false;
     }
     if (stopped) {
@@ -660,7 +661,7 @@ bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err
     const Geometry& g = m.g;
     const size_t H = (size_t) g.n_embd, slot = (size_t) m.rows * H * 2;
     int main_dev = 0;
-    cudaGetDevice(&main_dev);
+    hipGetDevice(&main_dev);
     // window products plan as the card that holds layer 0 (before this stage's model sizes their workspace)
     kernels::wgemm::plan_device(m.home);
     StagePtr p(new Stage());
@@ -687,9 +688,9 @@ bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err
     }
     const size_t bytes = slot * (2 + h.taps.size()) + 256;
     void* dptr = nullptr;
-    if (cudaHostAlloc((void**) &L.hand_mem, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostGetDevicePointer(&dptr, L.hand_mem, 0) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (hipHostAlloc((void**) &L.hand_mem, bytes, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess ||
+        hipHostGetDevicePointer(&dptr, L.hand_mem, 0) != hipSuccess) {
+        (void) hipGetLastError();
         L.hand_mem = nullptr;
         return fail("out of page-locked memory for its hand-off");
     }
@@ -713,7 +714,7 @@ bool attach_split_chain(Model& m, const int* devs, const int* bounds, const Weig
     Model* cur = &m;
     int parent = devs[0];
     for (int c = 1; c < n_cards; ++c) {
-        if (cudaSetDevice(parent) != cudaSuccess) {
+        if (hipSetDevice(parent) != hipSuccess) {
             err = m.o.arch + ": cannot use CUDA" + std::to_string(parent);
             return false;
         }
@@ -722,7 +723,7 @@ bool attach_split_chain(Model& m, const int* devs, const int* bounds, const Weig
         cur = cur->split_model;
         parent = devs[c];
     }
-    cudaSetDevice(devs[0]);
+    hipSetDevice(devs[0]);
     return true;
 }
 
@@ -742,7 +743,7 @@ namespace {
 int card_dev(const SessionState& st) {
     if (st.dev >= 0) return st.dev;
     int d = 0;
-    cudaGetDevice(&d);
+    hipGetDevice(&d);
     return d;
 }
 
@@ -780,7 +781,7 @@ bool chain_chunk(Model& root, SessionState& root_st, const int32_t* tokens, cons
         const size_t bytes = (size_t) T * card->g.n_embd * 2;
         const bool main = card->lb == 0;
         chunk_start(*card, *ss, main ? tokens : nullptr, main ? rows : nullptr, T, pos3, bounds);
-        if (residual) cudaMemcpyAsync(card->cs.x, residual, bytes, cudaMemcpyHostToDevice, ss->stream);
+        if (residual) hipMemcpyAsync(card->cs.x, residual, bytes, hipMemcpyHostToDevice, ss->stream);
         if (main) {
             chunk_layers(*card, *ss, T, pos, 0, card->le, bd);
         } else {
@@ -793,7 +794,7 @@ bool chain_chunk(Model& root, SessionState& root_st, const int32_t* tokens, cons
                     if (tl >= card->le) break;
                     chunk_layers(*card, *ss, T, pos, at, tl + 1, nullptr, read_last);
                     if (save_taps && q < (int) mine->tap_rows.size() && mine->tap_rows[(size_t) q] != nullptr)
-                        cudaMemcpyAsync(mine->tap_rows[(size_t) q], card->cs.x, bytes, cudaMemcpyDeviceToHost, ss->stream);
+                        hipMemcpyAsync(mine->tap_rows[(size_t) q], card->cs.x, bytes, hipMemcpyDeviceToHost, ss->stream);
                     ++q;
                     at = tl + 1;
                 }
@@ -802,13 +803,13 @@ bool chain_chunk(Model& root, SessionState& root_st, const int32_t* tokens, cons
         }
         Stage* down = card->split.get();
         if (down != nullptr && down->hand[0] != nullptr) {
-            cudaMemcpyAsync(down->hand[0], card->cs.x, bytes, cudaMemcpyDeviceToHost, ss->stream);
+            hipMemcpyAsync(down->hand[0], card->cs.x, bytes, hipMemcpyDeviceToHost, ss->stream);
             residual = down->hand[0];
         } else if (back != nullptr) {
-            cudaMemcpyAsync(back, card->cs.x, bytes, cudaMemcpyDeviceToHost, ss->stream);
+            hipMemcpyAsync(back, card->cs.x, bytes, hipMemcpyDeviceToHost, ss->stream);
         }
-        if (cudaStreamSynchronize(ss->stream) != cudaSuccess) {
-            err = root.o.arch + ": a layer-split card failed: " + cudaGetErrorString(cudaGetLastError());
+        if (hipStreamSynchronize(ss->stream) != hipSuccess) {
+            err = root.o.arch + ": a layer-split card failed: " + hipGetErrorString(hipGetLastError());
             return false;
         }
         card = card->split_model;
@@ -830,7 +831,7 @@ bool chain_apply_taps(Model& m, SessionState& st, int T) {
         for (int tl : stage->split_hand.taps) {
             if (tl >= card->le) break;
             if (q >= (int) stage->tap_rows.size() || stage->tap_rows[(size_t) q] == nullptr) return false;
-            cudaMemcpyAsync(m.cs.x, stage->tap_rows[(size_t) q], bytes, cudaMemcpyHostToDevice, st.stream);
+            hipMemcpyAsync(m.cs.x, stage->tap_rows[(size_t) q], bytes, hipMemcpyHostToDevice, st.stream);
             chunk_tap(m, st, T, m.w.dflash, stage->split_hand.first_tap + (size_t) q);
             ++q;
         }
@@ -893,8 +894,8 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
     for (const Hop& h : hops) {
         const core::OnDevice on(h.stage->dev);
         while (h.stage->stage_ev.size() < 2 * (size_t) chunks) {
-            cudaEvent_t e = nullptr;
-            if (cudaEventCreate(&e) != cudaSuccess) {
+            hipEvent_t e = nullptr;
+            if (hipEventCreate(&e) != hipSuccess) {
                 err = "cannot create CUDA events";
                 return false;
             }
@@ -911,23 +912,23 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
 
     std::vector<int64_t> tail_pos;
     std::vector<int> tail_rows;
-    cudaError_t e = cudaSuccess;
+    hipError_t e = hipSuccess;
     bool stopped = false;
     int reaped = 0;
     const auto reap = [&](int upto) {
-        for (; reaped < upto && e == cudaSuccess; ++reaped) {
+        for (; reaped < upto && e == hipSuccess; ++reaped) {
             {
                 const core::OnDevice on(last.dev);
-                e = cudaEventSynchronize(last.stage_ev[2 * (size_t) reaped + 1]);
+                e = hipEventSynchronize(last.stage_ev[2 * (size_t) reaped + 1]);
             }
-            if (e == cudaSuccess && progress) progress(std::min(n, (reaped + 1) * T));
+            if (e == hipSuccess && progress) progress(std::min(n, (reaped + 1) * T));
         }
     };
-    const cudaStream_t ms = st.stream;
+    const hipStream_t ms = st.stream;
     for (int i = 0; i < chunks; ++i) {
         if (i >= ahead) {
             reap(i - ahead + 1);
-            if (e != cudaSuccess) break;
+            if (e != hipSuccess) break;
             if (stop && stop()) {
                 stopped = true;
                 break;
@@ -964,34 +965,34 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
     // what is queued runs out, so that no copy is left in flight (after a stop the session holds part of the prompt)
     for (SessionState* s = &st; s != nullptr; s = s->peer.get()) {
         const core::OnDevice on(card_dev(*s));
-        const cudaError_t r = cudaDeviceSynchronize();
-        if (e == cudaSuccess) e = r;
+        const hipError_t r = hipDeviceSynchronize();
+        if (e == hipSuccess) e = r;
     }
-    if (e == cudaSuccess && !stopped) {
+    if (e == hipSuccess && !stopped) {
         const core::OnDevice on(card_dev(st));
         // the ring's chunks' features in order: the main card's part, then each later card's rows projected on the main card
         for (size_t j = 0; j < tail_pos.size(); ++j) {
             const int t = tail_rows[j];
-            cudaMemcpyAsync(m.cs.bounds, t == T ? bnd : bnd + 2, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, ms);
-            cudaMemcpyAsync(m.cs.dacc, L.mtail[j], (size_t) t * H * 4, cudaMemcpyDeviceToDevice, ms);
+            hipMemcpyAsync(m.cs.bounds, t == T ? bnd : bnd + 2, 2 * sizeof(int32_t), hipMemcpyHostToDevice, ms);
+            hipMemcpyAsync(m.cs.dacc, L.mtail[j], (size_t) t * H * 4, hipMemcpyDeviceToDevice, ms);
             for (const Hop& h : hops) {
                 const Stage& sg = *h.stage;
                 int q = 0;
                 for (int tl : sg.split_hand.taps) {
                     if (tl >= h.card->le) break;
-                    cudaMemcpyAsync(m.cs.x, sg.tap_rows[j * (size_t) sg.n_taps + (size_t) q], (size_t) t * H * 2,
-                                    cudaMemcpyHostToDevice, ms);
+                    hipMemcpyAsync(m.cs.x, sg.tap_rows[j * (size_t) sg.n_taps + (size_t) q], (size_t) t * H * 2,
+                                    hipMemcpyHostToDevice, ms);
                     chunk_tap(m, st, t, bd, sg.split_hand.first_tap + (size_t) q);
                     ++q;
                 }
             }
             block_ctx_chunk(m, st, m.cs.dacc, t, tail_pos[j]);
         }
-        const cudaError_t r = cudaStreamSynchronize(ms);
-        if (e == cudaSuccess) e = r;
+        const hipError_t r = hipStreamSynchronize(ms);
+        if (e == hipSuccess) e = r;
     }
-    if (e != cudaSuccess) {
-        err = m.o.arch + ": the layer split's prompt read failed: " + cudaGetErrorString(e);
+    if (e != hipSuccess) {
+        err = m.o.arch + ": the layer split's prompt read failed: " + hipGetErrorString(e);
         return false;
     }
     if (stopped) {
@@ -1020,7 +1021,7 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
             return false;
         }
         if (st.mtp_kc != nullptr)
-            cudaMemcpyAsync(m.cs.x, L.hand[1], (size_t) T * m.g.n_embd * 2, cudaMemcpyHostToDevice, st.stream);
+            hipMemcpyAsync(m.cs.x, L.hand[1], (size_t) T * m.g.n_embd * 2, hipMemcpyHostToDevice, st.stream);
         return chunk_finish(m, st, T, pos, err, L.pos3 + 4);
     }
     Stage& L = *m.split;
@@ -1035,7 +1036,7 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
     bnd[0] = 0;
     bnd[1] = T;
     std::memcpy(L.pos3 + 4, pos3, (size_t) T * 3 * sizeof(int32_t));
-    const cudaStream_t ms = st.stream;
+    const hipStream_t ms = st.stream;
     // the main card's layers, the residual across, the second card's layers; the rows of the drafter's target layers there (and
     // with an MTP drafter the last layer's) come back
     chunk_start(m, st, tokens, rows, T, L.pos3 + 4, bnd);
@@ -1044,12 +1045,12 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
     const bool taps = block && !h.taps.empty();
     const bool read_last = mtp || (taps && h.taps.back() == g.n_layers - 1);
     L.read(*st.peer, 0, 0, false, pos, L.pos3 + 4, bnd, L.lo, h.taps, taps ? 0 : -1, read_last, T, mtp ? L.hand[1] : nullptr);
-    cudaStreamWaitEvent(ms, L.l_done[0], 0);
+    hipStreamWaitEvent(ms, L.l_done[0], 0);
     for (size_t q = 0; taps && q < h.taps.size(); ++q) {   // their features after the main card's, in order
-        cudaMemcpyAsync(m.cs.x, L.tap_rows[q], bytes, cudaMemcpyHostToDevice, ms);
+        hipMemcpyAsync(m.cs.x, L.tap_rows[q], bytes, hipMemcpyHostToDevice, ms);
         chunk_tap(m, st, T, bd, h.first_tap + q);
     }
-    if (mtp) cudaMemcpyAsync(m.cs.x, L.hand[1], bytes, cudaMemcpyHostToDevice, ms);
+    if (mtp) hipMemcpyAsync(m.cs.x, L.hand[1], bytes, hipMemcpyHostToDevice, ms);
     return chunk_finish(m, st, T, pos, err, L.pos3 + 4);
 }
 
@@ -1077,12 +1078,12 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
     bnd[2] = 0;
     bnd[3] = t_last;
     for (int t = 0; t < n; ++t) pos3[t * 3] = pos3[t * 3 + 1] = pos3[t * 3 + 2] = (int32_t) (pos + t + st.rope_delta);
-    const cudaStream_t ms = st.stream;
+    const hipStream_t ms = st.stream;
     {
         const core::OnDevice on(L.dev);
         while (L.stage_ev.size() < 2 * (size_t) chunks) {
-            cudaEvent_t e = nullptr;
-            if (cudaEventCreate(&e) != cudaSuccess) {
+            hipEvent_t e = nullptr;
+            if (hipEventCreate(&e) != hipSuccess) {
                 err = "cannot create CUDA events";
                 return false;
             }
@@ -1093,22 +1094,22 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
     std::vector<int64_t> tail_pos;
     std::vector<int> tail_rows;
     const size_t n_tail = L.n_taps ? L.tap_rows.size() / (size_t) L.n_taps : 0;
-    cudaError_t e = cudaSuccess;
+    hipError_t e = hipSuccess;
     bool stopped = false;
     int reaped = 0;   // chunks seen finished on the second card
     const auto reap = [&](int upto) {
-        for (; reaped < upto && e == cudaSuccess; ++reaped) {
+        for (; reaped < upto && e == hipSuccess; ++reaped) {
             {
                 const core::OnDevice on(L.dev);
-                e = cudaEventSynchronize(L.stage_ev[2 * (size_t) reaped + 1]);
+                e = hipEventSynchronize(L.stage_ev[2 * (size_t) reaped + 1]);
             }
-            if (e == cudaSuccess && progress) progress(std::min(n, (reaped + 1) * T));
+            if (e == hipSuccess && progress) progress(std::min(n, (reaped + 1) * T));
         }
     };
     for (int i = 0; i < chunks; ++i) {
         if (i >= kAhead) {
             reap(i - kAhead + 1);
-            if (e != cudaSuccess) break;
+            if (e != hipSuccess) break;
             if (stop && stop()) {
                 stopped = true;
                 break;
@@ -1130,16 +1131,16 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
             tail_rows.push_back(t);
         }
     }
-    if (e == cudaSuccess && !stopped) {
+    if (e == hipSuccess && !stopped) {
         // the ring's chunks' features in order: the main card's part, then the projections of the second card's rows, as a
         // read on the main card makes them; their cells, so the ring ends as a read on one card leaves it
-        cudaStreamWaitEvent(ms, L.l_done[(chunks - 1) % S], 0);
+        hipStreamWaitEvent(ms, L.l_done[(chunks - 1) % S], 0);
         for (size_t j = 0; j < tail_pos.size(); ++j) {
             const int t = tail_rows[j];
-            cudaMemcpyAsync(m.cs.bounds, t == T ? bnd : bnd + 2, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, ms);
-            cudaMemcpyAsync(m.cs.dacc, L.mtail[j], (size_t) t * H * 4, cudaMemcpyDeviceToDevice, ms);
+            hipMemcpyAsync(m.cs.bounds, t == T ? bnd : bnd + 2, 2 * sizeof(int32_t), hipMemcpyHostToDevice, ms);
+            hipMemcpyAsync(m.cs.dacc, L.mtail[j], (size_t) t * H * 4, hipMemcpyDeviceToDevice, ms);
             for (size_t q = 0; q < h.taps.size(); ++q) {
-                cudaMemcpyAsync(m.cs.x, L.tap_rows[j * (size_t) L.n_taps + q], (size_t) t * H * 2, cudaMemcpyHostToDevice, ms);
+                hipMemcpyAsync(m.cs.x, L.tap_rows[j * (size_t) L.n_taps + q], (size_t) t * H * 2, hipMemcpyHostToDevice, ms);
                 chunk_tap(m, st, t, bd, h.first_tap + q);
             }
             block_ctx_chunk(m, st, m.cs.dacc, t, tail_pos[j]);
@@ -1148,11 +1149,11 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
     // what is queued runs out, so that no copy is left in flight (after a stop the session holds part of the prompt)
     for (int d : {L.main_dev, L.dev}) {
         const core::OnDevice on(d);
-        const cudaError_t s = cudaDeviceSynchronize();
-        if (e == cudaSuccess) e = s;
+        const hipError_t s = hipDeviceSynchronize();
+        if (e == hipSuccess) e = s;
     }
-    if (e != cudaSuccess) {
-        err = m.o.arch + ": the layer split's prompt read failed: " + cudaGetErrorString(e);
+    if (e != hipSuccess) {
+        err = m.o.arch + ": the layer split's prompt read failed: " + hipGetErrorString(e);
         return false;
     }
     if (stopped) {

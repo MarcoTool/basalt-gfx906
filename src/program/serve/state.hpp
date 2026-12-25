@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/program/serve/state.hpp - the server's state every model shares, and what a model answers.
 #pragma once
 
@@ -32,7 +33,7 @@
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <thread>
@@ -439,6 +440,12 @@ public:
         int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
+        /// round 9, BASALT_SPEC_GATE=1: whether the drafter runs is decided before it runs (batch_round.cpp, spec_gate)
+        struct SpecGate {
+            bool drafted = false, paused = false, probe = false;
+            int miss = 0, iv = 16;
+            int64_t resume = 0;
+        } gate;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
@@ -503,6 +510,8 @@ public:
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
+    void spec_gate(BSlot& sl, SlotWin& w, int T, int a);   ///< round 9: BASALT_SPEC_GATE (batch_round.cpp)
+    int64_t gate_skipped = 0;   ///< windows the spec gate kept from drafting
     /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the
     /// drafts' read so the write overlaps a drafter still running on the GPU; slot_window_end writes it otherwise.
     void slot_window_emit(int b, SlotWin& w);

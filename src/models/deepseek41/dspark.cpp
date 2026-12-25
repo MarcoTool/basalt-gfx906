@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/deepseek41/dspark.cpp - the DSpark drafter (see dspark.hpp). The forward reuses the DeepSeek decode
 // kernels (mHC, router, norms, query path, sparse MQA, grouped output, Q8_0 MMVQ) at the drafter's geometry; the MXFP4
 // experts, the latent rotation and the Markov and confidence heads are in dspark_kernels.cu.
@@ -24,7 +25,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstring>
@@ -88,12 +89,12 @@ struct Stage {
 struct DsparkDrafter::Impl {
     const DsModel& main;
     int device = 0;
-    cudaStream_t st = nullptr, br_st = nullptr;
-    cudaEvent_t ev0 = nullptr, ev_body = nullptr, ev1 = nullptr, ev_br[2] = {};
+    hipStream_t st = nullptr, br_st = nullptr;
+    hipEvent_t ev0 = nullptr, ev_body = nullptr, ev1 = nullptr, ev_br[2] = {};
     // a verify window's latents, made beside the window at low priority from its features on the card: staged rows,
     // their window and positions, their stream and its end, and the drafter stream's last work the staging waits for
-    cudaStream_t stage_st = nullptr;
-    cudaEvent_t ev_staged = nullptr, ev_free = nullptr, ev_inject = nullptr;
+    hipStream_t stage_st = nullptr;
+    hipEvent_t ev_staged = nullptr, ev_free = nullptr, ev_inject = nullptr;
     uint16_t* staged = nullptr;   // [kStages][kInjectRows][kLatent] fp16, row p at p % kInjectRows
     int32_t* s_pos = nullptr;
     int staged_w = -1, staged_n = 0;
@@ -131,13 +132,13 @@ struct DsparkDrafter::Impl {
     float* x_mask = nullptr;   // the mask rows of the block's input, four streams each
 
     // solo graphs: the stages, then the head for the rows a window can use (greedy or stochastic draw)
-    cudaGraphExec_t g_body = nullptr;
-    cudaGraphExec_t g_head[kT + 1] = {};
-    cudaGraphExec_t g_head_draw[kT + 1] = {};
+    hipGraphExec_t g_body = nullptr;
+    hipGraphExec_t g_head[kT + 1] = {};
+    hipGraphExec_t g_head_draw[kT + 1] = {};
     // batched graphs (indexed by S in 2..kDsparkMaxBatchSlots): 4 segments around the 3 sparse_mqa_batch calls, plus head
-    cudaGraphExec_t g_body_b[kDsparkMaxBatchSlots + 1][kStages + 1] = {};
-    cudaGraphExec_t g_head_b[kDsparkMaxBatchSlots + 1][kT + 1] = {};
-    cudaGraphExec_t g_head_draw_b[kDsparkMaxBatchSlots + 1][kT + 1] = {};
+    hipGraphExec_t g_body_b[kDsparkMaxBatchSlots + 1][kStages + 1] = {};
+    hipGraphExec_t g_head_b[kDsparkMaxBatchSlots + 1][kT + 1] = {};
+    hipGraphExec_t g_head_draw_b[kDsparkMaxBatchSlots + 1][kT + 1] = {};
 
     // pinned host staging
     float* h_feat = nullptr;     // [kInjectRows][feature floats]
@@ -180,56 +181,56 @@ struct DsparkDrafter::Impl {
     explicit Impl(const DsModel& m) : main(m) {}
     ~Impl() {
         core::OnDevice g(device);
-        if (stage_st) cudaStreamSynchronize(stage_st);
-        if (br_st) cudaStreamSynchronize(br_st);
-        if (st) cudaStreamSynchronize(st);
-        for (void* p : allocs) cudaFree(p);
-        if (h_feat) cudaFreeHost(h_feat);
-        if (h_pos) cudaFreeHost(h_pos);
-        if (ev_staged) cudaEventDestroy(ev_staged);
-        if (ev_free) cudaEventDestroy(ev_free);
-        if (ev_inject) cudaEventDestroy(ev_inject);
-        if (stage_st) cudaStreamDestroy(stage_st);
-        if (h_emb) cudaFreeHost(h_emb);
-        if (h_meta) cudaFreeHost(h_meta);
-        if (h_out) cudaFreeHost(h_out);
-        if (h_conf) cudaFreeHost(h_conf);
-        if (h_draw_meta) cudaFreeHost(h_draw_meta);
-        if (h_q_ids) cudaFreeHost(h_q_ids);
-        if (h_q_p) cudaFreeHost(h_q_p);
-        if (h_emb_b) cudaFreeHost(h_emb_b);
-        if (h_meta_b) cudaFreeHost(h_meta_b);
-        if (h_out_b) cudaFreeHost(h_out_b);
-        if (h_conf_b) cudaFreeHost(h_conf_b);
-        if (h_draw_b) cudaFreeHost(h_draw_b);
-        if (h_q_ids_b) cudaFreeHost(h_q_ids_b);
-        if (h_q_p_b) cudaFreeHost(h_q_p_b);
-        if (ev0) cudaEventDestroy(ev0);
-        if (ev_body) cudaEventDestroy(ev_body);
-        if (ev1) cudaEventDestroy(ev1);
-        for (cudaEvent_t e : ev_br)
-            if (e) cudaEventDestroy(e);
-        if (g_body) cudaGraphExecDestroy(g_body);
-        for (cudaGraphExec_t e : g_head)
-            if (e) cudaGraphExecDestroy(e);
-        for (cudaGraphExec_t e : g_head_draw)
-            if (e) cudaGraphExecDestroy(e);
+        if (stage_st) hipStreamSynchronize(stage_st);
+        if (br_st) hipStreamSynchronize(br_st);
+        if (st) hipStreamSynchronize(st);
+        for (void* p : allocs) hipFree(p);
+        if (h_feat) hipHostFree(h_feat);
+        if (h_pos) hipHostFree(h_pos);
+        if (ev_staged) hipEventDestroy(ev_staged);
+        if (ev_free) hipEventDestroy(ev_free);
+        if (ev_inject) hipEventDestroy(ev_inject);
+        if (stage_st) hipStreamDestroy(stage_st);
+        if (h_emb) hipHostFree(h_emb);
+        if (h_meta) hipHostFree(h_meta);
+        if (h_out) hipHostFree(h_out);
+        if (h_conf) hipHostFree(h_conf);
+        if (h_draw_meta) hipHostFree(h_draw_meta);
+        if (h_q_ids) hipHostFree(h_q_ids);
+        if (h_q_p) hipHostFree(h_q_p);
+        if (h_emb_b) hipHostFree(h_emb_b);
+        if (h_meta_b) hipHostFree(h_meta_b);
+        if (h_out_b) hipHostFree(h_out_b);
+        if (h_conf_b) hipHostFree(h_conf_b);
+        if (h_draw_b) hipHostFree(h_draw_b);
+        if (h_q_ids_b) hipHostFree(h_q_ids_b);
+        if (h_q_p_b) hipHostFree(h_q_p_b);
+        if (ev0) hipEventDestroy(ev0);
+        if (ev_body) hipEventDestroy(ev_body);
+        if (ev1) hipEventDestroy(ev1);
+        for (hipEvent_t e : ev_br)
+            if (e) hipEventDestroy(e);
+        if (g_body) hipGraphExecDestroy(g_body);
+        for (hipGraphExec_t e : g_head)
+            if (e) hipGraphExecDestroy(e);
+        for (hipGraphExec_t e : g_head_draw)
+            if (e) hipGraphExecDestroy(e);
         for (int s = 0; s <= kDsparkMaxBatchSlots; ++s) {
-            for (cudaGraphExec_t e : g_body_b[s])
-                if (e) cudaGraphExecDestroy(e);
-            for (cudaGraphExec_t e : g_head_b[s])
-                if (e) cudaGraphExecDestroy(e);
-            for (cudaGraphExec_t e : g_head_draw_b[s])
-                if (e) cudaGraphExecDestroy(e);
+            for (hipGraphExec_t e : g_body_b[s])
+                if (e) hipGraphExecDestroy(e);
+            for (hipGraphExec_t e : g_head_b[s])
+                if (e) hipGraphExecDestroy(e);
+            for (hipGraphExec_t e : g_head_draw_b[s])
+                if (e) hipGraphExecDestroy(e);
         }
-        if (br_st) cudaStreamDestroy(br_st);
-        if (st) cudaStreamDestroy(st);
+        if (br_st) hipStreamDestroy(br_st);
+        if (st) hipStreamDestroy(st);
     }
 
     bool alloc(void** p, size_t bytes) {
         void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
-        cudaMemset(v, 0, bytes);
+        if (hipMalloc(&v, bytes) != hipSuccess) return false;
+        hipMemset(v, 0, bytes);
         allocs.push_back(v);
         *p = v;
         return true;
@@ -241,7 +242,7 @@ struct DsparkDrafter::Impl {
 
     bool upload(const void* src, size_t bytes, void** dst, size_t pad = 0) {
         if (bytes == 0 || !alloc(dst, bytes + pad)) return false;
-        return basalt::core::device_copy(*dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+        return basalt::core::device_copy(*dst, src, bytes, hipMemcpyHostToDevice) == hipSuccess;
     }
 
     bool load(const core::FileRange& section, const std::string& ranking, int keep, std::string& err) {
@@ -288,7 +289,7 @@ struct DsparkDrafter::Impl {
         }
         const int file = reads->file(section.path);
         int dev = 0;
-        cudaGetDevice(&dev);
+        hipGetDevice(&dev);
         const auto queue = [&](uint64_t at, size_t bytes, void* dst) {   // file bytes `at` of the section's data to `dst`
             core::LoadItem it;
             it.file = file;
@@ -434,7 +435,7 @@ struct DsparkDrafter::Impl {
             const size_t pb = kernels::q6k_vproxy_bytes(kN, (int64_t) V);
             if (pb > 0 && !alloc(&own_vproxy, pb)) {
                 own_vproxy = nullptr;
-                cudaGetLastError();
+                hipGetLastError();
             }
         }
         float tab[kRopePairs];
@@ -500,57 +501,57 @@ struct DsparkDrafter::Impl {
         {
             std::vector<float> rows((size_t) 4 * (kT - 1) * kN);
             for (size_t r = 0; r < (size_t) 4 * (kT - 1); ++r) std::memcpy(rows.data() + r * kN, mask_emb.data(), (size_t) kN * 4);
-            if (basalt::core::device_copy(x_mask, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (basalt::core::device_copy(x_mask, rows.data(), rows.size() * 4, hipMemcpyHostToDevice) != hipSuccess) {
                 err = "dspark: cannot upload the mask rows";
                 return false;
             }
         }
-        if (cudaHostAlloc((void**) &h_feat, (size_t) kInjectRows * ff * 4, cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostAlloc((void**) &h_pos, kInjectRows * 4, cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostAlloc((void**) &h_emb, (size_t) kN * 4, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostAlloc((void**) &h_meta, 64 * 4, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &h_emb_dev, h_emb, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &h_meta_dev, h_meta, 0) != cudaSuccess ||
-            cudaHostAlloc((void**) &h_out, 8 * 4, cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostAlloc((void**) &h_conf, 8 * 4, cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostAlloc((void**) &h_draw_meta, sizeof(DsparkDrawMeta), cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostAlloc((void**) &h_q_ids, (size_t) kT * kDsparkQMax * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostAlloc((void**) &h_q_p, (size_t) kT * kDsparkQMax * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
+        if (hipHostAlloc((void**) &h_feat, (size_t) kInjectRows * ff * 4, hipHostMallocPortable) != hipSuccess ||
+            hipHostAlloc((void**) &h_pos, kInjectRows * 4, hipHostMallocPortable) != hipSuccess ||
+            hipHostAlloc((void**) &h_emb, (size_t) kN * 4, hipHostMallocPortable | hipHostMallocMapped) != hipSuccess ||
+            hipHostAlloc((void**) &h_meta, 64 * 4, hipHostMallocPortable | hipHostMallocMapped) != hipSuccess ||
+            hipHostGetDevicePointer((void**) &h_emb_dev, h_emb, 0) != hipSuccess ||
+            hipHostGetDevicePointer((void**) &h_meta_dev, h_meta, 0) != hipSuccess ||
+            hipHostAlloc((void**) &h_out, 8 * 4, hipHostMallocPortable) != hipSuccess ||
+            hipHostAlloc((void**) &h_conf, 8 * 4, hipHostMallocPortable) != hipSuccess ||
+            hipHostAlloc((void**) &h_draw_meta, sizeof(DsparkDrawMeta), hipHostMallocPortable) != hipSuccess ||
+            hipHostAlloc((void**) &h_q_ids, (size_t) kT * kDsparkQMax * sizeof(int32_t), hipHostMallocPortable) != hipSuccess ||
+            hipHostAlloc((void**) &h_q_p, (size_t) kT * kDsparkQMax * sizeof(float), hipHostMallocPortable) != hipSuccess) {
             err = "dspark: cannot allocate pinned staging";
             return false;
         }
         if (batch_cap > 1) {
-            if (cudaHostAlloc((void**) &h_emb_b, (size_t) batch_cap * kN * sizeof(float),
-                              cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
-                cudaHostAlloc((void**) &h_meta_b, (size_t) batch_cap * kMetaUpload * sizeof(int32_t),
-                              cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
-                cudaHostGetDevicePointer((void**) &h_emb_b_dev, h_emb_b, 0) != cudaSuccess ||
-                cudaHostGetDevicePointer((void**) &h_meta_b_dev, h_meta_b, 0) != cudaSuccess ||
-                cudaHostAlloc((void**) &h_out_b, (size_t) batch_cap * (kT + 1) * sizeof(int32_t),
-                              cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostAlloc((void**) &h_conf_b, (size_t) cap_rows * sizeof(float), cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostAlloc((void**) &h_draw_b, (size_t) batch_cap * sizeof(DsparkDrawMeta),
-                              cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostAlloc((void**) &h_q_ids_b, (size_t) cap_rows * kDsparkQMax * sizeof(int32_t),
-                              cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostAlloc((void**) &h_q_p_b, (size_t) cap_rows * kDsparkQMax * sizeof(float),
-                              cudaHostAllocPortable) != cudaSuccess) {
+            if (hipHostAlloc((void**) &h_emb_b, (size_t) batch_cap * kN * sizeof(float),
+                              hipHostMallocPortable | hipHostMallocMapped) != hipSuccess ||
+                hipHostAlloc((void**) &h_meta_b, (size_t) batch_cap * kMetaUpload * sizeof(int32_t),
+                              hipHostMallocPortable | hipHostMallocMapped) != hipSuccess ||
+                hipHostGetDevicePointer((void**) &h_emb_b_dev, h_emb_b, 0) != hipSuccess ||
+                hipHostGetDevicePointer((void**) &h_meta_b_dev, h_meta_b, 0) != hipSuccess ||
+                hipHostAlloc((void**) &h_out_b, (size_t) batch_cap * (kT + 1) * sizeof(int32_t),
+                              hipHostMallocPortable) != hipSuccess ||
+                hipHostAlloc((void**) &h_conf_b, (size_t) cap_rows * sizeof(float), hipHostMallocPortable) != hipSuccess ||
+                hipHostAlloc((void**) &h_draw_b, (size_t) batch_cap * sizeof(DsparkDrawMeta),
+                              hipHostMallocPortable) != hipSuccess ||
+                hipHostAlloc((void**) &h_q_ids_b, (size_t) cap_rows * kDsparkQMax * sizeof(int32_t),
+                              hipHostMallocPortable) != hipSuccess ||
+                hipHostAlloc((void**) &h_q_p_b, (size_t) cap_rows * kDsparkQMax * sizeof(float),
+                              hipHostMallocPortable) != hipSuccess) {
                 err = "dspark: cannot allocate batched pinned staging";
                 return false;
             }
         }
         int least = 0, greatest = 0;
-        cudaDeviceGetStreamPriorityRange(&least, &greatest);
-        if (cudaStreamCreate(&st) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&br_st, cudaStreamNonBlocking) != cudaSuccess ||
-            cudaEventCreate(&ev0) != cudaSuccess || cudaEventCreate(&ev_body) != cudaSuccess ||
-            cudaEventCreate(&ev1) != cudaSuccess ||
-            cudaEventCreateWithFlags(&ev_br[0], cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&ev_br[1], cudaEventDisableTiming) != cudaSuccess ||
-            cudaStreamCreateWithPriority(&stage_st, cudaStreamNonBlocking, least) != cudaSuccess ||
-            cudaEventCreateWithFlags(&ev_staged, cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&ev_free, cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&ev_inject, cudaEventDisableTiming) != cudaSuccess) {
+        hipDeviceGetStreamPriorityRange(&least, &greatest);
+        if (hipStreamCreate(&st) != hipSuccess ||
+            hipStreamCreateWithFlags(&br_st, hipStreamNonBlocking) != hipSuccess ||
+            hipEventCreate(&ev0) != hipSuccess || hipEventCreate(&ev_body) != hipSuccess ||
+            hipEventCreate(&ev1) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_br[0], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_br[1], hipEventDisableTiming) != hipSuccess ||
+            hipStreamCreateWithPriority(&stage_st, hipStreamNonBlocking, least) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_staged, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_free, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_inject, hipEventDisableTiming) != hipSuccess) {
             err = "dspark: cannot create a stream";
             return false;
         }
@@ -569,15 +570,15 @@ struct DsparkDrafter::Impl {
         if (w == live) return;
         const size_t ring = (size_t) kWindowSlots * kLatent;
         for (int l = 0; l < kStages; ++l) {
-            cudaMemcpyAsync(store + ((size_t) live * kStages + l) * ring, stage[l].ring, ring * 2, cudaMemcpyDeviceToDevice, st);
-            cudaMemcpyAsync(stage[l].ring, store + ((size_t) w * kStages + l) * ring, ring * 2, cudaMemcpyDeviceToDevice, st);
+            hipMemcpyAsync(store + ((size_t) live * kStages + l) * ring, stage[l].ring, ring * 2, hipMemcpyDeviceToDevice, st);
+            hipMemcpyAsync(stage[l].ring, store + ((size_t) w * kStages + l) * ring, ring * 2, hipMemcpyDeviceToDevice, st);
         }
         live = w;
     }
 
     // Window latents of n <= kInjectRows positions from their target features `f` (device) and positions `pos`
     // (device): stage l's row of position p goes to rows[l] at slot p % slots.
-    void project(const float* f, const int32_t* pos, int n, uint16_t* const* rows, int slots, cudaStream_t s) {
+    void project(const float* f, const int32_t* pos, int n, uint16_t* const* rows, int slots, hipStream_t s) {
         const size_t ff = (size_t) kN * target_layers.size();
         kernels::native_quantize_q8_1(f, xq, (int) ff, n, s);
         kernels::native_mmvq(fc.type, fc.p, xq, mainx, (int) ff, kN, n, s);
@@ -592,15 +593,15 @@ struct DsparkDrafter::Impl {
     // Window latents of n <= kInjectRows positions from the staged host features into window `w`'s rings.
     void inject_staged(int w, int n) {
         const size_t ff = (size_t) kN * target_layers.size();
-        cudaMemcpyAsync(feat, h_feat, (size_t) n * ff * 4, cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(dpos1, h_pos, (size_t) n * 4, cudaMemcpyHostToDevice, st);
+        hipMemcpyAsync(feat, h_feat, (size_t) n * ff * 4, hipMemcpyHostToDevice, st);
+        hipMemcpyAsync(dpos1, h_pos, (size_t) n * 4, hipMemcpyHostToDevice, st);
         uint16_t* const rings[kStages] = {ring_of(w, 0), ring_of(w, 1), ring_of(w, 2)};
         project(feat, dpos1, n, rings, kWindowSlots, st);
     }
 
-    static void after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev) {
-        cudaEventRecord(ev, from);
-        cudaStreamWaitEvent(to, ev, 0);
+    static void after(hipStream_t from, hipStream_t to, hipEvent_t ev) {
+        hipEventRecord(ev, from);
+        hipStreamWaitEvent(to, ev, 0);
     }
 
     // The block's stages: its inputs (the metadata and the anchor's row, read from the mapped staging by a kernel: copy
@@ -710,11 +711,11 @@ struct DsparkDrafter::Impl {
             }
         }
         if (n > 0) after(br_st, st, ev_br[1]);
-        cudaMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(h_conf, dconf, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
+        hipMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, hipMemcpyDeviceToHost, st);
+        hipMemcpyAsync(h_conf, dconf, (size_t) n * 4, hipMemcpyDeviceToHost, st);
         if (draw_stochastic) {
-            cudaMemcpyAsync(h_q_ids, d_q_ids, (size_t) n * kDsparkQMax * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-            cudaMemcpyAsync(h_q_p, d_q_p, (size_t) n * kDsparkQMax * sizeof(float), cudaMemcpyDeviceToHost, st);
+            hipMemcpyAsync(h_q_ids, d_q_ids, (size_t) n * kDsparkQMax * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+            hipMemcpyAsync(h_q_p, d_q_p, (size_t) n * kDsparkQMax * sizeof(float), hipMemcpyDeviceToHost, st);
         }
     }
 
@@ -861,34 +862,34 @@ struct DsparkDrafter::Impl {
             }
         }
         if (n > 0) after(br_st, st, ev_br[1]);
-        cudaMemcpyAsync(h_out_b, dtok_b, (size_t) S * (kT + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(h_conf_b, dconf, (size_t) S * kT * sizeof(float), cudaMemcpyDeviceToHost, st);
+        hipMemcpyAsync(h_out_b, dtok_b, (size_t) S * (kT + 1) * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+        hipMemcpyAsync(h_conf_b, dconf, (size_t) S * kT * sizeof(float), hipMemcpyDeviceToHost, st);
         if (draw_stochastic) {
-            cudaMemcpyAsync(h_q_ids_b, d_q_ids, (size_t) total_n * kDsparkQMax * sizeof(int32_t),
-                            cudaMemcpyDeviceToHost, st);
-            cudaMemcpyAsync(h_q_p_b, d_q_p, (size_t) total_n * kDsparkQMax * sizeof(float), cudaMemcpyDeviceToHost, st);
+            hipMemcpyAsync(h_q_ids_b, d_q_ids, (size_t) total_n * kDsparkQMax * sizeof(int32_t),
+                            hipMemcpyDeviceToHost, st);
+            hipMemcpyAsync(h_q_p_b, d_q_p, (size_t) total_n * kDsparkQMax * sizeof(float), hipMemcpyDeviceToHost, st);
         }
     }
 
     // Captures `body` into `exec` once, then launches the instance.
     template <class F>
-    bool launch(cudaGraphExec_t& exec, F&& body, std::string& err) {
+    bool launch(hipGraphExec_t& exec, F&& body, std::string& err) {
         if (!exec) {
-            if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            if (hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed) != hipSuccess) {
                 err = "dspark: cannot begin a graph capture";
                 return false;
             }
             body();
-            cudaGraph_t g = nullptr;
-            const cudaError_t ce = cudaStreamEndCapture(st, &g);
-            const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
-            if (g) cudaGraphDestroy(g);
-            if (ci != cudaSuccess) {
-                err = std::string("dspark: graph capture: ") + cudaGetErrorString(ci);
+            hipGraph_t g = nullptr;
+            const hipError_t ce = hipStreamEndCapture(st, &g);
+            const hipError_t ci = ce == hipSuccess ? hipGraphInstantiateWithFlags(&exec, g, 0) : ce;
+            if (g) hipGraphDestroy(g);
+            if (ci != hipSuccess) {
+                err = std::string("dspark: graph capture: ") + hipGetErrorString(ci);
                 return false;
             }
         }
-        if (cudaGraphLaunch(exec, st) != cudaSuccess) {
+        if (hipGraphLaunch(exec, st) != hipSuccess) {
             err = "dspark: graph launch failed";
             return false;
         }
@@ -996,8 +997,8 @@ bool DsparkDrafter::inject_device(int w, int64_t pos0, int n_rows, const float* 
     if (n_rows < 1) return true;
     std::vector<int64_t>& ring_pos = d.ring_pos[(size_t) w];
     if (ready_stream) {
-        if (cudaEventRecord(d.ev_inject, (cudaStream_t) ready_stream) != cudaSuccess ||
-            cudaStreamWaitEvent(d.st, d.ev_inject, 0) != cudaSuccess) {
+        if (hipEventRecord(d.ev_inject, (hipStream_t) ready_stream) != hipSuccess ||
+            hipStreamWaitEvent(d.st, d.ev_inject, 0) != hipSuccess) {
             err = "dspark inject_device: cannot order stream dependency";
             return false;
         }
@@ -1018,7 +1019,7 @@ bool DsparkDrafter::inject_device(int w, int64_t pos0, int n_rows, const float* 
         err = std::string("dspark inject_device: ") + e.what();
         return false;
     }
-    if (cudaEventRecord(d.ev_staged, d.st) != cudaSuccess) {
+    if (hipEventRecord(d.ev_staged, d.st) != hipSuccess) {
         err = "dspark inject_device: cannot record completion event";
         return false;
     }
@@ -1029,10 +1030,10 @@ bool DsparkDrafter::inject_device(int w, int64_t pos0, int n_rows, const float* 
 bool DsparkDrafter::stage(int w, int64_t pos0, int n_rows, const float* features, void* ready, std::string& err) {
     Impl& d = *p_;
     int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev != d.device || n_rows < 1 || n_rows > kInjectRows) return false;
+    if (hipGetDevice(&dev) != hipSuccess || dev != d.device || n_rows < 1 || n_rows > kInjectRows) return false;
     // the staging reuses the block's scratch: it starts after the drafter stream's last work
-    if (cudaEventRecord(d.ev_free, d.st) != cudaSuccess || cudaStreamWaitEvent(d.stage_st, d.ev_free, 0) != cudaSuccess ||
-        cudaStreamWaitEvent(d.stage_st, (cudaEvent_t) ready, 0) != cudaSuccess) {
+    if (hipEventRecord(d.ev_free, d.st) != hipSuccess || hipStreamWaitEvent(d.stage_st, d.ev_free, 0) != hipSuccess ||
+        hipStreamWaitEvent(d.stage_st, (hipEvent_t) ready, 0) != hipSuccess) {
         err = "dspark stage: cannot order the staging";
         return false;
     }
@@ -1045,7 +1046,7 @@ bool DsparkDrafter::stage(int w, int64_t pos0, int n_rows, const float* features
         return false;
     }
     // the drafter stream's later work (the commit, an inject, a block) shares the scratch: it runs after the staging
-    if (cudaEventRecord(d.ev_staged, d.stage_st) != cudaSuccess || cudaStreamWaitEvent(d.st, d.ev_staged, 0) != cudaSuccess) {
+    if (hipEventRecord(d.ev_staged, d.stage_st) != hipSuccess || hipStreamWaitEvent(d.st, d.ev_staged, 0) != hipSuccess) {
         err = "dspark stage: cannot order its end";
         return false;
     }
@@ -1075,7 +1076,7 @@ bool DsparkDrafter::commit(int w, int64_t pos0, int n_rows, std::string& err) {
 }
 
 void DsparkDrafter::after_staging(void* stream) {
-    if (p_->staging_used) cudaStreamWaitEvent((cudaStream_t) stream, p_->ev_staged, 0);
+    if (p_->staging_used) hipStreamWaitEvent((hipStream_t) stream, p_->ev_staged, 0);
 }
 
 bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, std::string& err,
@@ -1090,10 +1091,10 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
     n_out = std::clamp(n_out, 1, kT);
     // An abandoned block may still be reading the mapped host staging on d.st.
     if (d.block_live) {
-        const cudaError_t se = cudaStreamSynchronize(d.st);
+        const hipError_t se = hipStreamSynchronize(d.st);
         d.block_live = false;
-        if (se != cudaSuccess) {
-            err = std::string("dspark draft: ") + cudaGetErrorString(se);
+        if (se != hipSuccess) {
+            err = std::string("dspark draft: ") + hipGetErrorString(se);
             return false;
         }
     }
@@ -1118,8 +1119,8 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         d.bind(w);
         if (stochastic) {
             *d.h_draw_meta = *draw;
-            if (cudaMemcpyAsync(d.d_draw_meta, d.h_draw_meta, sizeof(DsparkDrawMeta), cudaMemcpyHostToDevice, d.st) !=
-                cudaSuccess) {
+            if (hipMemcpyAsync(d.d_draw_meta, d.h_draw_meta, sizeof(DsparkDrawMeta), hipMemcpyHostToDevice, d.st) !=
+                hipSuccess) {
                 err = "dspark draft: cannot upload draw meta";
                 return false;
             }
@@ -1128,12 +1129,12 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
             kernels::q6k_vproxy_pack(d.head.p, kN, (int64_t) d.main.geo().n_vocab, d.own_vproxy, d.st);
             d.own_vproxy_packed = true;
         }
-        cudaEventRecord(d.ev0, d.st);
+        hipEventRecord(d.ev0, d.st);
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;
-        cudaEventRecord(d.ev_body, d.st);
-        cudaGraphExec_t& head_g = stochastic ? d.g_head_draw[n_out] : d.g_head[n_out];
+        hipEventRecord(d.ev_body, d.st);
+        hipGraphExec_t& head_g = stochastic ? d.g_head_draw[n_out] : d.g_head[n_out];
         if (!d.launch(head_g, [&] { d.run_head(n_out, stochastic); }, err)) return false;
-        cudaEventRecord(d.ev1, d.st);
+        hipEventRecord(d.ev1, d.st);
         d.block_live = true;
         d.block_drawn = stochastic;
         d.block_pos = pos;
@@ -1154,14 +1155,14 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
         return false;
     }
     d.block_live = false;
-    const cudaError_t e = cudaStreamSynchronize(d.st);
-    if (e != cudaSuccess) {
-        err = std::string("dspark draft: ") + cudaGetErrorString(e);
+    const hipError_t e = hipStreamSynchronize(d.st);
+    if (e != hipSuccess) {
+        err = std::string("dspark draft: ") + hipGetErrorString(e);
         return false;
     }
     float body = 0, all = 0;
-    cudaEventElapsedTime(&body, d.ev0, d.ev_body);
-    cudaEventElapsedTime(&all, d.ev0, d.ev1);
+    hipEventElapsedTime(&body, d.ev0, d.ev_body);
+    hipEventElapsedTime(&all, d.ev0, d.ev1);
     ++d.blocks;
     d.ms_body += body;
     d.ms_head += all - body;
@@ -1185,10 +1186,10 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
     core::OnDevice g(p_->device);
     Impl& d = *p_;
     if (d.block_live) {
-        const cudaError_t se = cudaStreamSynchronize(d.st);
+        const hipError_t se = hipStreamSynchronize(d.st);
         d.block_live = false;
-        if (se != cudaSuccess) {
-            err = std::string("dspark draft_batch: ") + cudaGetErrorString(se);
+        if (se != hipSuccess) {
+            err = std::string("dspark draft_batch: ") + hipGetErrorString(se);
             return false;
         }
     }
@@ -1247,13 +1248,13 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
                         d.h_draw_b[s].temperature = 0.0f;
                     }
                 }
-                if (cudaMemcpyAsync(d.d_draw_meta, d.h_draw_b, (size_t) S * sizeof(DsparkDrawMeta),
-                                    cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
+                if (hipMemcpyAsync(d.d_draw_meta, d.h_draw_b, (size_t) S * sizeof(DsparkDrawMeta),
+                                    hipMemcpyHostToDevice, d.st) != hipSuccess) {
                     err = "dspark draft_batch: cannot upload draw meta";
                     return false;
                 }
             }
-            cudaEventRecord(d.ev0, d.st);
+            hipEventRecord(d.ev0, d.st);
             if (!d.launch(d.g_body_b[S][0], [&] { d.run_body_batch_seg(S, 0); }, err)) return false;
             d.run_mqa_batch(S, 0, items + base);
             if (!d.launch(d.g_body_b[S][1], [&] { d.run_body_batch_seg(S, 1); }, err)) return false;
@@ -1261,18 +1262,18 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             if (!d.launch(d.g_body_b[S][2], [&] { d.run_body_batch_seg(S, 2); }, err)) return false;
             d.run_mqa_batch(S, 2, items + base);
             if (!d.launch(d.g_body_b[S][3], [&] { d.run_body_batch_seg(S, 3); }, err)) return false;
-            cudaEventRecord(d.ev_body, d.st);
-            cudaGraphExec_t& head_g = any_stochastic ? d.g_head_draw_b[S][max_n] : d.g_head_b[S][max_n];
+            hipEventRecord(d.ev_body, d.st);
+            hipGraphExec_t& head_g = any_stochastic ? d.g_head_draw_b[S][max_n] : d.g_head_b[S][max_n];
             if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err)) return false;
-            cudaEventRecord(d.ev1, d.st);
-            const cudaError_t se = cudaStreamSynchronize(d.st);
-            if (se != cudaSuccess) {
-                err = std::string("dspark draft_batch: ") + cudaGetErrorString(se);
+            hipEventRecord(d.ev1, d.st);
+            const hipError_t se = hipStreamSynchronize(d.st);
+            if (se != hipSuccess) {
+                err = std::string("dspark draft_batch: ") + hipGetErrorString(se);
                 return false;
             }
             float body = 0, all = 0;
-            cudaEventElapsedTime(&body, d.ev0, d.ev_body);
-            cudaEventElapsedTime(&all, d.ev0, d.ev1);
+            hipEventElapsedTime(&body, d.ev0, d.ev_body);
+            hipEventElapsedTime(&all, d.ev0, d.ev1);
             d.blocks += S;
             d.ms_body += body;
             d.ms_head += all - body;

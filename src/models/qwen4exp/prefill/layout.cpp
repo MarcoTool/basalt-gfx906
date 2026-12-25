@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -509,7 +510,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
     }
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess) {
+    if (hipStreamSynchronize(m.cs) != hipSuccess || hipStreamSynchronize(m.copy) != hipSuccess) {
         err = "prefill: relayout: the stream failed";
         return false;
     }

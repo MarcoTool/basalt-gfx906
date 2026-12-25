@@ -1303,6 +1303,119 @@ static void ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, c
 
 }
 
+#if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__BMI2__)
+// gfx906 port: IQ1_S x Q8_K for AVX2 CPUs without BMI2 (Zen 1/2 run PDEP in microcode), bit-exact against the AVX2
+// loop below: the same int32 lanes, float accumulation and reduction. The 32 grid indices of a block come from SIMD
+// (2 * index = qs << 1 | (qh * {512, 64, 8, 1}) & 0xE00) instead of 32 scalar shift/and/or chains, sign(q, g) is
+// summed by maddubs(1, .) (equal int16 lanes for g in {-1, 0, 1}), each sub-block's scale is a pshufb of the eight
+// scales, and the delta term's integer sum is one madd of bsums against (scale * sign) pairs.
+int basalt_iq1s_fast_on = 2;   // gfx906 port: A/B switch (dprof "fast="); round 7: 2 (the r7 dot) by default
+static inline float basalt_iq1s_q8k_avx2(int n, const block_iq1_s * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y) {
+    const int nb = n / QK_K;
+    const char * gb = (const char *) iq1s_grid;
+    const __m256i mult = _mm256_set_epi16(1, 8, 64, 512, 1, 8, 64, 512, 1, 8, 64, 512, 1, 8, 64, 512);
+    const __m256i m0e00 = _mm256_set1_epi16(0x0E00);
+    const __m256i shA = _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3,
+                                         4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7);
+    const __m256i shB = _mm256_add_epi8(shA, _mm256_set1_epi8(8));
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    __m256 accum = _mm256_setzero_ps();
+    float accum1 = 0;
+    uint16_t ix[32] __attribute__((aligned(32)));
+    for (int i = 0; i < nb; ++i) {
+        const __m128i qh128 = _mm_loadu_si128((const __m128i *) x[i].qh);
+        const __m256i qhb = _mm256_broadcastsi128_si256(qh128);
+        const __m128i qs0 = _mm_loadu_si128((const __m128i *) x[i].qs);
+        const __m128i qs1 = _mm_loadu_si128((const __m128i *) (x[i].qs + 16));
+        _mm256_store_si256((__m256i *) ix, _mm256_or_si256(_mm256_slli_epi16(_mm256_cvtepu8_epi16(qs0), 1),
+                           _mm256_and_si256(_mm256_mullo_epi16(_mm256_shuffle_epi8(qhb, shA), mult), m0e00)));
+        _mm256_store_si256((__m256i *) (ix + 16), _mm256_or_si256(_mm256_slli_epi16(_mm256_cvtepu8_epi16(qs1), 1),
+                           _mm256_and_si256(_mm256_mullo_epi16(_mm256_shuffle_epi8(qhb, shB), mult), m0e00)));
+        const __m128i ls = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(qh128, 11), _mm_set1_epi16(14)), _mm_set1_epi16(1));
+        const __m128i lss = _mm_sign_epi16(ls, _mm_or_si128(qh128, _mm_set1_epi16(1)));
+        const __m256i lssp = _mm256_set_m128i(_mm_unpackhi_epi16(lss, lss), _mm_unpacklo_epi16(lss, lss));
+        const __m256i d32 = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *) y[i].bsums), lssp);
+        __m128i r = _mm_add_epi32(_mm256_castsi256_si128(d32), _mm256_extracti128_si256(d32, 1));
+        r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0x4E));
+        r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0xB1));
+        const int sumi1 = _mm_cvtsi128_si32(r);
+        const __m256i lsb = _mm256_broadcastsi128_si256(ls);
+        const int8_t * q8 = y[i].qs;
+        __m256i sumi = _mm256_setzero_si256();
+#define BIQ_G(j) (*(const long long *) (gb + 4 * (size_t) ix[j]))
+#define BIQ_SUB(ib) { \
+        const __m256i g = _mm256_set_epi64x(BIQ_G(4*(ib)+3), BIQ_G(4*(ib)+2), BIQ_G(4*(ib)+1), BIQ_G(4*(ib)+0)); \
+        const __m256i q = _mm256_loadu_si256((const __m256i *) (q8 + 32*(ib))); \
+        const __m256i dt = _mm256_maddubs_epi16(ones8, _mm256_sign_epi8(q, g)); \
+        const __m256i sc = _mm256_shuffle_epi8(lsb, _mm256_set1_epi16((short) (0x0100*(2*(ib)+1) + 2*(ib)))); \
+        sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(dt, sc)); }
+        BIQ_SUB(0) BIQ_SUB(1) BIQ_SUB(2) BIQ_SUB(3) BIQ_SUB(4) BIQ_SUB(5) BIQ_SUB(6) BIQ_SUB(7)
+#undef BIQ_SUB
+#undef BIQ_G
+        const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
+        accum = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), accum);
+        accum1 += d * sumi1;
+    }
+    return hsum_float_8(accum) + IQ1S_DELTA * accum1;
+}
+// gfx906 port, round 7 (BASALT_IQ1S_FAST=2): the same int32 lanes with fewer uops on Zen 1. The grid offsets go to
+// general registers through four 64-bit extracts per vector instead of a store and 32 narrow reloads; the sub-block
+// scale is maddubs' unsigned operand (|ls * (q1*g1 + q2*g2)| <= 15 * 256 fits int16), the eight sub-blocks add in int16
+// (<= 8 * 3840 = 30720) and one madd(., 1) per block widens them: each int32 lane is the same integer as the
+// reference's, so the float math after it is unchanged (bit-exact; 1.25x one thread, 1.08x twelve).
+static inline float basalt_iq1s_q8k_avx2_r7(int n, const block_iq1_s * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y) {
+    const int nb = n / QK_K;
+    const char * gb = (const char *) iq1s_grid;
+    const __m256i mult = _mm256_set_epi16(1, 8, 64, 512, 1, 8, 64, 512, 1, 8, 64, 512, 1, 8, 64, 512);
+    const __m256i m0e00 = _mm256_set1_epi16(0x0E00);
+    const __m256i shA = _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3,
+                                         4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7);
+    const __m256i shB = _mm256_add_epi8(shA, _mm256_set1_epi8(8));
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 accum = _mm256_setzero_ps();
+    float accum1 = 0;
+    for (int i = 0; i < nb; ++i) {
+        const __m128i qh128 = _mm_loadu_si128((const __m128i *) x[i].qh);
+        const __m256i qhb = _mm256_broadcastsi128_si256(qh128);
+        const __m128i qs0 = _mm_loadu_si128((const __m128i *) x[i].qs);
+        const __m128i qs1 = _mm_loadu_si128((const __m128i *) (x[i].qs + 16));
+        const __m256i iv0 = _mm256_or_si256(_mm256_slli_epi16(_mm256_cvtepu8_epi16(qs0), 1),
+                           _mm256_and_si256(_mm256_mullo_epi16(_mm256_shuffle_epi8(qhb, shA), mult), m0e00));
+        const __m256i iv1 = _mm256_or_si256(_mm256_slli_epi16(_mm256_cvtepu8_epi16(qs1), 1),
+                           _mm256_and_si256(_mm256_mullo_epi16(_mm256_shuffle_epi8(qhb, shB), mult), m0e00));
+        const uint64_t e[8] = {(uint64_t) _mm256_extract_epi64(iv0, 0), (uint64_t) _mm256_extract_epi64(iv0, 1),
+                               (uint64_t) _mm256_extract_epi64(iv0, 2), (uint64_t) _mm256_extract_epi64(iv0, 3),
+                               (uint64_t) _mm256_extract_epi64(iv1, 0), (uint64_t) _mm256_extract_epi64(iv1, 1),
+                               (uint64_t) _mm256_extract_epi64(iv1, 2), (uint64_t) _mm256_extract_epi64(iv1, 3)};
+        const __m128i ls = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(qh128, 11), _mm_set1_epi16(14)), _mm_set1_epi16(1));
+        const __m128i lss = _mm_sign_epi16(ls, _mm_or_si128(qh128, _mm_set1_epi16(1)));
+        const __m256i lssp = _mm256_set_m128i(_mm_unpackhi_epi16(lss, lss), _mm_unpacklo_epi16(lss, lss));
+        const __m256i d32 = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *) y[i].bsums), lssp);
+        __m128i r = _mm_add_epi32(_mm256_castsi256_si128(d32), _mm256_extracti128_si256(d32, 1));
+        r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0x4E));
+        r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0xB1));
+        const int sumi1 = _mm_cvtsi128_si32(r);
+        const __m256i lsb = _mm256_broadcastsi128_si256(ls);   // each int16 scale's low byte is the scale
+        const int8_t * q8 = y[i].qs;
+        __m256i s16 = _mm256_setzero_si256();
+#define BIQ_G(j) (*(const long long *) (gb + 4 * (size_t) ((e[(j) >> 2] >> (16 * ((j) & 3))) & 0xffff)))
+#define BIQ_SUB(ib) { \
+        const __m256i g = _mm256_set_epi64x(BIQ_G(4*(ib)+3), BIQ_G(4*(ib)+2), BIQ_G(4*(ib)+1), BIQ_G(4*(ib)+0)); \
+        const __m256i q = _mm256_loadu_si256((const __m256i *) (q8 + 32*(ib))); \
+        const __m256i sc8 = _mm256_shuffle_epi8(lsb, _mm256_set1_epi8((char) (2*(ib)))); \
+        s16 = _mm256_add_epi16(s16, _mm256_maddubs_epi16(sc8, _mm256_sign_epi8(q, g))); }
+        BIQ_SUB(0) BIQ_SUB(1) BIQ_SUB(2) BIQ_SUB(3) BIQ_SUB(4) BIQ_SUB(5) BIQ_SUB(6) BIQ_SUB(7)
+#undef BIQ_SUB
+#undef BIQ_G
+        const __m256i sumi = _mm256_madd_epi16(s16, ones16);
+        const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
+        accum = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), accum);
+        accum1 += d * sumi1;
+    }
+    return hsum_float_8(accum) + IQ1S_DELTA * accum1;
+}
+#endif
+
 static void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
@@ -1313,6 +1426,16 @@ static void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, c
 
     const block_iq1_s * GGML_RESTRICT x = vx;
     const block_q8_K  * GGML_RESTRICT y = vy;
+#if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__BMI2__)
+    if (basalt_iq1s_fast_on == 2) {   // gfx906 port, round 7
+        *s = basalt_iq1s_q8k_avx2_r7(n, x, y);
+        return;
+    }
+    if (basalt_iq1s_fast_on) {   // gfx906 port: bit-exact, 1.23x on Zen 1 (no BMI2 build)
+        *s = basalt_iq1s_q8k_avx2(n, x, y);
+        return;
+    }
+#endif
 
     const int nb = n / QK_K;
 

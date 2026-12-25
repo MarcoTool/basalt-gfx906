@@ -5,7 +5,7 @@
 #include "models/deepseek41/kernels/test_util.hpp"
 #include "models/deepseek41/ops.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -25,8 +25,8 @@ constexpr int kN = 5120, kMaxT = 8, kMaxWords = 64;
 template <class T>
 T* mapped(size_t n, T** dev) {
     T* h = nullptr;
-    check(cudaHostAlloc((void**) &h, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped), "cudaHostAlloc");
-    check(cudaHostGetDevicePointer((void**) dev, h, 0), "cudaHostGetDevicePointer");
+    check(hipHostAlloc((void**) &h, n * sizeof(T), hipHostMallocPortable | hipHostMallocMapped), "hipHostAlloc");
+    check(hipHostGetDevicePointer((void**) dev, h, 0), "hipHostGetDevicePointer");
     return h;
 }
 
@@ -34,8 +34,8 @@ T* mapped(size_t n, T** dev) {
 
 int main() {
     dstest::Verdict v;
-    cudaStream_t st;
-    check(cudaStreamCreate(&st), "stream");
+    hipStream_t st;
+    check(hipStreamCreate(&st), "stream");
     float* dxh = nullptr;
     float* xh = mapped<float>((size_t) kMaxT * kN, &dxh);
     int32_t* dwh = nullptr;
@@ -46,10 +46,10 @@ int main() {
         Dev<float> dx(x), back((size_t) kMaxT * kN);
         std::fill(xh, xh + (size_t) kMaxT * kN, -1.f);
         copy_rows(dx.p, dxh, T * kN, st);
-        check(cudaStreamSynchronize(st), "sync");
+        check(hipStreamSynchronize(st), "sync");
         const bool same = std::memcmp(xh, x.data(), x.size() * sizeof(float)) == 0;
         const bool tail = std::all_of(xh + (size_t) T * kN, xh + (size_t) kMaxT * kN, [](float f) { return f == -1.f; });
-        check(cudaMemsetAsync(back.p, 0, back.n * sizeof(float), st), "memset");
+        check(hipMemsetAsync(back.p, 0, back.n * sizeof(float), st), "memset");
         copy_rows(dxh, back.p, T * kN, st);
         const std::vector<float> b = back.down();
         const bool same_back = std::memcmp(b.data(), x.data(), x.size() * sizeof(float)) == 0;
@@ -65,10 +65,10 @@ int main() {
         Dev<int32_t> dw(w), back(kMaxWords);
         std::fill(wh, wh + kMaxWords, -1);
         copy_words(dw.p, dwh, n, st);
-        check(cudaStreamSynchronize(st), "sync");
+        check(hipStreamSynchronize(st), "sync");
         const bool same = std::memcmp(wh, w.data(), w.size() * sizeof(int32_t)) == 0;
         const bool tail = std::all_of(wh + n, wh + kMaxWords, [](int32_t e) { return e == -1; });
-        check(cudaMemsetAsync(back.p, 0, back.n * sizeof(int32_t), st), "memset");
+        check(hipMemsetAsync(back.p, 0, back.n * sizeof(int32_t), st), "memset");
         copy_words(dwh, back.p, n, st);
         const std::vector<int32_t> b = back.down();
         const bool same_back = std::memcmp(b.data(), w.data(), w.size() * sizeof(int32_t)) == 0 &&
@@ -88,9 +88,9 @@ int main() {
     Dev<int32_t> dw(kMaxWords);
     dstest::bench_line("copy_words 18 to host", dstest::bench_stream_us([&](void* s) { copy_words(dw.p, dwh, 18, s); }),
                        18.0 * 4);
-    cudaFreeHost(xh);
-    cudaFreeHost(wh);
-    cudaStreamDestroy(st);
+    hipHostFree(xh);
+    hipHostFree(wh);
+    hipStreamDestroy(st);
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
 }

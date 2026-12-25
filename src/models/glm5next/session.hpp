@@ -8,7 +8,7 @@
 #include "basalt/model/adapter.hpp"
 #include "models/glm5next/cache_buf.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -32,7 +32,7 @@ public:
     const GlmModel& model() const { return model_; }
     GlmCaches& caches() { return caches_; }
     int device() const { return device_; }
-    cudaStream_t stream() const { return stream_; }
+    hipStream_t stream() const { return stream_; }
     /// Device logits buffer (n_vocab floats), filled by the forward pass.
     float* logits() { return logits_; }
     const float* logits() const { return logits_; }
@@ -103,7 +103,7 @@ private:
 
     GlmModel& model_;
     int device_;
-    cudaStream_t stream_;
+    hipStream_t stream_;
     CacheDims dims_;
     GlmCaches caches_;
     uint64_t context_ = 0;

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/prefill/moe_fused_iq.cu - see include/basalt/models/qwen4exp/prefill/moe_fused_iq.hpp (the native prompt experts on
 // the fused int8 kernels of moe_fused.cu).
 //
@@ -36,8 +38,8 @@
 // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include "basalt/ggml/ggml.h"
 
@@ -55,9 +57,9 @@
 namespace basalt::prefill::fused {
 namespace {
 
-void ck(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "prefill fused experts (native): %s: %s", what, cudaGetErrorString(e));
+void ck(hipError_t e, const char* what) {
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "prefill fused experts (native): %s: %s", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -119,8 +121,8 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
     float a0 = fabsf(v0), a1 = fabsf(v1);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
-        a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
+        a0 = fmaxf(a0, w32_shfl_xor(0xffffffffu, a0, o));
+        a1 = fmaxf(a1, w32_shfl_xor(0xffffffffu, a1, o));
     }
     uint8_t* out = xa + w * AB;
     out[lane] = (uint8_t) (int8_t) (a0 > 0.0f ? __float2int_rn(v0 * (127.0f / a0)) : 0);
@@ -591,7 +593,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                         am = fmaxf(am, fabsf(h[i]));
                     }
 #pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, w32_shfl_xor(0xffffffffu, am, o));
                     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
                     const int r = nb0 + 8 * n + 2 * tig + c;
                     if (r < nrows) {
@@ -895,7 +897,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                         am = fmaxf(am, fabsf(h));
                     }
 #pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, w32_shfl_xor(0xffffffffu, am, o));
                     acc[0][n][2 + cc] = am;
                     if (g == 0) sam[warp * V2_NR + 8 * n + 2 * t + cc] = am;
                 }
@@ -953,14 +955,14 @@ std::mutex g_mu;
 DevInfo g_dev[32];
 
 template <int T, bool GU, int WW, int TU = T> bool setup_ww(int& occ) {
-    cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, native_kernel<T, GU, WW, TU>) != cudaSuccess || fa.ptxVersion < 80) return false;
-    if (cudaFuncSetAttribute(native_kernel<T, GU, WW, TU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             (int) smem_bytes(T, WW, TU)) != cudaSuccess)
+    hipFuncAttributes fa{};
+    if (hipFuncGetAttributes(&fa,reinterpret_cast<const void*>(native_kernel<T, GU, WW, TU>)) != hipSuccess || fa.ptxVersion < 80) return false;
+    if (hipFuncSetAttribute(reinterpret_cast<const void*>(native_kernel<T, GU, WW, TU>), hipFuncAttributeMaxDynamicSharedMemorySize,
+                             (int) smem_bytes(T, WW, TU)) != hipSuccess)
         return false;
     int o = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_kernel<T, GU, WW, TU>, THREADS, smem_bytes(T, WW, TU)) !=
-            cudaSuccess || o < 1)
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_kernel<T, GU, WW, TU>, THREADS, smem_bytes(T, WW, TU)) !=
+            hipSuccess || o < 1)
         return false;
     occ = std::min(occ, o);
     return true;
@@ -969,14 +971,14 @@ template <int T, bool GU, int TU = T> bool setup_one(int& occ) {
     return setup_ww<T, GU, 4, TU>(occ) && setup_ww<T, GU, 2, TU>(occ);
 }
 template <int WT, bool GU> bool setup_v2(int& occ) {
-    cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, v2_kernel<WT, GU>) != cudaSuccess || fa.ptxVersion < 80) return false;
-    if (cudaFuncSetAttribute(v2_kernel<WT, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, V2<WT, GU>::SMEM) !=
-        cudaSuccess)
+    hipFuncAttributes fa{};
+    if (hipFuncGetAttributes(&fa,reinterpret_cast<const void*>(v2_kernel<WT, GU>)) != hipSuccess || fa.ptxVersion < 80) return false;
+    if (hipFuncSetAttribute(reinterpret_cast<const void*>(v2_kernel<WT, GU>), hipFuncAttributeMaxDynamicSharedMemorySize, V2<WT, GU>::SMEM) !=
+        hipSuccess)
         return false;
     int o = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, v2_kernel<WT, GU>, V2_THREADS, V2<WT, GU>::SMEM) !=
-            cudaSuccess || o < 1)
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&o, v2_kernel<WT, GU>, V2_THREADS, V2<WT, GU>::SMEM) !=
+            hipSuccess || o < 1)
         return false;
     occ = std::min(occ, o);
     basalt::log::info("basalt", "prompt experts, v2 %s kernel (type %d): %d registers, %zu bytes local, %d bytes shared",
@@ -986,14 +988,14 @@ template <int WT, bool GU> bool setup_v2(int& occ) {
 
 const DevInfo& dev_info() {
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     std::lock_guard<std::mutex> lk(g_mu);
     DevInfo& d = g_dev[dev & 31];
     if (d.done) return d;
     d.done = true;
     int major = 0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
+    hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, dev);
+    hipDeviceGetAttribute(&d.sms, hipDeviceAttributeMultiprocessorCount, dev);
     if (major < 8) return d;
     int occ = 1 << 20;
     d.ok = setup_one<T_IQ2_XXS, true>(occ) && setup_one<T_IQ2_XS, true>(occ) && setup_one<T_IQ2_S, true>(occ) &&
@@ -1006,7 +1008,7 @@ const DevInfo& dev_info() {
     FUSED_MIX(MIX_SETUP)
 #undef MIX_SETUP
     d.mix_occ = d.mix_ok ? mocc : 1;
-    cudaGetLastError();
+    hipGetLastError();
     return d;
 }
 
@@ -1020,7 +1022,7 @@ bool v2_wanted() {
 int v2_occ() {
     if (!v2_wanted() || !dev_info().ok) return 0;
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     std::lock_guard<std::mutex> lk(g_mu);
     DevInfo& d = g_dev[dev & 31];
     if (d.v2 < 0) {
@@ -1034,7 +1036,7 @@ int v2_occ() {
         } else {
             basalt::log::warn("basalt", "the v2 fused prompt kernels do not run on this device; the native kernels stay");
         }
-        cudaGetLastError();
+        hipGetLastError();
     }
     return d.v2 == 1 ? d.v2_occ : 0;
 }
@@ -1052,7 +1054,7 @@ bool d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL; }
 
 template <int T, bool GU, int TU = T>
 void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
-            const int32_t* src, void* out, float* dm, cudaStream_t s) {
+            const int32_t* src, void* out, float* dm, hipStream_t s) {
     const uint8_t* a = (const uint8_t*) act;
     uint8_t* o = (uint8_t*) out;
     if (ww == 4) native_kernel<T, GU, 4, TU><<<grid, THREADS, smem_bytes(T, 4, TU), s>>>(b, g, tb, a, src, o, dm);
@@ -1070,7 +1072,7 @@ bool mix_covered(int tg, int tu) {
 
 template <int WT, bool GU>
 void launch_v2(unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
-               const int32_t* src, void* out, float* dm, int* ctr, cudaStream_t s) {
+               const int32_t* src, void* out, float* dm, int* ctr, hipStream_t s) {
     v2_kernel<WT, GU><<<grid, V2_THREADS, V2<WT, GU>::SMEM, s>>>(b, g, tb, (const uint8_t*) act, src, (uint8_t*) out,
                                                                    dm, ctr);
 }
@@ -1103,8 +1105,8 @@ bool native_v2_covers(int gu_type, int d_type, int up_type) {
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
     if (rows <= 0) return;
     const int64_t nblk = rows * (cols / 64);
-    quant_act_nat_kernel<<<blocks(nblk, 8), 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
-    ck(cudaGetLastError(), "quantize_act_native");
+    quant_act_nat_kernel<<<blocks(nblk, 8), 256, 0, (hipStream_t) stream>>>(x, nblk, (uint8_t*) xa);
+    ck(hipGetLastError(), "quantize_act_native");
 }
 
 void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_t n, const void* scratch, const void* xa,
@@ -1122,7 +1124,7 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
                            g.up_type, g.d_type);
         std::exit(1);
     }
-    const cudaStream_t s = (cudaStream_t) stream;
+    const hipStream_t s = (hipStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
     const int ww = pick_ww(n, n_expert);
     // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
@@ -1136,7 +1138,7 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
     int* ctr = nullptr;
     if (occ2 > 0) {
         ctr = v2_counters(scratch, n, n_expert);
-        ck(cudaMemsetAsync(ctr, 0, 2 * sizeof(int), s), "v2 counters");
+        ck(hipMemsetAsync(ctr, 0, 2 * sizeof(int), s), "v2 counters");
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
             basalt::log::info("basalt", "prompt experts on the v2 native kernels");
@@ -1171,7 +1173,7 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         else launch_v2<T_IQ4_NL, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s);
     } else if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
     else launch<T_IQ4_NL, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
-    ck(cudaGetLastError(), "experts_native");
+    ck(hipGetLastError(), "experts_native");
 }
 
 }  // namespace basalt::prefill::fused

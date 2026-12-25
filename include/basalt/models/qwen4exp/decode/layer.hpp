@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/models/qwen4exp/decode/layer.hpp - one GDN LAYER, composed.
 //
 // This is the place in the engine where the kernels are COMPOSED rather than tested individually, so the thing it has

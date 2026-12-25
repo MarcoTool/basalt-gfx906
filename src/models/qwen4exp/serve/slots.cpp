@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/slots.cpp - what a slot's session asks of the engine: its state, cells, running state, prompt
 // reads and the facts the shared server reports.
 #include "basalt/core/device_copy.hpp"
@@ -51,8 +52,8 @@ bool Engine::zero_slot(int b, std::string& e) {
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         if (&u == &ss || bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         else basalt::core::slot_state_zero(u, g, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
-        if (cudaStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream) != cudaSuccess) {
-            e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
+        if (hipStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream) != hipSuccess) {
+            e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + hipGetErrorString(hipGetLastError());
             return false;
         }
     }
@@ -253,8 +254,8 @@ size_t Engine::running_bytes(int b) {
 bool Engine::cards_idle(const char* what, std::string& e) {
     for (size_t k = 0; k <= stages.size(); ++k) {
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            e = std::string(what) + ": " + cudaGetErrorString(cudaGetLastError());
+        if (hipDeviceSynchronize() != hipSuccess) {
+            e = std::string(what) + ": " + hipGetErrorString(hipGetLastError());
             return false;
         }
     }
@@ -319,9 +320,9 @@ bool Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std:
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         for (int64_t j = 0; z.dead > 0 && j < t.qsa_alloc; ++j) {
             const basalt::core::QsaState& st = t.qsa_states[t.qsa_ord0 + j];
-            if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) st.idx_pooled_stride, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice,
-                                k == 0 ? nullptr : stages[k - 1]->stream) != cudaSuccess) {
-                e = std::string("running state: ") + cudaGetErrorString(cudaGetLastError());
+            if (hipMemcpyAsync(st.idx_pooled + row * (size_t) st.idx_pooled_stride, st.idx_dead, z.dead, hipMemcpyDeviceToDevice,
+                                k == 0 ? nullptr : stages[k - 1]->stream) != hipSuccess) {
+                e = std::string("running state: ") + hipGetErrorString(hipGetLastError());
                 return false;
             }
         }
@@ -404,7 +405,7 @@ bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::Conversat
     }
     if (draft_cells()) {   // the draft layer's cells come in through the main sequence, then into the slot's store
         if (!mtp.use_main(e) || !basalt::core::conversation_kv_restore(kv.back(), mtp.kv_state(), g, positions, false, e) ||
-            cudaDeviceSynchronize() != cudaSuccess)
+            hipDeviceSynchronize() != hipSuccess)
             return false;
         mtp.restored_main(positions, kv.back().held_from);
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
@@ -451,8 +452,8 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
 bool Engine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
-    if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
-        if (e.empty()) e = std::string("reading cells: ") + cudaGetErrorString(cudaGetLastError());
+    if (!ver.wait_commit(e) || hipDeviceSynchronize() != hipSuccess) {
+        if (e.empty()) e = std::string("reading cells: ") + hipGetErrorString(hipGetLastError());
         return false;
     }
     kv.clear();
@@ -481,8 +482,8 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
         e = r.message;
         return false;
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
+    if (hipDeviceSynchronize() != hipSuccess) {
+        e = std::string("restoring cells: ") + hipGetErrorString(hipGetLastError());
         return false;
     }
     std::vector<basalt::core::ConversationKvTarget> to;
@@ -503,8 +504,8 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
         mtp.restored_main(positions, shapes.back().held_from);
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
+    if (hipDeviceSynchronize() != hipSuccess) {
+        e = std::string("restoring cells: ") + hipGetErrorString(hipGetLastError());
         return false;
     }
     if (df_on) dflash2.forget_before(b, 0);
@@ -529,11 +530,11 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     const bool claimed = reading_claims.claim(b);
     ReadingClaims::Guard claim_guard{reading_claims, b, claimed};
     if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
-    if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
-        basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
+    if (const hipError_t pending = hipGetLastError(); pending != hipSuccess)
+        basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, hipGetErrorString(pending));
     basalt::core::SessionState& slot = slot_state(b);
     basalt::core::SessionState& view = rviews[(size_t) b];
-    (void) cudaGetLastError();   // a non-sticky error an earlier call left (the encoder's) is its own, not this read's
+    (void) hipGetLastError();   // a non-sticky error an earlier call left (the encoder's) is its own, not this read's
     const int32_t* ids32 = r.tokens - r.pos;
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
     apply_pending(true);

@@ -19,7 +19,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <string>
@@ -173,7 +173,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
 /// fixed time whatever it processes, and a block makes dozens of launches; replaying one graph per block removes
 /// most of that overhead.
 struct SessionGraphs {
-    cudaGraphExec_t* execs = nullptr;   ///< one per layer, in layer order
+    hipGraphExec_t* execs = nullptr;   ///< one per layer, in layer order
     int64_t n = 0;
     /// **THE SECOND GRAPH PER LAYER: `moe_finish` + `gr_write`, launched AFTER the host has run the pool.**
     ///
@@ -185,7 +185,7 @@ struct SessionGraphs {
     /// inside `pre[l]` - the shared expert, and nothing else, because everything after the combine depends on
     /// `parts`.  **A per-layer CPU pool cannot be hidden behind a strictly serial residual chain**, which is
     /// why the CPU term is answered by Phase 3's VRAM cache and not by this pipeline.
-    cudaGraphExec_t* posts = nullptr;
+    hipGraphExec_t* posts = nullptr;
     bool captured = false;
     /// THE DEVICE ADDRESS THE GRAPHS WERE CAPTURED WITH.  The host loop copies each layer's expert outputs
     /// here before launching the next layer, and a graph bakes the POINTER, so it has to be this one.
@@ -228,9 +228,9 @@ struct SessionGraphs {
     ///
     /// Prefix 5 is captured the same way as the others, so that the difference between prefixes 4 and 5 is
     /// stage 4's execution only and carries no difference in launch setup.
-    cudaGraphExec_t* preP[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
-    cudaGraphExec_t* preA = nullptr;   ///< `half == 1`: gr_read -> attention -> gr_write   (the MIXER)
-    cudaGraphExec_t* preB = nullptr;   ///< `half == 2`: gr_read -> moe_route              (FFN front + ROUTER)
+    hipGraphExec_t* preP[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    hipGraphExec_t* preA = nullptr;   ///< `half == 1`: gr_read -> attention -> gr_write   (the MIXER)
+    hipGraphExec_t* preB = nullptr;   ///< `half == 2`: gr_read -> moe_route              (FFN front + ROUTER)
     bool split_captured = false;
 
     /// How many times `session_loop` has run.  `rings_mid_graph` and `ms_to_ring` are CUMULATIVE and the loop
@@ -389,7 +389,7 @@ using PoolFn = void (*)(void* user, const float* x_f, const int32_t* ids, const 
 struct SessionLoopScratch {
     float* y_miss = nullptr;        ///< pinned host staging for the pool's answer, `parts_bytes` long
     size_t parts_bytes = 0;
-    cudaEvent_t probe = nullptr;
+    hipEvent_t probe = nullptr;
 
     /// Allocates the buffers.  Call ONCE, at session setup.
     bool init(size_t parts_bytes_in, std::string& err);
@@ -414,7 +414,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 // Same kernels, same order per layer as `session_loop`, so the token is bitwise the same.  Without a VRAM expert
 // tier (the hit decision is a host step between ring and post) the caller falls back to `session_loop`.
 struct TokenGraph {
-    cudaGraphExec_t exec = nullptr;
+    hipGraphExec_t exec = nullptr;
     bool captured = false;
     int64_t n_layers = 0;
     const float* y_src = nullptr;    ///< the pinned host staging the graph's H2D copies read (baked in)

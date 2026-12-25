@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/ernie55/kernels/dspark.cu - ERNIE-5.5 DSpark speculative drafter CUDA kernels:
 //   - mhc_stream_mean: averages 4 mHC residual streams for target feature tap
 //   - dspark_kv_ctx_store: RMSNorm + plain 8M interleaved RoPE -> FP16 context ring
@@ -8,8 +10,8 @@
 
 #include "basalt/kernels/pdl.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <stdexcept>
 
@@ -27,21 +29,21 @@ constexpr int kArgmaxBlocks = 256;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += w32_shfl_xor(0xffffffffu, v, m);
     return v;
 }
 
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    for (int m = 16; m; m >>= 1) v = fmaxf(v, w32_shfl_xor(0xffffffffu, v, m));
     return v;
 }
 
 __device__ __forceinline__ void warp_argmax(float& val, int32_t& idx) {
 #pragma unroll
     for (int m = 16; m; m >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, val, m);
-        const int32_t oi = __shfl_xor_sync(0xffffffffu, idx, m);
+        const float ov = w32_shfl_xor(0xffffffffu, val, m);
+        const int32_t oi = w32_shfl_xor(0xffffffffu, idx, m);
         if (ov > val || (ov == val && oi < idx)) {
             val = ov;
             idx = oi;
@@ -380,8 +382,8 @@ __global__ void dspark_markov_q8_multimax_argmax_p1(const float* __restrict__ ba
             }
             float mb = 0.0f;
             for (int bb = 0; bb < nb; ++bb) {
-                const float db = __shfl_sync(0xffffffffu, d_val, base | bb);
-                const float sb = __shfl_sync(0xffffffffu, s_val, base | bb);
+                const float db = w32_shfl(0xffffffffu, d_val, base | bb);
+                const float sb = w32_shfl(0xffffffffu, s_val, base | bb);
                 mb = fmaf(db, sb, mb);
             }
             if (r < nr && sub == 0) {
@@ -444,14 +446,14 @@ __global__ void dspark_markov_q8_multimax_argmax_p1(const float* __restrict__ ba
 void mhc_stream_mean(const float* res, int n_tokens, int n_embd, float* out, int out_stride, void* stream) {
     if (n_tokens <= 0 || n_embd <= 0) return;
     const dim3 grid((n_embd + 255) / 256, n_tokens);
-    mhc_stream_mean_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(res, n_tokens, n_embd, out, out_stride);
+    mhc_stream_mean_kernel<<<grid, 256, 0, (hipStream_t) stream>>>(res, n_tokens, n_embd, out, out_stride);
 }
 
 void dspark_kv_ctx_store(const float* kv_in, const float* kv_norm_w, int64_t pos0, int n_tokens, int head_dim,
                          int win_cap, float rms_eps, const RopeTable& rt, uint16_t* ctx_ring_f16, void* stream) {
     if (n_tokens <= 0) return;
     const size_t smem = (size_t) (head_dim + 16) * sizeof(float);
-    bk::launch_pdl(dspark_kv_ctx_store_kernel, dim3((unsigned) n_tokens), dim3(256), smem, (cudaStream_t) stream,
+    bk::launch_pdl(dspark_kv_ctx_store_kernel, dim3((unsigned) n_tokens), dim3(256), smem, (hipStream_t) stream,
                    kv_in, kv_norm_w, pos0, head_dim, win_cap, rms_eps, rt, ctx_ring_f16);
 }
 
@@ -461,7 +463,7 @@ void dspark_swa_block_attn(const float* q, const uint16_t* ctx_ring_f16, const f
     if (n_block <= 0) return;
     if (head_dim % 64) throw std::runtime_error("ernie55 dspark_swa_block_attn: head_dim");
     const size_t smem = (size_t) (head_dim + win_size + n_block) * sizeof(float);
-    bk::launch_pdl(dspark_swa_block_attn_kernel, dim3(n_heads, n_block), dim3(256), smem, (cudaStream_t) stream,
+    bk::launch_pdl(dspark_swa_block_attn_kernel, dim3(n_heads, n_block), dim3(256), smem, (hipStream_t) stream,
                    q, ctx_ring_f16, block_kv, attn_sink, pos0, ctx_start, n_block, n_heads, head_dim, win_size,
                    win_cap, out);
 }
@@ -469,21 +471,21 @@ void dspark_swa_block_attn(const float* q, const uint16_t* ctx_ring_f16, const f
 void dspark_markov_multimax_argmax(const float* base_logits, const float* markov_bias, const float* mmr,
                                    const float* mmt, int n_vocab, float* scratch_val, int32_t* scratch_idx,
                                    int32_t* out_tok, void* stream) {
-    dspark_markov_multimax_argmax_p1<<<kArgmaxBlocks, 256, 0, (cudaStream_t) stream>>>(
+    dspark_markov_multimax_argmax_p1<<<kArgmaxBlocks, 256, 0, (hipStream_t) stream>>>(
         base_logits, markov_bias, mmr, mmt, n_vocab, scratch_val, scratch_idx);
-    dspark_markov_multimax_argmax_p2<<<1, kArgmaxBlocks, 0, (cudaStream_t) stream>>>(
+    dspark_markov_multimax_argmax_p2<<<1, kArgmaxBlocks, 0, (hipStream_t) stream>>>(
         scratch_val, scratch_idx, kArgmaxBlocks, out_tok);
 }
 
 void dspark_confidence(const float* conf_w, const float* hcout_row, const float* markov_embed, int n_embd, int rank,
                        float* out_conf, void* stream) {
-    dspark_confidence_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(conf_w, hcout_row, markov_embed, n_embd, rank,
+    dspark_confidence_kernel<<<1, 256, 0, (hipStream_t) stream>>>(conf_w, hcout_row, markov_embed, n_embd, rank,
                                                                    out_conf);
 }
 
 void dspark_conf_h(const float* conf_w, const float* hcout, int n_gen, int n_embd, float* out_conf_h, void* stream) {
     if (n_gen <= 0) return;
-    bk::launch_pdl(dspark_conf_h_kernel, dim3((unsigned) n_gen), dim3(256), 0, (cudaStream_t) stream, conf_w, hcout,
+    bk::launch_pdl(dspark_conf_h_kernel, dim3((unsigned) n_gen), dim3(256), 0, (hipStream_t) stream, conf_w, hcout,
                    n_embd, out_conf_h);
 }
 
@@ -491,7 +493,7 @@ void dspark_markov_q8_multimax_argmax(const float* base_logits, const void* mw2_
                                       const float* mmr, const float* mmt, int n_vocab, int rank, float* scratch_val,
                                       int32_t* scratch_idx, int32_t* out_tok, void* stream) {
     if (rank <= 0 || rank % 32) throw std::invalid_argument("ernie55 dspark_markov_q8_multimax_argmax: rank");
-    cudaStream_t st = (cudaStream_t) stream;
+    hipStream_t st = (hipStream_t) stream;
     const int nb = rank >> 5;
     const size_t me_bytes = ((size_t) rank * sizeof(float) + 15u) & ~size_t(15u);
     const size_t smem = me_bytes + (nb <= 8 ? (size_t) 32 * (size_t) nb * 34u : 0u);

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/glm5next/kernels/expert_sum.cu - see expert_sum.hpp.
 //
 // One block of the model's width per token of the window: a thread owns one channel of one token's row and walks the
@@ -6,7 +7,7 @@
 // any of them is used, which is what keeps the mapped host rows off the critical path.
 #include "models/glm5next/kernels/expert_sum.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstring>
 
@@ -58,19 +59,19 @@ __global__ void k_put_words(const PutWords s, int* __restrict__ dst, int n) {
 }  // namespace
 
 void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K, int n, float* out,
-                        cudaStream_t stream) {
+                        hipStream_t stream) {
     k_weighted_sum_block<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tokens), 256, 0, stream>>>(
         rows, w, n_tokens, K, n, out);
 }
 
 void weighted_sum_map(const float* rows, const int32_t* map, const float* w, int n_tokens, int K, int n, float* out,
-                      cudaStream_t stream) {
+                      hipStream_t stream) {
     if (n_tokens <= 0) return;
     k_weighted_sum_map<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tokens), 256, 0, stream>>>(rows, map, w, K, n,
                                                                                                     out);
 }
 
-void put_words(const void* src, void* dst, int n_words, cudaStream_t stream) {
+void put_words(const void* src, void* dst, int n_words, hipStream_t stream) {
     PutWords s;
     std::memcpy(s.w, src, (size_t) n_words * 4);
     k_put_words<<<1, kPutThreads, 0, stream>>>(s, (int*) dst, n_words);

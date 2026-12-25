@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/models/qwen4exp/decode/dflash2.hpp - the DFlash 2 block drafter on the GPU (the pack's `dflash2` section,
 // meta.dflash2; tools/convert/dflash2_attach.py).
 //
@@ -34,7 +35,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <algorithm>
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <mutex>
@@ -108,21 +109,21 @@ public:
 
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
     /// drafter's own stream and returns once it has run.
-    bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    bool commit(int lane, int sess, int row0, int n, int64_t pos, hipStream_t s, std::string& err);
     /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), and work
     /// queued on `s` from now on waits for it.  The window's rejected rows land at positions the next draft's block
     /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
     /// knows how many it keeps.
-    bool commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err);
+    bool commit_after(hipEvent_t after, int sess, int n, int64_t pos, hipStream_t s, std::string& err);
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
-    bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
+    bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, hipStream_t s,
                        std::string& err);
     /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
     /// When `draw` is non-null with temperature > 0, draws drafts from softmax(score / draw->temperature) and writes the
     /// exact top-k proposal distribution into last_q_ids_dev() / last_q_p_dev() for speculative rejection sampling.
-    bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
+    bool draft(int sess, int32_t anchor, int64_t pos, hipStream_t s, std::string& err,
                const kernels::CandidateDraw* draw = nullptr);
     const int32_t* last_ids_dev() const { return ids_; }
     const int32_t* last_q_ids_dev() const { return q_ids_; }
@@ -131,7 +132,7 @@ public:
     const int32_t* batch_q_ids_dev(int i) const { return q_ids_ + (size_t) i * (size_t) drafts() * (size_t) c_.top_k; }
     const float* batch_q_p_dev(int i) const { return q_p_ + (size_t) i * (size_t) drafts() * (size_t) c_.top_k; }
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
-    int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    int take(hipStream_t s, int32_t* ids, float* conf, int max_n);
     /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
     /// from anchor[i] at pos[i] takes rows [i * block, +block) of its pass's projections, its own rings in the attention.
     /// Every pass's drafts land in their own part of pinned memory, read by `take_batch` once `s` has run: the host
@@ -140,11 +141,11 @@ public:
     /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
     static constexpr int kPassRows = 320;
     int pass_slots() const { return std::max(1, std::min(kBatchSlots, kPassRows / c_.block)); }
-    bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err,
+    bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, hipStream_t s, std::string& err,
                      const kernels::CandidateDraw* draws = nullptr);
     /// Session i's drafts of the last draft_batch (i its index in that call; block - 1 of them, at most max_n); the
     /// first call syncs `s`.
-    int take_batch(int i, cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    int take_batch(int i, hipStream_t s, int32_t* ids, float* conf, int max_n);
 
     double ms_draft = 0;
     int64_t rounds = 0;
@@ -163,13 +164,13 @@ private:
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
     // many rows of a Q8 projection take q8_mma.hpp's tiles, picked from `table`
     void gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
-              const kernels::wgemm::Workspace& ws, cudaStream_t s,
+              const kernels::wgemm::Workspace& ws, hipStream_t s,
               kernels::q8mma::Table table = kernels::q8mma::Table::Split) const;
     void* dev(size_t bytes, bool& ok);
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
-    bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
+    bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, hipStream_t s,
                     std::string& err, const kernels::CandidateDraw* draws = nullptr);
-    void emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s);
+    void emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, hipStream_t s);
     void destroy_batch_graphs();
 
     Dflash2Config c_;
@@ -205,12 +206,12 @@ private:
     static constexpr int kStages = 4;
     Lane lane_[2];
     int kv_layers(const Lane& ln, int T) const;
-    void kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const;
-    cudaStream_t own_ = nullptr;   // lane 1's stream
-    cudaStream_t early_ = nullptr;   // commit_after's
-    cudaEvent_t early_done_ = nullptr;
+    void kv_project(Lane& ln, int T, int l0, int l1, hipStream_t s) const;
+    hipStream_t own_ = nullptr;   // lane 1's stream
+    hipStream_t early_ = nullptr;   // commit_after's
+    hipEvent_t early_done_ = nullptr;
     void* act_ = nullptr;
-    void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
+    void head_logits(const void* x_q8_1, int rows, hipStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
     float *x_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *tmp_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
@@ -246,7 +247,7 @@ private:
     bool batch_warmed_ = false;
     struct BatchGraph {
         std::vector<int> key;   // [out0, sess[0..count-1]]
-        cudaGraphExec_t exec = nullptr;
+        hipGraphExec_t exec = nullptr;
         bool tried = false;
     };
     std::vector<BatchGraph> batch_graphs_;

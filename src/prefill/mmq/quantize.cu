@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // SPDX-License-Identifier: MIT
 // Quantizes float activation rows to the block_q8_1_mmq layout, gathering rows through an index map.
 // llama.cpp commit 3cf03257f219afbe7334045ff7c6a06ac68c627d (https://github.com/ggml-org/llama.cpp),
@@ -5,6 +7,7 @@
 #include "quantize.cuh"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 static __device__ __forceinline__ signed char mmq_q8_clamp(const float v) {
@@ -19,12 +22,15 @@ template <mmq_q8_1_ds_layout ds_layout>
 static __global__ void quantize_mmq_q8_1(
         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int ne1, const int ne2) {
+        const int64_t ne0, const int ne1, const int ne2, const int nsl) {
 
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
 
-    const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*4;
+    // gfx906 port, round 4: nsl > 0: a flat grid, block = row * nsl + slice (a row's slices in consecutive workgroups)
+    const int64_t blk_x = nsl > 0 ? (int64_t) blockIdx.x / nsl : (int64_t) blockIdx.x;
+    const int64_t blk_y = nsl > 0 ? (int64_t) blockIdx.x % nsl : (int64_t) blockIdx.y;
+    const int64_t i0 = ((int64_t)blockDim.x*blk_y + threadIdx.x)*4;
 
     if (i0 >= ne0) {
         return;
@@ -35,7 +41,7 @@ static __global__ void quantize_mmq_q8_1(
 
     const int64_t i2  = blockIdx.z % ne2;
     const int64_t i3  = blockIdx.z / ne2;
-    const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
+    const int64_t i01 = ids ? ids[blk_x] : blk_x;
     const int64_t base_idx = i3*s03 + i2*s02 + i01*s01;
 
     const float4 * x4 = (const float4 *) x;
@@ -54,7 +60,7 @@ static __global__ void quantize_mmq_q8_1(
     // Exchange max. abs. value between vals_per_scale/4 threads.
 #pragma unroll
     for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        amax = fmaxf(amax, w32_shfl_xor(0xFFFFFFFF, amax, offset, WARP_SIZE));
     }
 
     float d = 0.0f;
@@ -80,13 +86,13 @@ static __global__ void quantize_mmq_q8_1(
         int isum = (int) q.x + (int) q.y + (int) q.z + (int) q.w;
 #pragma unroll
         for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-            isum += __shfl_xor_sync(0xFFFFFFFF, isum, offset, WARP_SIZE);
+            isum += w32_shfl_xor(0xFFFFFFFF, isum, offset, WARP_SIZE);
         }
         sum = d * (float) isum;
     }
 
     const int64_t ib0 = blockIdx.z*((int64_t)gridDim.x*gridDim.y*blockDim.x/QK8_1); // first block of channel
-    const int64_t ib  = ib0 + k_block*ne1 + blockIdx.x;
+    const int64_t ib  = ib0 + k_block*ne1 + blk_x;
 
     // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
     char4 * yqs4 = (char4 *) y[ib].qs;
@@ -111,26 +117,31 @@ static __global__ void quantize_mmq_q8_1(
 void quantize_mmq_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, const ggml_type type_x,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, hipStream_t stream) {
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
 
     // ne1 tends to assume the highest values, therefore use it as the "x" dimension of the CUDA grid:
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
-    const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
+    static const bool flat = [] {
+        const char * e = getenv("BASALT_QUANT_FLAT");
+        return !(e && e[0] == '0');
+    }();
+    const int nsl = flat ? (int) block_num_y : 0;
+    const dim3 num_blocks = flat ? dim3((unsigned) (ne1 * block_num_y), 1, ne2*ne3) : dim3(ne1, block_num_y, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     switch (mmq_get_q8_1_ds_layout(type_x)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4><<<num_blocks, block_size, 0, stream>>>(
-                x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+                x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, nsl);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4><<<num_blocks, block_size, 0, stream>>>(
-                x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+                x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, nsl);
             break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6><<<num_blocks, block_size, 0, stream>>>(
-                x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
+                x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, nsl);
             break;
     }
 }
@@ -195,7 +206,7 @@ static __global__ void swiglu_clamped_quantize_mmq_q8_1(
 
 #pragma unroll
     for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        amax = fmaxf(amax, w32_shfl_xor(0xFFFFFFFF, amax, offset, WARP_SIZE));
     }
 
     float d = 0.0f;
@@ -220,7 +231,7 @@ static __global__ void swiglu_clamped_quantize_mmq_q8_1(
         int isum = (int) q.x + (int) q.y + (int) q.z + (int) q.w;
 #pragma unroll
         for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
-            isum += __shfl_xor_sync(0xFFFFFFFF, isum, offset, WARP_SIZE);
+            isum += w32_shfl_xor(0xFFFFFFFF, isum, offset, WARP_SIZE);
         }
         sum = d * (float) isum;
     }
@@ -253,7 +264,7 @@ void swiglu_clamped_quantize_mmq_q8_1_cuda(
         const float * gate, const float * up, void * vy, const ggml_type type_x,
         const int64_t ne00, const int64_t ne0, const int64_t rows, const float limit,
         const uint8_t * const * tail_ptrs, const uint8_t * tail_blobs, const size_t tail_stride, const size_t tail_off,
-        const int32_t * tail_bounds, const int tail_n, cudaStream_t stream) {
+        const int32_t * tail_bounds, const int tail_n, hipStream_t stream) {
     if (rows <= 0 || ne00 <= 0) return;
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);

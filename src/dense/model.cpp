@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -23,11 +24,11 @@
 namespace basalt::dense {
 
 Arena::~Arena() {
-    if (base_ && owned_) cudaFree(base_);
+    if (base_ && owned_) hipFree(base_);
 }
 
 void Arena::adopt(void* base, size_t bytes) {
-    if (base_ && owned_) cudaFree(base_);
+    if (base_ && owned_) hipFree(base_);
     base_ = static_cast<uint8_t*>(base);
     size_ = bytes;
     used_ = 0;
@@ -35,13 +36,13 @@ void Arena::adopt(void* base, size_t bytes) {
 }
 
 bool Arena::reserve(size_t bytes) {
-    if (base_ && owned_) cudaFree(base_);
+    if (base_ && owned_) hipFree(base_);
     owned_ = true;
     base_ = nullptr;
     size_ = used_ = 0;
     if (bytes == 0) return true;
-    if (cudaMalloc(&base_, bytes) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipMalloc(&base_, bytes) != hipSuccess) {
+        hipGetLastError();
         base_ = nullptr;
         return false;
     }
@@ -197,9 +198,9 @@ bool decode_drafter(Model& m, std::string& err) {
         void* w = const_cast<void*>(l.w);
         const int rows = l.rows, cols = l.cols;
         steps.push_back([=](void* tmp) {
-            if (basalt::core::device_copy(tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
+            if (basalt::core::device_copy(tmp, w, n, hipMemcpyDeviceToDevice) != hipSuccess) return false;
             kernels::wgemm::q8_planes(tmp, rows, cols, w, nullptr);
-            return cudaDeviceSynchronize() == cudaSuccess;
+            return hipDeviceSynchronize() == hipSuccess;
         });
         l.type = kTypeQ8P;
         return true;
@@ -207,7 +208,7 @@ bool decode_drafter(Model& m, std::string& err) {
     auto copy = [&](Linear& l) -> bool {
         if (!q8(l)) return true;
         void* p = nullptr;
-        if (cudaMalloc(&p, bytes(l)) != cudaSuccess) return false;
+        if (hipMalloc(&p, bytes(l)) != hipSuccess) return false;
         m.owned.push_back(p);
         const void* w = l.w;
         const int rows = l.rows, cols = l.cols;
@@ -226,14 +227,14 @@ bool decode_drafter(Model& m, std::string& err) {
         const size_t n = bytes(l);
         tmp_bytes = std::max(tmp_bytes, n);
         void* sc = nullptr;
-        if (cudaMalloc(&sc, 16) != cudaSuccess) return false;
+        if (hipMalloc(&sc, 16) != hipSuccess) return false;
         m.owned.push_back(sc);
         void* w = const_cast<void*>(l.w);
         const int rows = l.rows, cols = l.cols;
         steps.push_back([=](void* tmp) {
-            if (basalt::core::device_copy(tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
+            if (basalt::core::device_copy(tmp, w, n, hipMemcpyDeviceToDevice) != hipSuccess) return false;
             kernels::nvfp4p::from_q8(tmp, rows, cols, w, (float*) sc, nullptr);
-            return cudaDeviceSynchronize() == cudaSuccess;
+            return hipDeviceSynchronize() == hipSuccess;
         });
         l.scale = (const float*) sc;
         l.type = kTypeNvfp4Planes;
@@ -248,8 +249,8 @@ bool decode_drafter(Model& m, std::string& err) {
             for (Linear* l : {&D.k, &D.v}) {
                 void* p = nullptr;
                 void* sc = nullptr;
-                if (!q8(*l) || cudaMalloc(&p, kernels::nvfp4p::bytes(l->rows, l->cols)) != cudaSuccess ||
-                    cudaMalloc(&sc, 16) != cudaSuccess) {
+                if (!q8(*l) || hipMalloc(&p, kernels::nvfp4p::bytes(l->rows, l->cols)) != hipSuccess ||
+                    hipMalloc(&sc, 16) != hipSuccess) {
                     ok = false;
                     break;
                 }
@@ -302,8 +303,8 @@ bool decode_drafter(Model& m, std::string& err) {
     for (const Linear& l : bd.fc) need({&l});
     if (need_p > m.ws.w8.partial_floats || need_t > m.ws.w8.tickets_n) {
         void *p = nullptr, *t = nullptr;
-        if (cudaMalloc(&p, std::max<size_t>(need_p, 1) * 4) != cudaSuccess || cudaMalloc(&t, need_t * 4) != cudaSuccess ||
-            cudaMemset(t, 0, need_t * 4) != cudaSuccess) {
+        if (hipMalloc(&p, std::max<size_t>(need_p, 1) * 4) != hipSuccess || hipMalloc(&t, need_t * 4) != hipSuccess ||
+            hipMemset(t, 0, need_t * 4) != hipSuccess) {
             err = m.o.arch + ": out of device memory for the drafter's workspace";
             return false;
         }
@@ -322,11 +323,11 @@ bool decode_drafter(Model& m, std::string& err) {
 bool attach_drafter(Model& m, std::string& err) {
     if (m.drafter_steps.empty()) return true;
     void* tmp = nullptr;
-    bool ok = m.drafter_tmp == 0 || cudaMalloc(&tmp, m.drafter_tmp) == cudaSuccess;
+    bool ok = m.drafter_tmp == 0 || hipMalloc(&tmp, m.drafter_tmp) == hipSuccess;
     for (const auto& step : m.drafter_steps) ok = ok && step(tmp);
-    if (tmp) cudaFree(tmp);
+    if (tmp) hipFree(tmp);
     m.drafter_steps.clear();
-    if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
+    if (!ok || hipDeviceSynchronize() != hipSuccess) {
         err = m.o.arch + ": laying out the block drafter for decode windows failed";
         return false;
     }
@@ -403,26 +404,26 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
 }
 
 Model::~Model() {
-    if (pre_stream) cudaStreamDestroy(pre_stream);
-    if (clear_stream) cudaStreamDestroy(clear_stream);
-    if (pre_in) cudaEventDestroy(pre_in);
-    if (pre_out) cudaEventDestroy(pre_out);
-    for (cudaEvent_t e : pace)
-        if (e) cudaEventDestroy(e);
-    if (gate_side) cudaStreamDestroy(gate_side);
-    if (gate_fork) cudaEventDestroy(gate_fork);
-    if (gate_join) cudaEventDestroy(gate_join);
-    if (ffn_side) cudaStreamDestroy(ffn_side);
-    if (ffn_fork) cudaEventDestroy(ffn_fork);
-    if (ffn_join) cudaEventDestroy(ffn_join);
-    if (stage_side) cudaStreamDestroy(stage_side);
-    if (stage_free) cudaEventDestroy(stage_free);
-    if (stage_ready) cudaEventDestroy(stage_ready);
-    for (void* p : owned) cudaFree(p);
+    if (pre_stream) hipStreamDestroy(pre_stream);
+    if (clear_stream) hipStreamDestroy(clear_stream);
+    if (pre_in) hipEventDestroy(pre_in);
+    if (pre_out) hipEventDestroy(pre_out);
+    for (hipEvent_t e : pace)
+        if (e) hipEventDestroy(e);
+    if (gate_side) hipStreamDestroy(gate_side);
+    if (gate_fork) hipEventDestroy(gate_fork);
+    if (gate_join) hipEventDestroy(gate_join);
+    if (ffn_side) hipStreamDestroy(ffn_side);
+    if (ffn_fork) hipEventDestroy(ffn_fork);
+    if (ffn_join) hipEventDestroy(ffn_join);
+    if (stage_side) hipStreamDestroy(stage_side);
+    if (stage_free) hipEventDestroy(stage_free);
+    if (stage_ready) hipEventDestroy(stage_ready);
+    for (void* p : owned) hipFree(p);
     vision_detach();
-    if (ws_done) cudaEventDestroy(ws_done);
-    for (cudaEvent_t e : commit_ev)
-        if (e) cudaEventDestroy(e);
+    if (ws_done) hipEventDestroy(ws_done);
+    for (hipEvent_t e : commit_ev)
+        if (e) hipEventDestroy(e);
 }
 
 bool Model::vision_attach(int tokens, std::string& err) {
@@ -433,8 +434,8 @@ bool Model::vision_attach(int tokens, std::string& err) {
     const size_t need = encoder->arena_bytes(tokens);
     if (enc_arena && enc_bytes >= need) return true;
     vision_detach();
-    if (cudaMalloc(&enc_arena, need) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipMalloc(&enc_arena, need) != hipSuccess) {
+        hipGetLastError();
         enc_arena = nullptr;
         err = o.arch + ": no device memory for the image encoder (" + std::to_string((unsigned long long) (need >> 20)) + " MiB)";
         return false;
@@ -450,7 +451,7 @@ bool Model::vision_attach(int tokens, std::string& err) {
 void Model::vision_detach() {
     if (!enc_arena) return;
     if (encoder) encoder->detach();
-    cudaFree(enc_arena);
+    hipFree(enc_arena);
     enc_arena = nullptr;
     enc_bytes = 0;
 }
@@ -467,8 +468,8 @@ bool decode_planes(Model& m, std::string& err) {
             std::vector<unsigned long long> t(E);
             for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (L.experts + e * blob);
             void* p = nullptr;
-            if (cudaMalloc(&p, E * 8) != cudaSuccess || cudaMemcpy(p, t.data(), E * 8, cudaMemcpyHostToDevice) != cudaSuccess) {
-                if (p) cudaFree(p);
+            if (hipMalloc(&p, E * 8) != hipSuccess || hipMemcpy(p, t.data(), E * 8, hipMemcpyHostToDevice) != hipSuccess) {
+                if (p) hipFree(p);
                 return false;
             }
             m.owned.push_back(p);
@@ -492,7 +493,7 @@ bool decode_planes(Model& m, std::string& err) {
         if (!l.w || l.type != 8 || l.cols % 256 != 0 || l.rows <= 0) return;
         const size_t n = (size_t) l.rows * (size_t) l.cols / 32 * 34;
         void* p = nullptr;
-        if (cudaMalloc(&p, n) != cudaSuccess) {
+        if (hipMalloc(&p, n) != hipSuccess) {
             ok = false;
             return;
         }
@@ -519,8 +520,8 @@ bool decode_planes(Model& m, std::string& err) {
         const int64_t nv = mtp_vocab(m);
         if (hd.type == kTypeF8 && hd.row_scales && nv < m.g.n_vocab && kernels::nvfp4p::fits(nv, hd.cols)) {
             void *p = nullptr, *sc = nullptr;
-            if (cudaMalloc(&p, kernels::nvfp4p::bytes(nv, hd.cols)) != cudaSuccess || cudaMalloc(&sc, 16) != cudaSuccess) {
-                if (p) cudaFree(p);
+            if (hipMalloc(&p, kernels::nvfp4p::bytes(nv, hd.cols)) != hipSuccess || hipMalloc(&sc, 16) != hipSuccess) {
+                if (p) hipFree(p);
                 err = m.o.arch + ": out of device memory for the drafter's head";
                 return false;
             }
@@ -580,8 +581,8 @@ bool decode_planes(Model& m, std::string& err) {
     }
     if (need_p > m.ws.w8.partial_floats || need_t > m.ws.w8.tickets_n) {
         void *p = nullptr, *t = nullptr;
-        if (cudaMalloc(&p, std::max<size_t>(need_p, 1) * 4) != cudaSuccess || cudaMalloc(&t, need_t * 4) != cudaSuccess ||
-            cudaMemset(t, 0, need_t * 4) != cudaSuccess) {
+        if (hipMalloc(&p, std::max<size_t>(need_p, 1) * 4) != hipSuccess || hipMalloc(&t, need_t * 4) != hipSuccess ||
+            hipMemset(t, 0, need_t * 4) != hipSuccess) {
             err = m.o.arch + ": out of device memory for the decode windows' workspace";
             return false;
         }
@@ -601,16 +602,16 @@ bool Model::ready_products(std::string& err) {
     mmq = std::make_unique<prefill::mmq::Context>();
     mmq_chunk = std::make_unique<prefill::mmq::Context>();
     int lo = 0, hi = 0;
-    cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&clear_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
-        cudaEventCreateWithFlags(&pre_in, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&pre_out, cudaEventDisableTiming) != cudaSuccess) {
+    hipDeviceGetStreamPriorityRange(&lo, &hi);
+    if (hipStreamCreateWithPriority(&pre_stream, hipStreamNonBlocking, hi) != hipSuccess ||
+        hipStreamCreateWithPriority(&clear_stream, hipStreamNonBlocking, hi) != hipSuccess ||
+        hipEventCreateWithFlags(&pre_in, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&pre_out, hipEventDisableTiming) != hipSuccess) {
         err = o.arch + ": creating the prompt stream failed";
         return false;
     }
-    for (cudaEvent_t& e : pace)
-        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+    for (hipEvent_t& e : pace)
+        if (hipEventCreateWithFlags(&e, hipEventDisableTiming) != hipSuccess) {
             err = o.arch + ": creating the prompt stream failed";
             return false;
         }
@@ -650,7 +651,7 @@ bool Model::ensure_chunk(std::string& err) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
         const bool fixed = split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
-        if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
+        if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == hipSuccess && free_b >= kChunkHeadroom))) break;
         if (fixed) {
             err = o.arch + ": out of device memory for the prompt workspaces";
             return false;
@@ -713,7 +714,7 @@ bool Model::ensure_chunk(std::string& err) {
         return false;
     }
     prefill::mmq::iota(b.iota, (int64_t) T, nullptr);
-    if (cudaDeviceSynchronize() != cudaSuccess) {
+    if (hipDeviceSynchronize() != hipSuccess) {
         err = o.arch + ": preparing the prompt kernels failed";
         return false;
     }
@@ -802,7 +803,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
 
 ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::string& err) {
     ModelPtr m(new Model());
-    cudaGetDevice(&m->dev);
+    hipGetDevice(&m->dev);
     m->home = m->dev;
     m->g = g;
     m->w = w;
@@ -824,15 +825,15 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": --kv k8v5 needs 256-wide heads (the Hadamard transform) and every cell on the card (no --kv-resident)";
         return nullptr;
     }
-    if (cudaEventCreateWithFlags(&m->ws_done, cudaEventDisableTiming) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (hipEventCreateWithFlags(&m->ws_done, hipEventDisableTiming) != hipSuccess) {
+        (void) hipGetLastError();
         err = o.arch + ": creating the workspace sync event failed";
         return nullptr;
     }
     m->commit_ev.assign(2 * kBatch, nullptr);
-    for (cudaEvent_t& e : m->commit_ev)
-        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-            (void) cudaGetLastError();
+    for (hipEvent_t& e : m->commit_ev)
+        if (hipEventCreateWithFlags(&e, hipEventDisableTiming) != hipSuccess) {
+            (void) hipGetLastError();
             err = o.arch + ": creating the commit events failed";
             return nullptr;
         }
@@ -933,17 +934,17 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         b.rec_gate = a.take<float>(ng * W * (size_t) g.gdn_v_heads);
         b.rec_beta = a.take<float>(ng * W * (size_t) g.gdn_v_heads);
         b.gab = a.take<float>(2 * W * (size_t) g.gdn_v_heads);
-        if (cudaStreamCreateWithPriority(&m->gate_side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
-            cudaEventCreateWithFlags(&m->gate_fork, cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&m->gate_join, cudaEventDisableTiming) != cudaSuccess) {
+        if (hipStreamCreateWithPriority(&m->gate_side, hipStreamNonBlocking, decode_priority()) != hipSuccess ||
+            hipEventCreateWithFlags(&m->gate_fork, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&m->gate_join, hipEventDisableTiming) != hipSuccess) {
             err = o.arch + ": creating the GDN gate stream failed";
             return nullptr;
         }
     }
     if (g.moe_experts > 0 &&
-        (cudaStreamCreateWithPriority(&m->ffn_side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
-         cudaEventCreateWithFlags(&m->ffn_fork, cudaEventDisableTiming) != cudaSuccess ||
-         cudaEventCreateWithFlags(&m->ffn_join, cudaEventDisableTiming) != cudaSuccess)) {
+        (hipStreamCreateWithPriority(&m->ffn_side, hipStreamNonBlocking, decode_priority()) != hipSuccess ||
+         hipEventCreateWithFlags(&m->ffn_fork, hipEventDisableTiming) != hipSuccess ||
+         hipEventCreateWithFlags(&m->ffn_join, hipEventDisableTiming) != hipSuccess)) {
         err = o.arch + ": creating the shared expert stream failed";
         return nullptr;
     }
@@ -954,7 +955,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         return nullptr;
     }
     // rows past a window's last stay finite: they are quantized with it
-    if (cudaMemset(b.x, 0, a.mark()) != cudaSuccess) {   // b.x is the arena's first buffer
+    if (hipMemset(b.x, 0, a.mark()) != hipSuccess) {   // b.x is the arena's first buffer
         err = o.arch + ": clearing the decode scratch failed";
         return nullptr;
     }
@@ -963,11 +964,11 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         // the prompt chunks' VRAM copy of one layer's far cells, laid out as a session's far buffers
         const size_t cells = (size_t) (o.max_context - kept) * g.n_kv * g.head_dim;
         void* p = nullptr;
-        if (cudaMalloc(&p, (size_t) (o.max_context - kept) * cell_bytes(g, o.kv_format())) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&m->stage_side, cudaStreamNonBlocking) != cudaSuccess ||
-            cudaEventCreateWithFlags(&m->stage_free, cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&m->stage_ready, cudaEventDisableTiming) != cudaSuccess) {
-            if (p) cudaFree(p);
+        if (hipMalloc(&p, (size_t) (o.max_context - kept) * cell_bytes(g, o.kv_format())) != hipSuccess ||
+            hipStreamCreateWithFlags(&m->stage_side, hipStreamNonBlocking) != hipSuccess ||
+            hipEventCreateWithFlags(&m->stage_free, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&m->stage_ready, hipEventDisableTiming) != hipSuccess) {
+            if (p) hipFree(p);
             err = o.arch + ": out of device memory for the streamed K/V's prompt copy";
             return nullptr;
         }
@@ -987,7 +988,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     if (o.kv_fp4 && g.attn_layers() > 0) {
         const size_t cells = (size_t) o.max_context * g.n_kv * g.head_dim;
         void* p = nullptr;
-        if (cudaMalloc(&p, (size_t) o.max_context * cell_bytes(g, 1)) != cudaSuccess) {
+        if (hipMalloc(&p, (size_t) o.max_context * cell_bytes(g, 1)) != hipSuccess) {
             err = o.arch + ": out of device memory for the NVFP4 cache's prompt copy";
             return nullptr;
         }
@@ -998,7 +999,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         m->kv8.vs = m->kv8.ks + cells / 64;
     }
     if (!decode_drafter(*m, err) || !decode_planes(*m, err)) return nullptr;
-    if (!m->ready_products(err) || cudaDeviceSynchronize() != cudaSuccess) {
+    if (!m->ready_products(err) || hipDeviceSynchronize() != hipSuccess) {
         if (err.empty()) err = o.arch + ": readying the products failed";
         return nullptr;
     }

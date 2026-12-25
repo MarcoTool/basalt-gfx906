@@ -1,10 +1,11 @@
+#include "hip/hip_runtime.h"
 // Parity test of the DeepSeek-V4.1 attention index side (window ring, compressor, indexer) at the real geometry:
 // random inputs against a double-precision host reference with the cache roundings, the packed window rows against the
 // CPU packing byte for byte, independence from the call width T and the position, and a microbench.
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "test_util.hpp"
 
-#include <cuda_fp16.h>
+#include <hip/hip_fp16.h>
 
 #include <algorithm>
 #include <deque>
@@ -112,7 +113,7 @@ void test_kv_window(Verdict& v) {
             kv_window(draw.p + (size_t) b * kLatent, dw.p, dpos.p + b, 4, 1e-20f, dfreq.p, dout.p + (size_t) b * kLatent, ring.p, g_fmt, nullptr);
         for (int i = 0; i < N; ++i)
             kv_window(draw.p + (size_t) i * kLatent, dw.p, dpos.p + i, 1, 1e-20f, dfreq.p, dout1.p + (size_t) i * kLatent, ring1.p, g_fmt, nullptr);
-        check(cudaDeviceSynchronize(), "kv_window");
+        check(hipDeviceSynchronize(), "kv_window");
         const auto got = dout.down(), got1 = dout1.down();
         std::vector<double> ref;
         for (int i = 0; i < N; ++i) {
@@ -183,7 +184,7 @@ void test_frozen(Verdict& v) {
         Dev<float> y((size_t) kMaxT * sh[1]);
         for (int T : {1, 2, 3, 5, 8}) {
             gemv_bf16(w.p, dx.p, T, sh[0], sh[1], y.p, nullptr);
-            check(cudaDeviceSynchronize(), "gemv_bf16");
+            check(hipDeviceSynchronize(), "gemv_bf16");
             const auto got = y.down();
             hg = fnv(hg, got.data(), (size_t) T * sh[1] * sizeof(float));
         }
@@ -218,7 +219,7 @@ void test_frozen(Verdict& v) {
                     off += q;
                 }
             }
-            check(cudaDeviceSynchronize(), "compress frozen");
+            check(hipDeviceSynchronize(), "compress frozen");
             const auto rk = st.ckv.down(), ri = st.cik.down();
             const auto sk = st.skv.down(), ss = st.ssc.down();
             hc = fnv(hc, rk.data(), rk.size());
@@ -260,7 +261,7 @@ void test_compress(Verdict& v) {
             a.state_kv = st.skv.p; a.state_score = st.ssc.p; a.comp_kv = st.ckv.p; a.comp_ik = st.cik.p; a.format = g_fmt;
             int off = 0;
             for (int n : part) { compress(a, dx.p + (size_t) off * D, dpos.p + off, n, ws.p, nullptr); off += n; }
-            check(cudaDeviceSynchronize(), "compress");
+            check(hipDeviceSynchronize(), "compress");
             outs.push_back(st.ckv.down());
             outk.push_back(st.cik.down());
         }
@@ -281,7 +282,7 @@ void test_compress(Verdict& v) {
                 compress_window_commit(a, dpos.p + off, q, ws.p, nullptr);
                 off += q;
             }
-            check(cudaDeviceSynchronize(), "compress_window");
+            check(hipDeviceSynchronize(), "compress_window");
             v.expect(st.ckv.down() == outs[0], "compress_window with rejected tails equals compress (latents)");
             v.expect(st.cik.down() == outk[0], "compress_window with rejected tails equals compress (index keys)");
         }
@@ -445,7 +446,7 @@ void test_indexer(Verdict& v) {
             if (mode == 2) { b.cand_ids = cand.p + (size_t) t * kMaxCandBlocks; b.cand_n = cn.p + t; }
             indexer_select(b, dqr.p + (size_t) t * 1280, dx.p + (size_t) t * D, dpos.p + t, 1, ws.p, nullptr);
         }
-        check(cudaDeviceSynchronize(), "indexer");
+        check(hipDeviceSynchronize(), "indexer");
         const auto gid = ids.down(), gn = nvld.down(), gid1 = ids1.down(), gn1 = n1.down(), gc = cand.down(), gcn = cn.down(), gc1 = c1.down(), gcn1 = cn1.down();
         std::printf("[%s] indexer mode %s:\n", packed() ? "fp8" : "fp16", mode == 0 ? "Full" : mode == 1 ? "Level1" : "Level2");
         v.expect(gid == gid1 && gn == gn1, "indexer ids independent of T");
@@ -497,7 +498,7 @@ void test_indexer(Verdict& v) {
             ref_a.out_ids = ids8_ref.p + (size_t) t * kTopK; ref_a.out_n = n8_ref.p + t;
             indexer_select(ref_a, dqr8.p + (size_t) t * 1280, dx8.p + (size_t) t * D, dpos8.p + t, 1, ws.p, nullptr);
         }
-        check(cudaDeviceSynchronize(), "indexer T=1 ref");
+        check(hipDeviceSynchronize(), "indexer T=1 ref");
         const auto ref_ids = ids8_ref.down(), ref_n = n8_ref.down(), ref_c = cand8_ref.down(), ref_cn = cn8_ref.down();
         for (int Tw : {2, 3, 6, 8}) {
             IndexerArgs wa = ref_a;
@@ -505,7 +506,7 @@ void test_indexer(Verdict& v) {
             wa.cand_n = mode == 2 ? cn8_ref.p : cn8.p;
             wa.out_ids = ids8.p; wa.out_n = n8.p;
             indexer_select(wa, dqr8.p, dx8.p, dpos8.p, Tw, ws.p, nullptr);
-            check(cudaDeviceSynchronize(), "indexer width check");
+            check(hipDeviceSynchronize(), "indexer width check");
             const auto gids = ids8.down(), gn = n8.down();
             v.expect(std::equal(gids.begin(), gids.begin() + (size_t) Tw * kTopK, ref_ids.begin()) &&
                          std::equal(gn.begin(), gn.begin() + Tw, ref_n.begin()),
@@ -549,7 +550,7 @@ void test_top_rows(Verdict& v) {
                 Dev<char> ws(top_rows_workspace_bytes(cap));
                 top_rows(ds.p, cap, K, a.p, std::max(K, 2048), na.p, pos.p, 1, 0, nullptr, nullptr);
                 top_rows(ds.p, cap, K, b.p, std::max(K, 2048), nb.p, pos.p, 1, 0, ws.p, nullptr);
-                check(cudaDeviceSynchronize(), "top_rows");
+                check(hipDeviceSynchronize(), "top_rows");
                 const auto ga = a.down(), gb = b.down(), gna = na.down(), gnb = nb.down();
                 if (ga != gb || gna != gnb) std::printf("  top_rows differs: n=%d K=%d kind=%d (%d vs %d)\n", n, K, kind, gna[0], gnb[0]);
                 v.expect(ga == gb && gna == gnb, "top_rows many blocks = one block");
@@ -687,8 +688,8 @@ void test_kv_window_batch(Verdict& v) {
         seg_pos.emplace_back(sp);
         ring_ref.emplace_back((size_t) kWindowSlots * rb);
         ring_bat.emplace_back((size_t) kWindowSlots * rb);
-        cudaMemset(ring_ref.back().p, 0, (size_t) kWindowSlots * rb);
-        cudaMemset(ring_bat.back().p, 0, (size_t) kWindowSlots * rb);
+        hipMemset(ring_ref.back().p, 0, (size_t) kWindowSlots * rb);
+        hipMemset(ring_bat.back().p, 0, (size_t) kWindowSlots * rb);
     }
     Dev<float> draw(raw), dnw(nw), dfreq(freq);
     Dev<int32_t> dqpos(qpos);
@@ -699,7 +700,7 @@ void test_kv_window_batch(Verdict& v) {
         for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
     }
     kv_window_batch(draw.p, dnw.p, dqpos.p, R, 1e-20f, dfreq.p, kb, g_fmt, nullptr);
-    cudaDeviceSynchronize();
+    hipDeviceSynchronize();
     bool ok = true;
     for (int i = 0; i < kSegs; ++i) {
         const auto a = ring_ref[i].down(), b = ring_bat[i].down();
@@ -707,6 +708,50 @@ void test_kv_window_batch(Verdict& v) {
     }
     std::printf("[%s] kv_window_batch 8 segs R=%d: %s\n", g_fmt == CacheFormat::Fp8 ? "fp8" : "fp16", R, ok ? "bitwise" : "DIFF");
     v.expect(ok, "kv_window_batch bitwise parity");
+}
+
+// HIP port: the indexer of the current cache format (g_fmt) on its own key rows, Full and Level1, for the fp8 / fp16
+// comparison (the FP4p dot4 scorer against the fp16 idx_score_kernel)
+void bench_format() {
+    const auto freq = make_table(true);
+    Dev<uint16_t> wq(rand_bf16((size_t) kIdxHeads * kIdxDim * 1280, 41, 0.03f)), wp(rand_bf16((size_t) kIdxHeads * D, 42, 0.03f));
+    Dev<float> qr(randn((size_t) kMaxT * 1280, 44, 1.f)), x(randn((size_t) kMaxT * D, 45, 1.f)), dfreq(freq);
+    Dev<int32_t> ids((size_t) kMaxT * kTopK), nn(kMaxT), cand((size_t) kMaxT * kMaxCandBlocks), cn(kMaxT);
+    for (int n : {256, 2048, 16384, 98304}) {
+        Dev<uint8_t> dik(key_rows(n, 43));
+        std::vector<int32_t> posv(kMaxT);
+        for (int i = 0; i < kMaxT; ++i) posv[i] = n - kMaxT + i;
+        Dev<int32_t> dpos(posv);
+        Dev<char> ws(indexer_workspace_bytes(n));
+        for (int T : {1, 4}) {
+            for (IndexMode m : {IndexMode::Full, IndexMode::Level1}) {
+                IndexerArgs a;
+                a.mode = m; a.ratio = 1; a.n_comp = n; a.w_q = wq.p; a.w_proj = wp.p; a.rope_freq = dfreq.p; a.format = g_fmt;
+                a.comp_ik = dik.p; a.cand_ids = cand.p; a.cand_n = cn.p; a.out_ids = ids.p; a.out_n = nn.p;
+                char name[80];
+                std::snprintf(name, sizeof name, "[%s] indexer %s T=%d n=%d", packed() ? "fp8" : "fp16", m == IndexMode::Full ? "Full" : "Level1", T, n);
+                bench_line(name, bench_us([&] { indexer_select(a, qr.p, x.p, dpos.p + (kMaxT - T), T, ws.p, nullptr); }, 100),
+                           (double) n * (packed() ? kIdxRowBytes : kIdxDim * 2) * T);
+            }
+        }
+    }
+    // the writers of this format: compress (ratio 2: its products, the compressor, the index key) and kv_window
+    Dev<uint16_t> wkv(rand_bf16((size_t) kLatent * D, 46, 0.02f)), wg(rand_bf16((size_t) kLatent * D, 47, 0.02f)), wik(rand_bf16((size_t) kIdxDim * kLatent, 48, 0.05f));
+    Dev<float> nw(randn(kLatent, 49, 1.f, 1.f)), nk(randn(kIdxDim, 50, 1.f, 1.f));
+    CompState st(2, 64);
+    CompressArgs c;
+    c.ratio = 2; c.w_kv = wkv.p; c.w_gate = wg.p; c.norm_w = nw.p; c.w_idx_k = wik.p; c.idx_k_norm_w = nk.p; c.rope_freq = dfreq.p;
+    c.state_kv = st.skv.p; c.state_score = st.ssc.p; c.comp_kv = st.ckv.p; c.comp_ik = st.cik.p; c.format = g_fmt;
+    Dev<char> cws(compress_workspace_bytes());
+    Dev<int32_t> cpos(std::vector<int32_t>{1, 2, 3, 4});
+    const char* f = packed() ? "fp8" : "fp16";
+    char name[80];
+    std::snprintf(name, sizeof name, "[%s] compress ratio 2 T=1", f);
+    bench_line(name, bench_us([&] { compress(c, x.p, cpos.p, 1, cws.p, nullptr); }, 200), 2.0 * kLatent * D * 2);
+    Dev<float> raw(randn(4 * kLatent, 51, 1.f)), out(4 * kLatent);
+    Dev<uint8_t> ring((size_t) kWindowSlots * WRB());
+    std::snprintf(name, sizeof name, "[%s] kv_window T=1", f);
+    bench_line(name, bench_us([&] { kv_window(raw.p, nw.p, cpos.p, 1, 1e-20f, dfreq.p, out.p, ring.p, g_fmt, nullptr); }, 500), 4.0 * kLatent * 12);
 }
 
 }  // namespace
@@ -725,6 +770,11 @@ int main(int argc, char** argv) {
     test_top_rows(v);
     bench();
     bench_top_rows();
+    for (CacheFormat f : {CacheFormat::Fp8, CacheFormat::Fp16}) {   // HIP port
+        g_fmt = f;
+        bench_format();
+    }
+    g_fmt = CacheFormat::Fp8;
     (void) argc; (void) argv;
     std::printf(v.failures ? "FAILED (%d)\n" : "PASS\n", v.failures);
     return v.failures ? 1 : 0;

@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // include/basalt/kernels/mqa_chunk.cuh - one chunk of a decode MQA over a shared 512-wide latent: the scores of 64 rows
 // for 8 or 16 heads, their softmax statistics and the unnormalised weighted sum of the rows' latents, and the merge of
 // a head's chunks with an attention sink. Device code only (no kernel): include from a .cu. Adapted from the
@@ -32,7 +34,7 @@
 // Loads come first and conversions at use, so a lane's reads of several rows are in flight together.
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cmath>
 #include <cstddef>
@@ -118,7 +120,7 @@ __device__ __forceinline__ void halve_heads(float* v, int lane, int off) {
     for (int i = 0; i < N; ++i) {
         const float send = (lane & off) ? v[i] : v[i + N];
         const float keep = (lane & off) ? v[i + N] : v[i];
-        v[i] = keep + __shfl_xor_sync(0xffffffffu, send, off);
+        v[i] = keep + w32_shfl_xor(0xffffffffu, send, off);
     }
 }
 
@@ -187,8 +189,8 @@ __device__ __forceinline__ void chunk(bool window, const uint8_t* base, float sc
             halve_heads<HB / 4>(v[u], lane, 8);
             halve_heads<HB / 8>(v[u], lane, 4);
             if constexpr (HB == 16) halve_heads<1>(v[u], lane, 2);
-            else v[u][0] += __shfl_xor_sync(0xffffffffu, v[u][0], 2);
-            v[u][0] += __shfl_xor_sync(0xffffffffu, v[u][0], 1);
+            else v[u][0] += w32_shfl_xor(0xffffffffu, v[u][0], 2);
+            v[u][0] += w32_shfl_xor(0xffffffffu, v[u][0], 1);
             // lane bits 4, 3, 2 (and 1 at 16 heads) name the head, high to low
             const int head = HB == 16 ? ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1)
                                       : ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);
@@ -202,14 +204,14 @@ __device__ __forceinline__ void chunk(bool window, const uint8_t* base, float sc
         const float s0 = sc[h][lane], s1 = sc[h][lane + 32];
         float m = fmaxf(s0, s1);
 #pragma unroll
-        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, w32_shfl_xor(0xffffffffu, m, o));
         const float p0 = s0 == -INFINITY ? 0.f : expf(s0 - m);
         const float p1 = s1 == -INFINITY ? 0.f : expf(s1 - m);
         sc[h][lane] = p0;
         sc[h][lane + 32] = p1;
         float l = p0 + p1;
 #pragma unroll
-        for (int o = 16; o; o >>= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
+        for (int o = 16; o; o >>= 1) l += w32_shfl_xor(0xffffffffu, l, o);
         if (lane == 0) {
             float* mlp = mlp0 + (size_t) h * ml_head;
             mlp[0] = m;

@@ -1,9 +1,11 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/kernels/dmtp_ops.cu - see include/basalt/models/qwen4exp/kernels/dmtp_ops.hpp.
 #include "basalt/models/qwen4exp/kernels/dmtp_ops.hpp"
 
 #include "basalt/log.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdlib>
 
@@ -27,7 +29,7 @@ __device__ __forceinline__ float row_sum_sq(const float* row, int n, float (&v)[
         ss = fmaf(v[j], v[j], ss);
     }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);
+    for (int o = 16; o > 0; o >>= 1) ss += w32_shfl_down(0xffffffffu, ss, o);
     if ((tid & 31) == 0) red[tid >> 5] = ss;
     __syncthreads();
     float t = 0.0f;
@@ -102,7 +104,7 @@ __device__ __forceinline__ void hc_combine_stage(float* x, const float* y, const
             float s = 0.0f;
             for (int64_t c = ti; c < N; c += kThreads) s = fmaf(bf16f(b[(int64_t) i * N + c]), xr[i * N + c], s);
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+            for (int o = 16; o > 0; o >>= 1) s += w32_shfl_down(0xffffffffu, s, o);
             if ((ti & 31) == 0) red[ti >> 5] = s;
             __syncthreads();
             if (ti == 0) {
@@ -157,34 +159,34 @@ void shape(bool ok) {
 void dmtp_block_init(const float* emb, const float* delta, int t1_slot, int T, int hc, int64_t N, float* x, void* stream) {
     shape(N >= kThreads && N % kThreads == 0 && hc >= 1 && hc <= kMaxHc);
     if (T <= 0) return;
-    block_init_kernel<<<dim3((unsigned) (T * hc * (unsigned) ((N + kThreads - 1) / kThreads))), kThreads, 0, (cudaStream_t) stream>>>(
+    block_init_kernel<<<dim3((unsigned) (T * hc * (unsigned) ((N + kThreads - 1) / kThreads))), kThreads, 0, (hipStream_t) stream>>>(
         emb, delta, t1_slot, hc, N, x);
 }
 
 void dmtp_hc_norm(const float* x, const float* gamma, float eps, int T, int hc, int64_t N, float* xhat, void* stream) {
     shape(N >= 1 && N <= kHeld * kThreads && hc >= 1 && hc <= kMaxHc);
     if (T <= 0) return;
-    hc_norm_kernel<<<dim3((unsigned) (T * hc)), kThreads, 0, (cudaStream_t) stream>>>(x, gamma, eps, hc, N, xhat);
+    hc_norm_kernel<<<dim3((unsigned) (T * hc)), kThreads, 0, (hipStream_t) stream>>>(x, gamma, eps, hc, N, xhat);
 }
 
 void dmtp_gate_pre(const float* z, int T, int64_t lowrank, int hc, float* out, void* stream) {
     const int64_t n = (int64_t) T * lowrank;
     if (n <= 0) return;
-    gate_pre_kernel<<<blocks_for(n), kThreads, 0, (cudaStream_t) stream>>>(z, hc, out, n);
+    gate_pre_kernel<<<blocks_for(n), kThreads, 0, (hipStream_t) stream>>>(z, hc, out, n);
 }
 
 void dmtp_mix_mean(const float* w, const float* xhat, int T, int hc, int64_t N, float* mixed, void* stream) {
     shape(hc >= 1 && hc <= kMaxHc);
     const int64_t n = (int64_t) T * N;
     if (n <= 0) return;
-    mix_mean_kernel<<<blocks_for(n), kThreads, 0, (cudaStream_t) stream>>>(w, xhat, hc, N, mixed, n);
+    mix_mean_kernel<<<blocks_for(n), kThreads, 0, (hipStream_t) stream>>>(w, xhat, hc, N, mixed, n);
 }
 
 void dmtp_hc_combine(float* x, const float* y, const float* xhat, const uint16_t* b_inject, int T, int hc, int64_t N,
                      float clamp_abs, void* stream) {
     shape(N >= 1 && N <= kHeld * kThreads && hc >= 1 && hc <= kMaxHc);
     if (T <= 0) return;
-    hc_combine_kernel<<<dim3((unsigned) T), kThreads, 0, (cudaStream_t) stream>>>(x, y, xhat, nullptr, b_inject, hc, N,
+    hc_combine_kernel<<<dim3((unsigned) T), kThreads, 0, (hipStream_t) stream>>>(x, y, xhat, nullptr, b_inject, hc, N,
                                                                                   clamp_abs);
 }
 
@@ -192,12 +194,12 @@ void dmtp_hc_combine_inj(float* x, const float* y, const float* inj, int T, int 
                          void* stream) {
     shape(hc >= 1 && hc <= kMaxHc);
     if (T <= 0) return;
-    hc_combine_kernel<<<dim3((unsigned) T), kThreads, 0, (cudaStream_t) stream>>>(x, y, nullptr, inj, nullptr, hc, N, clamp_abs);
+    hc_combine_kernel<<<dim3((unsigned) T), kThreads, 0, (hipStream_t) stream>>>(x, y, nullptr, inj, nullptr, hc, N, clamp_abs);
 }
 
 void dmtp_conditioner_norm(const float* h, const float* gamma, float eps, int64_t N, float* out, void* stream) {
     shape(N >= 1 && N <= kHeld * kThreads);
-    conditioner_norm_kernel<<<1, kThreads, 0, (cudaStream_t) stream>>>(h, gamma, eps, N, out);
+    conditioner_norm_kernel<<<1, kThreads, 0, (hipStream_t) stream>>>(h, gamma, eps, N, out);
 }
 
 }  // namespace basalt::kernels

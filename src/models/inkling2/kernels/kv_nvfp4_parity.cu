@@ -1,9 +1,10 @@
+#include "hip/hip_runtime.h"
 // src/models/inkling2/kernels/kv_nvfp4_parity.cu - NVFP4 KV writer and decode attention parity against CPU references.
 // With --bench, also time the encoder and decode window attention over every cache format at the model's depths.
 #include "basalt/core/device_copy.hpp"
 #include "prep.cuh"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -27,9 +28,9 @@ __global__ void encode_rows_nvfp4(const float* input, uint8_t* output, int rows,
     ink::prep::store_kv_nvfp4(output + (size_t) row * ink::kKvNvfp4RowBytes, v, 1.f, is_key != 0, lane);
 }
 
-static bool check_cuda(cudaError_t e, const char* what) {
-    if (e == cudaSuccess) return true;
-    std::fprintf(stderr, "kv_nvfp4_parity: %s: %s\n", what, cudaGetErrorString(e));
+static bool check_cuda(hipError_t e, const char* what) {
+    if (e == hipSuccess) return true;
+    std::fprintf(stderr, "kv_nvfp4_parity: %s: %s\n", what, hipGetErrorString(e));
     return false;
 }
 
@@ -65,9 +66,9 @@ static void hadamard128_cpu(float* x) {
     for (int d = 0; d < 128; ++d) x[d] = v[d] * inv;
 }
 
-static uint32_t e4m3_code_cpu(float v) { return (uint32_t) __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3); }
+static uint32_t e4m3_code_cpu(float v) { return (uint32_t) __hip_cvt_float_to_fp8(v, __HIP_SATFINITE, __HIP_E4M3); }
 static float e4m3_value_cpu(uint32_t q) {
-    return __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) q, __NV_E4M3)));
+    return __half2float(__half(__hip_cvt_fp8_to_halfraw((__hip_fp8_storage_t) q, __HIP_E4M3)));
 }
 static uint32_t e2m1_code_cpu(float v) {
     const float a = std::fabs(v);
@@ -201,18 +202,18 @@ static bool check_attention_nvfp4() {
     uint8_t *dk = nullptr, *dv = nullptr;
     void* scratch = nullptr;
     const auto alloc = [](auto** ptr, size_t bytes) {
-        return check_cuda(cudaMalloc((void**) ptr, bytes), "nvfp4 attention parity allocate");
+        return check_cuda(hipMalloc((void**) ptr, bytes), "nvfp4 attention parity allocate");
     };
     const auto upload = [&](float** ptr, const std::vector<float>& v) {
         const size_t bytes = v.size() * sizeof(float);
-        return alloc(ptr, bytes) && check_cuda(basalt::core::device_copy(*ptr, v.data(), bytes, cudaMemcpyHostToDevice), "nvfp4 attention inputs");
+        return alloc(ptr, bytes) && check_cuda(basalt::core::device_copy(*ptr, v.data(), bytes, hipMemcpyHostToDevice), "nvfp4 attention inputs");
     };
     const auto upload_cache = [&](uint8_t** ptr, const std::vector<uint8_t>& pattern) {
         std::vector<uint8_t> host((size_t) cap * kCacheCell);
         for (size_t i = 0; i < host.size(); i += pattern.size())
             std::memcpy(host.data() + i, pattern.data(), std::min(pattern.size(), host.size() - i));
         return alloc(ptr, host.size()) &&
-               check_cuda(basalt::core::device_copy(*ptr, host.data(), host.size(), cudaMemcpyHostToDevice), "nvfp4 attention cache");
+               check_cuda(basalt::core::device_copy(*ptr, host.data(), host.size(), hipMemcpyHostToDevice), "nvfp4 attention cache");
     };
     bool ok = upload(&dq, q) && upload(&dr, r) && upload(&ds, sink) && upload(&dg, gate) && upload(&dt, table) &&
               upload_cache(&dk, kp) && upload_cache(&dv, vp) && alloc(&dp, rows * sizeof(int32_t)) &&
@@ -224,7 +225,7 @@ static bool check_attention_nvfp4() {
         if (!ok) break;
         int32_t pos[rows];
         for (int j = 0; j < rows; ++j) pos[j] = depth - 4 + j;
-        ok = check_cuda(basalt::core::device_copy(dp, pos, sizeof(pos), cudaMemcpyHostToDevice), "nvfp4 attention positions");
+        ok = check_cuda(basalt::core::device_copy(dp, pos, sizeof(pos), hipMemcpyHostToDevice), "nvfp4 attention positions");
         if (!ok) break;
         const auto run = [&](int first, int width, bool window_ring, std::vector<float>& dst, int64_t bound = 0,
                              bool batch = false) {
@@ -252,7 +253,7 @@ static bool check_attention_nvfp4() {
             const int64_t keys = window_ring ? ink::kExtent : bound ? bound : pos[first + width - 1] + 1;
             dst.assign((size_t) width * kOutput, 0.f);
             ink::attention_decode(a, width, keys, scratch, dout, nullptr);
-            return check_cuda(basalt::core::device_copy(dst.data(), dout, width * kOutput * sizeof(float), cudaMemcpyDeviceToHost),
+            return check_cuda(basalt::core::device_copy(dst.data(), dout, width * kOutput * sizeof(float), hipMemcpyDeviceToHost),
                               "nvfp4 attention output");
         };
         for (const int width : widths) {
@@ -303,7 +304,7 @@ static bool check_attention_nvfp4() {
     }
     for (void* p : {(void*) dp, (void*) dq, (void*) dr, (void*) ds, (void*) dg, (void*) dt, (void*) dout, (void*) dk,
                     (void*) dv, scratch})
-        if (p) cudaFree(p);
+        if (p) hipFree(p);
     return ok;
 }
 
@@ -316,9 +317,9 @@ static bool bench_attention() {
     const int64_t depths[] = {0, 8192, 32768, 65536, 131072, 262144};
     const int widths[] = {1, 3, 8};
     int dev = 0;
-    cudaDeviceProp prop{};
-    if (!check_cuda(cudaGetDevice(&dev), "bench device") ||
-        !check_cuda(cudaGetDeviceProperties(&prop, dev), "bench device properties")) return false;
+    hipDeviceProp_t prop{};
+    if (!check_cuda(hipGetDevice(&dev), "bench device") ||
+        !check_cuda(hipGetDeviceProperties(&prop, dev), "bench device properties")) return false;
     std::printf("kv nvfp4 bench: device=%s SMs=%d\n", prop.name, prop.multiProcessorCount);
     float *y = nullptr, *taps = nullptr, *qs = nullptr, *rs = nullptr, *kr = nullptr, *vr = nullptr, *table = nullptr;
     float *q = nullptr, *r = nullptr, *sink = nullptr;
@@ -326,7 +327,7 @@ static bool bench_attention() {
     uint8_t* q8 = nullptr;
     void* scr = nullptr;
     const auto alloc = [](auto** p, size_t n, const char* what) {
-        return check_cuda(cudaMalloc((void**) p, n), what) && check_cuda(cudaMemset(*p, 0, n), what);
+        return check_cuda(hipMalloc((void**) p, n), what) && check_cuda(hipMemset(*p, 0, n), what);
     };
     bool ok = alloc(&y, (size_t) ink::kDecodeRows * ink::kProj * 4, "y") && alloc(&taps, 1024 * ink::kConv * 4, "taps") &&
               alloc(&qs, ink::kHeads * ink::kHeadDim * 4, "q scales") && alloc(&rs, ink::kHeads * ink::kRel * 4, "r scales") &&
@@ -336,8 +337,8 @@ static bool bench_attention() {
               alloc(&r, (size_t) ink::kDecodeRows * ink::kHeads * ink::kRel * 4, "r") && alloc(&sink, (size_t) ink::kDecodeRows * ink::kHeads * 4, "sink") &&
               alloc(&pos, ink::kDecodeRows * 4, "pos") && alloc(&q8, (size_t) ink::kDecodeRows * ink::kHeads * ink::kHeadDim / 32 * 36, "q8") &&
               alloc(&scr, ink::attention_decode_scratch(ink::kDecodeRows, 1 << 20), "scratch");
-    cudaEvent_t t0{}, t1{};
-    ok = ok && check_cuda(cudaEventCreate(&t0), "event") && check_cuda(cudaEventCreate(&t1), "event");
+    hipEvent_t t0{}, t1{};
+    ok = ok && check_cuda(hipEventCreate(&t0), "event") && check_cuda(hipEventCreate(&t1), "event");
     for (const Fmt& f : fmts)
         for (const int64_t depth : depths) {
             if (!ok) break;
@@ -346,17 +347,17 @@ static bool bench_attention() {
             const size_t row_bytes = (size_t) ink::kv_cache_row_bytes(f.fp8, f.int8, f.nvfp4);
             const size_t cache = (size_t) cap * ink::kKvHeads * row_bytes;
             uint8_t *kc = nullptr, *vc = nullptr;
-            if (!check_cuda(cudaMalloc(&kc, cache), "k cache") || !check_cuda(cudaMalloc(&vc, cache), "v cache")) {
+            if (!check_cuda(hipMalloc(&kc, cache), "k cache") || !check_cuda(hipMalloc(&vc, cache), "v cache")) {
                 ok = false;
                 break;
             }
-            cudaMemset(kc, 0x11, cache);
-            cudaMemset(vc, 0x11, cache);
+            hipMemset(kc, 0x11, cache);
+            hipMemset(vc, 0x11, cache);
             for (const int rows : widths) {
                 const int64_t p0 = (window ? 8192 : depth) - rows;
                 std::vector<int32_t> hp(rows);
                 for (int i = 0; i < rows; ++i) hp[i] = (int32_t) (p0 + i);
-                basalt::core::device_copy(pos, hp.data(), rows * 4, cudaMemcpyHostToDevice);
+                basalt::core::device_copy(pos, hp.data(), rows * 4, hipMemcpyHostToDevice);
                 ink::AttnPrep pa;
                 pa.yq = y; pa.yk = y + ink::kProjQ; pa.yv = y + ink::kProjQ + ink::kProjKV; pa.ldq = pa.ldk = pa.ldv = ink::kProj;
                 pa.pos = pos; pa.full = !window; pa.k_conv = taps; pa.v_conv = taps; pa.q_scale = qs; pa.r_scale = rs;
@@ -372,35 +373,35 @@ static bool bench_attention() {
                 const int64_t keys = window ? ink::kExtent : depth;
                 constexpr int reps = 50;
                 ink::attention_window(pa, aa, rows, keys, scr, nullptr);
-                cudaEventRecord(t0);
+                hipEventRecord(t0);
                 for (int i = 0; i < reps; ++i) ink::attention_window(pa, aa, rows, keys, scr, nullptr);
-                cudaEventRecord(t1);
+                hipEventRecord(t1);
                 float ms = 0.f;
-                ok = check_cuda(cudaEventSynchronize(t1), "bench") && check_cuda(cudaEventElapsedTime(&ms, t0, t1), "bench");
+                ok = check_cuda(hipEventSynchronize(t1), "bench") && check_cuda(hipEventElapsedTime(&ms, t0, t1), "bench");
                 const double us = (double) ms * 1000. / reps, kv = 2. * (double) keys * ink::kKvHeads * (double) row_bytes;
                 std::printf("kv bench: %s %-6s %d rows: %8.1f us a window's attention, %6.0f GB/s of one row's K and V\n",
                             window ? "window ring" : "full cache ", f.name, rows, us, kv / us / 1000.);
                 if (!window) {
                     ink::attention_decode(aa, rows, keys, scr, nullptr, nullptr);
-                    cudaEventRecord(t0);
+                    hipEventRecord(t0);
                     for (int i = 0; i < reps; ++i) ink::attention_decode(aa, rows, keys, scr, nullptr, nullptr);
-                    cudaEventRecord(t1);
+                    hipEventRecord(t1);
                     float elapsed = 0.f;
-                    ok = check_cuda(cudaEventSynchronize(t1), "bench read") &&
-                         check_cuda(cudaEventElapsedTime(&elapsed, t0, t1), "bench elapsed") && ok;
+                    ok = check_cuda(hipEventSynchronize(t1), "bench read") &&
+                         check_cuda(hipEventElapsedTime(&elapsed, t0, t1), "bench elapsed") && ok;
                     const double us2 = (double) elapsed * 1000. / reps;
                     std::printf("kv bench: depth %-6lld %-6s %d rows: %8.1f us the read alone,    %6.0f GB/s of one row's K and V\n",
                                 (long long) depth, f.name, rows, us2, kv / us2 / 1000.);
                 }
             }
-            cudaFree(kc);
-            cudaFree(vc);
+            hipFree(kc);
+            hipFree(vc);
         }
-    if (t0) cudaEventDestroy(t0);
-    if (t1) cudaEventDestroy(t1);
+    if (t0) hipEventDestroy(t0);
+    if (t1) hipEventDestroy(t1);
     for (void* p : {(void*) y, (void*) taps, (void*) qs, (void*) rs, (void*) kr, (void*) vr, (void*) table, (void*) q, (void*) r,
                     (void*) sink, (void*) pos, (void*) q8, scr})
-        if (p) cudaFree(p);
+        if (p) hipFree(p);
     return ok;
 }
 
@@ -411,7 +412,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     int devices = 0;
-    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;   // no CUDA device: skip
+    if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;   // no CUDA device: skip
 
     constexpr int rows = 257;
     constexpr size_t row_bytes = ink::kKvNvfp4RowBytes;
@@ -425,18 +426,18 @@ int main(int argc, char** argv) {
 
     float* di = nullptr;
     uint8_t* dout = nullptr;
-    if (!check_cuda(cudaMalloc(&di, input.size() * sizeof(float) * 2), "allocate input") ||
-        !check_cuda(cudaMalloc(&dout, (size_t) rows * row_bytes * 2), "allocate rows") ||
-        !check_cuda(basalt::core::device_copy(di, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice), "copy input") ||
-        !check_cuda(cudaMemset(dout, 0xa5, (size_t) rows * row_bytes * 2), "poison rows")) return 1;
+    if (!check_cuda(hipMalloc(&di, input.size() * sizeof(float) * 2), "allocate input") ||
+        !check_cuda(hipMalloc(&dout, (size_t) rows * row_bytes * 2), "allocate rows") ||
+        !check_cuda(basalt::core::device_copy(di, input.data(), input.size() * sizeof(float), hipMemcpyHostToDevice), "copy input") ||
+        !check_cuda(hipMemset(dout, 0xa5, (size_t) rows * row_bytes * 2), "poison rows")) return 1;
 
     // keys (Hadamard-rotated) into the first rows, values (unrotated) into the second
     encode_rows_nvfp4<<<rows, 32>>>(di, dout, rows, 1);
     encode_rows_nvfp4<<<rows, 32>>>(di, dout + (size_t) rows * row_bytes, rows, 0);
-    if (!check_cuda(cudaGetLastError(), "launch") || !check_cuda(cudaDeviceSynchronize(), "synchronize")) return 1;
+    if (!check_cuda(hipGetLastError(), "launch") || !check_cuda(hipDeviceSynchronize(), "synchronize")) return 1;
 
     std::vector<uint8_t> got((size_t) rows * row_bytes * 2);
-    if (!check_cuda(basalt::core::device_copy(got.data(), dout, got.size(), cudaMemcpyDeviceToHost), "copy rows")) return 1;
+    if (!check_cuda(basalt::core::device_copy(got.data(), dout, got.size(), hipMemcpyDeviceToHost), "copy rows")) return 1;
 
     double max_abs = 0., max_rel = 0.;
     int mismatches = 0;
@@ -473,32 +474,32 @@ int main(int argc, char** argv) {
         constexpr int reps = 200;
         float* bi = nullptr;
         uint8_t* bo = nullptr;
-        cudaEvent_t start{}, stop{};
-        ok = ok && check_cuda(cudaMalloc(&bi, (size_t) bench_rows * ink::kHeadDim * sizeof(float)), "allocate bench input");
-        ok = ok && check_cuda(cudaMalloc(&bo, (size_t) bench_rows * row_bytes), "allocate bench rows");
-        ok = ok && check_cuda(cudaMemset(bi, 0, (size_t) bench_rows * ink::kHeadDim * sizeof(float)), "clear bench input");
-        ok = ok && check_cuda(cudaEventCreate(&start), "create start event") && check_cuda(cudaEventCreate(&stop), "create stop event");
+        hipEvent_t start{}, stop{};
+        ok = ok && check_cuda(hipMalloc(&bi, (size_t) bench_rows * ink::kHeadDim * sizeof(float)), "allocate bench input");
+        ok = ok && check_cuda(hipMalloc(&bo, (size_t) bench_rows * row_bytes), "allocate bench rows");
+        ok = ok && check_cuda(hipMemset(bi, 0, (size_t) bench_rows * ink::kHeadDim * sizeof(float)), "clear bench input");
+        ok = ok && check_cuda(hipEventCreate(&start), "create start event") && check_cuda(hipEventCreate(&stop), "create stop event");
         if (ok) {
             encode_rows_nvfp4<<<bench_rows, 32>>>(bi, bo, bench_rows, 1);
-            ok = check_cuda(cudaGetLastError(), "bench warm-up") && check_cuda(cudaDeviceSynchronize(), "bench warm-up sync");
+            ok = check_cuda(hipGetLastError(), "bench warm-up") && check_cuda(hipDeviceSynchronize(), "bench warm-up sync");
         }
-        if (ok) ok = check_cuda(cudaEventRecord(start), "record start");
+        if (ok) ok = check_cuda(hipEventRecord(start), "record start");
         for (int i = 0; ok && i < reps; ++i) encode_rows_nvfp4<<<bench_rows, 32>>>(bi, bo, bench_rows, 1);
-        if (ok) ok = check_cuda(cudaEventRecord(stop), "record stop") && check_cuda(cudaEventSynchronize(stop), "wait stop");
+        if (ok) ok = check_cuda(hipEventRecord(stop), "record stop") && check_cuda(hipEventSynchronize(stop), "wait stop");
         float ms = 0.f;
-        if (ok) ok = check_cuda(cudaEventElapsedTime(&ms, start, stop), "elapsed time");
+        if (ok) ok = check_cuda(hipEventElapsedTime(&ms, start, stop), "elapsed time");
         if (ok) {
             const double us = (double) ms * 1000. / reps;
             const double bytes = (double) bench_rows * (ink::kHeadDim * sizeof(float) + row_bytes);
             std::printf("kv_nvfp4_parity bench: rows=%d us/call=%.3f GB/s=%.1f\n", bench_rows, us, bytes / us / 1000.);
         }
-        if (start) cudaEventDestroy(start);
-        if (stop) cudaEventDestroy(stop);
-        if (bi) cudaFree(bi);
-        if (bo) cudaFree(bo);
+        if (start) hipEventDestroy(start);
+        if (stop) hipEventDestroy(stop);
+        if (bi) hipFree(bi);
+        if (bo) hipFree(bo);
         ok = ok && bench_attention();
     }
-    cudaFree(di);
-    cudaFree(dout);
+    hipFree(di);
+    hipFree(dout);
     return ok ? 0 : 1;
 }

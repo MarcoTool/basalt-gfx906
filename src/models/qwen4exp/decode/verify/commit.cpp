@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -72,8 +73,8 @@ bool Verifier::settle_commit(std::string& err) {
         err = std::string("verify: settling the commit: ") + e.what();
         return false;
     }
-    const cudaError_t se = cudaStreamSynchronize(cs_);
-    if (se != cudaSuccess) { err = std::string("verify: settling the commit: ") + cudaGetErrorString(se); return false; }
+    const hipError_t se = hipStreamSynchronize(cs_);
+    if (se != hipSuccess) { err = std::string("verify: settling the commit: ") + hipGetErrorString(se); return false; }
     // the epoch's begin kernel left the lazy claims at zero when its commit took every layer itself
     if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_)) { err = "verify: settling the commit: the lazy claims"; return false; }
     return true;
@@ -96,7 +97,7 @@ void Verifier::apply_lazy() {
     lz_pending_ = false;
     const basalt::kernels::GdnCommitLayers la = commit_gdn_lazy_args();
     basalt::kernels::gdn_commit_lazy(la, commit_ctl_, la.n_layers, nullptr, 0, cm_, fin_blocks_);
-    cudaEventRecord(commit_done_, cm_);
+    hipEventRecord(commit_done_, cm_);
     commit_pending_ = true;
 }
 
@@ -110,13 +111,13 @@ bool Verifier::commit_begun() const {
 
 void Verifier::order_after_commit(bool solo) {
     if (!solo) apply_lazy();
-    if (commit_pending_) cudaStreamWaitEvent(cs_, commit_done_, 0);
+    if (commit_pending_) hipStreamWaitEvent(cs_, commit_done_, 0);
 }
 
 // The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
 // blocks that claim them one at a time (the next window's finisher claims what is left).
 bool Verifier::capture_commit(std::string& err) {
-    cudaGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0];
+    hipGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0];
     bool& stale_c = stale_commit_[lazy_on() ? 1 : 0];
     if (exec_c != nullptr && !stale_c) return true;
     using namespace basalt::kernels;
@@ -126,7 +127,7 @@ bool Verifier::capture_commit(std::string& err) {
     const int64_t ID = g.idx_key_dim, MT = max_t_;
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * ple_hc_dim();
-    if (cudaStreamBeginCapture(cm_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+    if (hipStreamBeginCapture(cm_, hipStreamCaptureModeThreadLocal) != hipSuccess) {
         err = "verify: begin commit capture failed";
         return false;
     }
@@ -166,18 +167,18 @@ bool Verifier::capture_commit(std::string& err) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
     }
-    cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cm_, &graph);
+    hipGraph_t graph = nullptr;
+    const hipError_t ce = hipStreamEndCapture(cm_, &graph);
     if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) hipGraphDestroy(graph);
         return false;
     }
-    if (ce != cudaSuccess || !place_graph(exec_c, stale_c, graph, 0)) {
-        if (graph) cudaGraphDestroy(graph);
-        err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
+    if (ce != hipSuccess || !place_graph(exec_c, stale_c, graph, 0)) {
+        if (graph) hipGraphDestroy(graph);
+        err = std::string("verify: commit capture: ") + hipGetErrorString(ce);
         return false;
     }
-    cudaGraphDestroy(graph);
+    hipGraphDestroy(graph);
     return true;
 }
 
@@ -216,7 +217,7 @@ bool Verifier::commit_defer(int n_keep, std::string& err) {
     if (!commit_flush(err) || !commit(n_keep, err, 2)) return false;
     commit_deferred_ = n_keep;
     // the commit follows the window, not the drafts queued behind it on cs_: its graph runs beside them
-    if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) { err = "verify: commit event failed"; return false; }
+    if (hipEventRecord(ev_commit_go_, cs_) != hipSuccess) { err = "verify: commit event failed"; return false; }
     go_recorded_ = true;
     return true;
 }
@@ -253,11 +254,11 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
     const Clock::time_point t0 = Clock::now();
     if ((parts & 1) && commit_in_window()) {   // no commit graph and no epoch: the next window's finisher returns at once
         if (!g_commit_async || next_ != nullptr) {
-            const cudaError_t se = cudaStreamSynchronize(cs_);
-            if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+            const hipError_t se = hipStreamSynchronize(cs_);
+            if (se != hipSuccess) { err = std::string("verify: commit: ") + hipGetErrorString(se); return false; }
         } else {
-            const cudaError_t re = cudaEventRecord(commit_done_, cs_);
-            if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
+            const hipError_t re = hipEventRecord(commit_done_, cs_);
+            if (re != hipSuccess) { err = std::string("verify: commit event: ") + hipGetErrorString(re); return false; }
             commit_pending_ = true;
         }
         decode_gaps().mark(4);
@@ -265,17 +266,17 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         if (gs_commit_pending_) {
             const OnDevice on(gs_dev_);
             gs_commit_pending_ = false;
-            const cudaError_t pe = gs_commit_done_ != nullptr ? cudaEventSynchronize(gs_commit_done_) : cudaStreamSynchronize(dm_->ps);
-            if (pe != cudaSuccess) { err = std::string("verify: peer commit: ") + cudaGetErrorString(pe); return false; }
+            const hipError_t pe = gs_commit_done_ != nullptr ? hipEventSynchronize(gs_commit_done_) : hipStreamSynchronize(dm_->ps);
+            if (pe != hipSuccess) { err = std::string("verify: peer commit: ") + hipGetErrorString(pe); return false; }
         }
         stage_commit(n_keep);
         // after the window that produced the rows, on the commit's own stream
-        if (!go_recorded) cudaEventRecord(ev_commit_go_, cs_);
-        cudaStreamWaitEvent(cm_, ev_commit_go_, 0);
+        if (!go_recorded) hipEventRecord(ev_commit_go_, cs_);
+        hipStreamWaitEvent(cm_, ev_commit_go_, 0);
         decode_events().record(DecodeEvents::kCommitPre, cm_);
-        const cudaError_t le = cudaGraphLaunch(commit_exec_[lazy_on() ? 1 : 0], cm_);
+        const hipError_t le = hipGraphLaunch(commit_exec_[lazy_on() ? 1 : 0], cm_);
         decode_events().record(DecodeEvents::kCommitPost, cm_);
-        if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+        if (le != hipSuccess) { err = std::string("verify: commit launch: ") + hipGetErrorString(le); return false; }
         if (gs_split_ && gs_live_) {   // the peer's heads, on its stream behind its window
             const OnDevice on(gs_dev_);
             gs_ca_.n_keep = h_commit_;
@@ -286,30 +287,30 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         // next written after the next window's results are read, i.e. after this graph has run.  Everything else waits
         // on commit_done_ (wait_commit).
         if (!g_commit_async || next_ != nullptr) {
-            const cudaError_t se = cudaStreamSynchronize(cm_);
-            if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+            const hipError_t se = hipStreamSynchronize(cm_);
+            if (se != hipSuccess) { err = std::string("verify: commit: ") + hipGetErrorString(se); return false; }
             if (gs_split_ && gs_live_) {
                 const OnDevice on(gs_dev_);
-                const cudaError_t pe = cudaStreamSynchronize(dm_->ps);
-                if (pe != cudaSuccess) { err = std::string("verify: peer commit: ") + cudaGetErrorString(pe); return false; }
+                const hipError_t pe = hipStreamSynchronize(dm_->ps);
+                if (pe != hipSuccess) { err = std::string("verify: peer commit: ") + hipGetErrorString(pe); return false; }
             }
         } else {
-            const cudaError_t re = cudaEventRecord(commit_done_, cm_);
-            if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
-            (void) cudaStreamQuery(cm_);
+            const hipError_t re = hipEventRecord(commit_done_, cm_);
+            if (re != hipSuccess) { err = std::string("verify: commit event: ") + hipGetErrorString(re); return false; }
+            (void) hipStreamQuery(cm_);
             commit_pending_ = true;
             lz_pending_ = lazy_on();   // its later GDN layers: the next window, or apply_lazy
             if (gs_split_ && gs_live_) {
                 const OnDevice on(gs_dev_);
                 if (gs_commit_done_ == nullptr &&
-                    cudaEventCreateWithFlags(&gs_commit_done_, cudaEventDisableTiming) != cudaSuccess) {
-                    const cudaError_t pe = cudaStreamSynchronize(dm_->ps);
-                    if (pe != cudaSuccess) { err = std::string("verify: peer commit: ") + cudaGetErrorString(pe); return false; }
-                } else if (cudaEventRecord(gs_commit_done_, dm_->ps) != cudaSuccess) {
-                    err = std::string("verify: peer commit event: ") + cudaGetErrorString(cudaGetLastError());
+                    hipEventCreateWithFlags(&gs_commit_done_, hipEventDisableTiming) != hipSuccess) {
+                    const hipError_t pe = hipStreamSynchronize(dm_->ps);
+                    if (pe != hipSuccess) { err = std::string("verify: peer commit: ") + hipGetErrorString(pe); return false; }
+                } else if (hipEventRecord(gs_commit_done_, dm_->ps) != hipSuccess) {
+                    err = std::string("verify: peer commit event: ") + hipGetErrorString(hipGetLastError());
                     return false;
                 } else {
-                    (void) cudaStreamQuery(dm_->ps);
+                    (void) hipStreamQuery(dm_->ps);
                     gs_commit_pending_ = true;
                 }
             }
@@ -331,14 +332,14 @@ bool Verifier::wait_commit(std::string& err) {
         const OnDevice on_device(device_);
         apply_lazy();
         commit_pending_ = false;
-        const cudaError_t se = cudaEventSynchronize(commit_done_);
-        if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+        const hipError_t se = hipEventSynchronize(commit_done_);
+        if (se != hipSuccess) { err = std::string("verify: commit: ") + hipGetErrorString(se); return false; }
     }
     if (gs_commit_pending_) {
         const OnDevice on(gs_dev_);
         gs_commit_pending_ = false;
-        const cudaError_t pe = gs_commit_done_ != nullptr ? cudaEventSynchronize(gs_commit_done_) : cudaStreamSynchronize(dm_->ps);
-        if (pe != cudaSuccess) { err = std::string("verify: peer commit: ") + cudaGetErrorString(pe); return false; }
+        const hipError_t pe = gs_commit_done_ != nullptr ? hipEventSynchronize(gs_commit_done_) : hipStreamSynchronize(dm_->ps);
+        if (pe != hipSuccess) { err = std::string("verify: peer commit: ") + hipGetErrorString(pe); return false; }
     }
     if (gs_live_ && !gs_move(false, err)) return false;
     return next_ == nullptr || next_->wait_commit(err);

@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -208,8 +209,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                 float* sc = nullptr;
                 int32_t* ids = nullptr;
                 const bool ok =
-                    cudaMalloc((void**) &sc, (size_t) m.sel_batch * (size_t) m.max_blocks * sizeof(float)) == cudaSuccess &&
-                    cudaMalloc((void**) &ids, (size_t) m.sel_batch * (size_t) m.cap * sizeof(int32_t)) == cudaSuccess;
+                    hipMalloc((void**) &sc, (size_t) m.sel_batch * (size_t) m.max_blocks * sizeof(float)) == hipSuccess &&
+                    hipMalloc((void**) &ids, (size_t) m.sel_batch * (size_t) m.cap * sizeof(int32_t)) == hipSuccess;
                 if (sc) m.owned.push_back(sc);
                 if (ids) m.owned.push_back(ids);
                 if (!ok) {
@@ -240,8 +241,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // comparison against another implementation's selected cells
     if (const char* dump = std::getenv("BASALT_QSA_DUMP")) {
         std::vector<int32_t> ids((size_t) (T * m.cap));
-        cudaStreamSynchronize((cudaStream_t) m.cs);
-        if (cudaMemcpy(ids.data(), m.sel_ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+        hipStreamSynchronize((hipStream_t) m.cs);
+        if (hipMemcpy(ids.data(), m.sel_ids, ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess) {
             if (FILE* f = std::fopen(dump, "ab")) {
                 const int64_t head[4] = {(int64_t) qsa_index, p0, (int64_t) T, (int64_t) m.cap};
                 std::fwrite(head, sizeof head, 1, f);
@@ -301,7 +302,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     return true;
 }
 
-void log_two_pass_counts(cudaStream_t cs) {
+void log_two_pass_counts(hipStream_t cs) {
     namespace tp = basalt::kernels::two_pass;
     unsigned long long c[tp::kStatCount] = {};
     if (!basalt::kernels::qsa_two_pass_stats(c, true, cs) || c[tp::kStCalls] == 0) return;

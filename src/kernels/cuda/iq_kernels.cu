@@ -1,3 +1,5 @@
+#include "warp32.h"
+#include "hip/hip_runtime.h"
 // src/kernels/cuda/iq_kernels.cu - see include/basalt/kernels/iq_kernels.hpp.
 //
 // The dot products (vec_dot_*_q8_1), the dequantizers and the q8_1 quantizer are transcribed from llama.cpp
@@ -15,9 +17,9 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/diag.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
+#include <hip/hip_runtime.h>
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -34,8 +36,8 @@ namespace basalt::kernels {
 namespace {
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) { basalt::log::error("basalt", "%s: %s", what, hipGetErrorString(e)); std::exit(1); }
 }
 
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
@@ -664,8 +666,8 @@ __device__ __forceinline__ float vec_dot_mxfp8_q8_1(const void* __restrict__ vbq
     for (int i = 0; i < 2; ++i) {
         const uint32_t q4 = *(const uint32_t*) (q + 4 * i);
         const int a4 = get_int_b4(y->qs, 2 * qtr + i);
-        const float2 f0 = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q4 & 0xFFFFu), __NV_E4M3));
-        const float2 f1 = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q4 >> 16), __NV_E4M3));
+        const float2 f0 = __half22float2(__hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (q4 & 0xFFFFu), __HIP_E4M3));
+        const float2 f1 = __half22float2(__hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (q4 >> 16), __HIP_E4M3));
         sumf = fmaf(f0.x, (float) (int8_t) (a4), sumf);
         sumf = fmaf(f0.y, (float) (int8_t) (a4 >> 8), sumf);
         sumf = fmaf(f1.x, (float) (int8_t) (a4 >> 16), sumf);
@@ -776,7 +778,7 @@ __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += w32_shfl_xor(0xffffffffu, v, o);
     return v;
 }
 
@@ -1474,10 +1476,10 @@ template<> struct Split<46> {   // MXFP8: decode 8 E4M3 codes to fp32 once; appl
         const uint32_t q0 = *(const uint32_t*) (q + 0);
         const uint32_t q1 = *(const uint32_t*) (q + 4);
         W r;
-        r.w[0] = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q0 & 0xFFFFu), __NV_E4M3));
-        r.w[1] = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q0 >> 16), __NV_E4M3));
-        r.w[2] = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q1 & 0xFFFFu), __NV_E4M3));
-        r.w[3] = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q1 >> 16), __NV_E4M3));
+        r.w[0] = __half22float2(__hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (q0 & 0xFFFFu), __HIP_E4M3));
+        r.w[1] = __half22float2(__hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (q0 >> 16), __HIP_E4M3));
+        r.w[2] = __half22float2(__hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (q1 & 0xFFFFu), __HIP_E4M3));
+        r.w[3] = __half22float2(__hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) (q1 >> 16), __HIP_E4M3));
         r.d = ue8m0_scale_dev(b->d[iqs >> 2]);
         return r;
     }
@@ -1589,7 +1591,7 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
     for (int c = 0; c < NC; ++c) {
         if (EXACT_N || c < n) {
 #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            for (int o = 4; o > 0; o >>= 1) s[c] += w32_shfl_xor(0xffffffffu, s[c], o);
         }
     }
 }
@@ -1625,7 +1627,7 @@ __device__ __forceinline__ void row_dot_20_sub16(const uint8_t* row, const block
         if (EXACT_N || c < n) {
             s[c] = __fadd_rn(s[c], s16[c]);
 #pragma unroll
-            for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            for (int o = 8; o > 0; o >>= 1) s[c] += w32_shfl_xor(0xffffffffu, s[c], o);
         }
     }
 }
@@ -1801,6 +1803,14 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
 }
 
 // --exp gu_rows2=1: two rows a warp for the small windows (native_gu_rows2_kernel)
+// HIP port: the 5120-value gate/up rows a call at a time (gu2 U = 1); BASALT_GU2_ROLL=0 unrolls them whole (upstream)
+static bool gu2_roll() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_GU2_ROLL");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
 static bool gu_rows2_on() {
     static const bool on = basalt::core::exp_flag("gu_rows2", 0) != 0;
     return on;
@@ -1965,18 +1975,15 @@ size_t gu_mma_smem(int64_t n_embd) {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void gm_cp4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src)
-                 : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
-__device__ __forceinline__ void gm_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void gm_commit() { __builtin_trap(); /* HIP port: NVIDIA inline asm removed */ }
 template<int N> __device__ __forceinline__ void gm_wait() {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 // d = A (16 x 32 s8, row) * B (32 x 8 s8, col), C = 0: the exact int32 dots
 __device__ __forceinline__ void gm_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 // the 4 sign bits of grid word w (0..7) of a sub-block: group w / 2's 7 bits with their parity as bit 7
 // (unpack_ksigns), bits 4 (w & 1) .. 4 (w & 1) + 3
@@ -2143,7 +2150,7 @@ __global__ void __launch_bounds__(256, 2) native_gu_mma_kernel(const unsigned lo
             __syncthreads();   // the ring and the entries are free for the next pass
         }
     }
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP port: the trap, not an empty kernel
     __trap();   // the host launches it only where device code for the tensor-core instructions was built
 #endif
 }
@@ -2177,8 +2184,7 @@ static_assert(kGmCols * M3Cfg<1>::R * 9 * 4 <= M3Cfg<1>::RING && kGmCols * M3Cfg
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void gm_cp16(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
-                 "l"(src) : "memory");
+    __builtin_trap(); /* HIP port: NVIDIA inline asm removed */
 }
 // Row `bp` (an IQ3_S block in shared memory, 2-byte aligned), sub-block ib: the signed grid words t and 4 + t (values
 // 4t..4t+3 and 16+4t..16+4t+3, the A fragment's; sign bit v of the sub-block's 32 is value v's), the integer scale
@@ -2332,7 +2338,7 @@ __global__ void __launch_bounds__(256, 2) mmvq_iq3s_mma_kernel(const uint8_t* __
             y[(size_t) col * n_out + row0 + row] = d0 + d1;
         }
     }
-#elif defined(__CUDA_ARCH__)
+#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)   // HIP port: the trap, not an empty kernel
     __trap();   // the host launches it only where device code for the tensor-core instructions was built
 #endif
 }
@@ -2408,7 +2414,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+            (void) p; /* HIP port: prefetch.global.L2 dropped (no-op on gfx906) */
         pdl_wait();
         pdl_launch_dependents();   // the tail wait may start polling the tiers once every block is past its wait
     }
@@ -2623,7 +2629,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
         if (EXACT_N || c < n) {
             s[c] = __fadd_rn(__fadd_rn(a[0][c], a[2][c]), __fadd_rn(a[1][c], a[3][c]));
 #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            for (int o = 4; o > 0; o >>= 1) s[c] += w32_shfl_xor(0xffffffffu, s[c], o);
         }
     }
 }
@@ -2647,7 +2653,7 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
         const int r0 = blockIdx.x * kDownSub8Rows, nr = min(kDownSub8Rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+            (void) p; /* HIP port: prefetch.global.L2 dropped (no-op on gfx906) */
         pdl_wait();
         pdl_launch_dependents();
     }
@@ -2695,8 +2701,8 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restric
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        amax = fmaxf(amax, w32_shfl_xor(0xffffffffu, amax, o));
+        sum += w32_shfl_xor(0xffffffffu, sum, o);
     }
     const float d = q8_1_finite(amax / 127.0f);   // q8_1_finite.hpp - the same bits for every finite block
     const int8_t q = q8_1_quant(xi, d, amax);
@@ -3078,7 +3084,7 @@ __device__ void dq_mxfp8(const void* vx, int64_t ibs, dst_t* yy, int tid) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const uint16_t pair = (uint16_t) q[2 * j] | ((uint16_t) q[2 * j + 1] << 8);
-        const float2 f = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) pair, __NV_E4M3));
+        const float2 f = __half22float2(__hip_cvt_fp8x2_to_halfraw2((__hip_fp8x2_storage_t) pair, __HIP_E4M3));
         y[2 * j + 0] = cvt<dst_t>(f.x * d);
         y[2 * j + 1] = cvt<dst_t>(f.y * d);
     }
@@ -3181,16 +3187,19 @@ thread_local int t_gu_mma_hint = 0;
 bool gu_mma_usable(const NativeExpertLayout& L) {
     if (L.n_embd <= 0 || L.n_embd % 512 != 0 || L.n_ff % kGmRows != 0 || gu_mma_smem(L.n_embd) > 48 * 1024)
         return false;
+#if defined(BASALT_HIP)
+    return false;   // HIP port: no int8 tensor cores on gfx906
+#endif
     static std::atomic<int> ok[64];   // per device: 0 unknown, 1 yes, 2 no
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
     int v = ok[dev].load(std::memory_order_acquire);
     if (v == 0) {
         int major = 0;
-        cudaFuncAttributes fa{};
-        const bool q1 = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
-        const bool q2 = q1 && cudaFuncGetAttributes(&fa, native_gu_mma_kernel) == cudaSuccess;
-        if (!q1 || !q2) (void) cudaGetLastError();
+        hipFuncAttributes fa{};
+        const bool q1 = hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, dev) == hipSuccess;
+        const bool q2 = q1 && hipFuncGetAttributes(&fa,reinterpret_cast<const void*>(native_gu_mma_kernel)) == hipSuccess;
+        if (!q1 || !q2) (void) hipGetLastError();
         v = q2 && major >= 8 && fa.ptxVersion >= 80 ? 1 : 2;
         ok[dev].store(v, std::memory_order_release);
     }
@@ -3205,18 +3214,21 @@ std::atomic<long> g_mmvq_mma_launches{0};
 // The current device's SM count if it runs mmvq_iq3s_mma_kernel (int8 MMA with device code for it in this build),
 // else 0; per device
 int mmvq_mma_sms() {
+#if defined(BASALT_HIP)
+    return 0;   // HIP port: no int8 tensor cores on gfx906; callers take the dp4a kernels
+#endif
     static std::atomic<int> known[64];   // 0 unknown, -1 no, else the SM count
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return 0; }
     int v = known[dev].load(std::memory_order_acquire);
     if (v == 0) {
         int major = 0, sms = 0;
-        cudaFuncAttributes f1{}, f2{};
-        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                       cudaFuncGetAttributes(&f1, mmvq_iq3s_mma_kernel<1>) == cudaSuccess &&
-                       cudaFuncGetAttributes(&f2, mmvq_iq3s_mma_kernel<2>) == cudaSuccess;
-        if (!q) (void) cudaGetLastError();
+        hipFuncAttributes f1{}, f2{};
+        const bool q = hipDeviceGetAttribute(&major, hipDeviceAttributeComputeCapabilityMajor, dev) == hipSuccess &&
+                       hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+                       hipFuncGetAttributes(&f1,reinterpret_cast<const void*>(mmvq_iq3s_mma_kernel<1>)) == hipSuccess &&
+                       hipFuncGetAttributes(&f2,reinterpret_cast<const void*>(mmvq_iq3s_mma_kernel<2>)) == hipSuccess;
+        if (!q) (void) hipGetLastError();
         v = q && major >= 8 && f1.ptxVersion >= 80 && f2.ptxVersion >= 80 && sms > 0
                 ? sms : -1;
         known[dev].store(v, std::memory_order_release);
@@ -3229,11 +3241,12 @@ constexpr bool g_stage_grid_mmvq = false;
 
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
-                 cudaStream_t s) {
+                 hipStream_t s) {
     if constexpr (TY == 21) {
         if (g_mmvq_mma && !g_old_kernels && ncols >= std::max(2, g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0)) && ncols <= kGmCols &&
             n_in % 512 == 0) {
             if (const int sms = mmvq_mma_sms()) {   // 32 rows per block while that gives every SM one, else 16
+                BASALT_GFX906_STUB("mmvq_iq3s_mma_kernel (int8 mma.sync + cp.async)");   // HIP port M0
                 if ((n_out + 31) / 32 >= sms)
                     launch_pdl(mmvq_iq3s_mma_kernel<2>, dim3((unsigned) ((n_out + 31) / 32)), dim3(256), 0, s, W, rb, X,
                                y, n_in, n_out, ncols);
@@ -3275,11 +3288,12 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
 #include "gu2.cuh"
 
 template<int TG>
-void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+void launch_gu(dim3 grid, hipStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
                float* gate, float* up, bool allow_mma, bool rows2 = false) {
     if constexpr (TG == 18) {
         if (allow_mma && (g_gu_mma == 1 || (g_gu_mma == 2 && t_gu_mma_hint)) && !g_old_kernels && gu_mma_usable(L)) {
+            BASALT_GFX906_STUB("native_gu_mma_kernel (int8 mma.sync + cp.async)");   // HIP port M0
             const dim3 gm((unsigned) (2 * L.n_ff / kGmRows), grid.y);
             native_gu_mma_kernel<<<gm, 256, gu_mma_smem(L.n_embd), s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L,
                                                                          gate, up);
@@ -3290,6 +3304,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
         if (allow_mma && g_gu2 && !g_old_kernels && (gu2_usable(L) || gu2_usable(L, 160))) {
             const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), grid.y);
             if (gu2_usable(L)) native_gu2_kernel<TG><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            else if (gu2_roll()) native_gu2_kernel<TG, TG, 160, 1><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             else native_gu2_kernel<TG, TG, 160><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
         }
@@ -3350,7 +3365,7 @@ bool down_sub8(const NativeExpertLayout& L) {
 }
 
 template<int TD>
-void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+void launch_down(dim3 grid, hipStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                  float* out, bool dep = false) {
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -3423,40 +3438,42 @@ __global__ void __launch_bounds__(256, 2) native_down_stream_kernel(const unsign
 int sm_count() {
     static int sms[64] = {};
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (sms[dev] == 0) cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+    hipGetDevice(&dev);
+    if (sms[dev] == 0) hipDeviceGetAttribute(&sms[dev], hipDeviceAttributeMultiprocessorCount, dev);
     return sms[dev];
 }
 
 // The shared memory the stream grids take beyond 48 KB, set once a device for every instantiation.
 template<int TY, int CT>
 bool stream_smem_one() {
-    return cudaFuncSetAttribute(native_gu_stream_kernel<TY, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, 2304, true, CT>) == cudaSuccess &&
-           cudaFuncSetAttribute(native_down_stream_kernel<TY, true, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, 1152, false, CT>) == cudaSuccess &&
-           cudaFuncSetAttribute(native_down_stream_kernel<TY, false, CT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kNvSmemBytes<TY, 1152, false, CT>) == cudaSuccess;
+    return hipFuncSetAttribute(reinterpret_cast<const void*>(native_gu_stream_kernel<TY, CT>), hipFuncAttributeMaxDynamicSharedMemorySize,
+                                (int) kNvSmemBytes<TY, 2304, true, CT>) == hipSuccess &&
+           hipFuncSetAttribute(reinterpret_cast<const void*>(native_down_stream_kernel<TY, true, CT>), hipFuncAttributeMaxDynamicSharedMemorySize,
+                                (int) kNvSmemBytes<TY, 1152, false, CT>) == hipSuccess &&
+           hipFuncSetAttribute(reinterpret_cast<const void*>(native_down_stream_kernel<TY, false, CT>), hipFuncAttributeMaxDynamicSharedMemorySize,
+                                (int) kNvSmemBytes<TY, 1152, false, CT>) == hipSuccess;
 }
 void stream_smem() {
     static bool set[64] = {};
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     if (set[dev]) return;
     set[dev] = stream_smem_one<40, 1>() && stream_smem_one<40, 2>() && stream_smem_one<46, 1>() && stream_smem_one<46, 2>();
 }
 
 template<int TY, int CT>
-void launch_gu_stream(cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+void launch_gu_stream(hipStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L, float* gate, float* up) {
+    BASALT_GFX906_STUB("native_gu_stream_kernel (cp.async weight stream)");   // HIP port M0
     stream_smem();
     native_gu_stream_kernel<TY, CT><<<(CT == 1 ? 2 : 1) * sm_count(), 256, kNvSmemBytes<TY, 2304, true, CT>, s>>>(
         grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
 }
 template<int TY, int CT>
-void launch_down_stream(cudaStream_t s, bool chain, const unsigned long long* grp_ptr, const int32_t* grp_start,
+void launch_down_stream(hipStream_t s, bool chain, const unsigned long long* grp_ptr, const int32_t* grp_start,
                         const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                         float* out) {
+    BASALT_GFX906_STUB("native_down_stream_kernel (cp.async weight stream)");   // HIP port M0
     stream_smem();
     const dim3 gm((unsigned) (2 * sm_count()));
     constexpr size_t smem = kNvSmemBytes<TY, 1152, false, CT>;
@@ -3464,14 +3481,14 @@ void launch_down_stream(cudaStream_t s, bool chain, const unsigned long long* gr
     else native_down_stream_kernel<TY, false, CT><<<gm, 256, smem, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 template<int TY>
-void gu_stream(int64_t cap_entries, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+void gu_stream(int64_t cap_entries, hipStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L, float* gate,
                float* up) {
     if (cap_entries < kStreamWide) launch_gu_stream<TY, 1>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else launch_gu_stream<TY, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
 }
 template<int TY>
-void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned long long* grp_ptr, const int32_t* grp_start,
+void down_stream(int64_t cap_entries, hipStream_t s, bool chain, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L, float* out) {
     if (cap_entries < kStreamWide) launch_down_stream<TY, 1>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else launch_down_stream<TY, 2>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -3521,7 +3538,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
-    quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
+    quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (hipStream_t) stream>>>(x, (block_q8_1*) y, n);
     check("quantize_q8_1_rows");
 }
 
@@ -3530,14 +3547,14 @@ void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, voi
     const long long n = (long long) n_rows * n_cols;
     const unsigned qblocks = (unsigned) ((n + 255) / 256), cblocks = (unsigned) ((n_words + 255) / 256);
     if (qblocks + cblocks == 0) return;
-    quantize_q8_1_copy_kernel<<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+    quantize_q8_1_copy_kernel<<<qblocks + cblocks, 256, 0, (hipStream_t) stream>>>(
         x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
     check("quantize_q8_1_rows_copy");
 }
 
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     const size_t rb = iq_row_bytes(t, n_in);
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     const auto* W = (const uint8_t*) w;
     const auto* X = (const block_q8_1*) x_q8_1;
     switch (t) {
@@ -3551,7 +3568,7 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
     if (n % 256 != 0 || !is_iq(t)) { basalt::log::error("basalt", "iq_dequant_f16: bad arguments"); std::exit(1); }
-    dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
+    dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (hipStream_t) stream>>>(t, src, (__half*) dst, scale);
     check("iq_dequant_f16");
 }
 
@@ -3575,14 +3592,14 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
     if (n_embd % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_embed_rows: bad arguments"); std::exit(1); }
     if (hot == nullptr) n_hot = 0;
     // a block a token: the grid is a token count (at most 2^31 - 1), not limited as a grid's y dimension is
-    embed_rows_kernel<<<(unsigned) n_tok, 128, 0, (cudaStream_t) stream>>>(
+    embed_rows_kernel<<<(unsigned) n_tok, 128, 0, (hipStream_t) stream>>>(
         t, (const uint8_t*) table, (const uint8_t*) hot, n_hot, row_bytes, tokens, n_embd, out);
     check("iq_embed_rows");
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
     if (n % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_dequant_f32: bad arguments"); std::exit(1); }
-    dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);
+    dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (hipStream_t) stream>>>(t, src, dst);
     check("iq_dequant_f32");
 }
 
@@ -3592,7 +3609,7 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
     // checked like the other entry points: an unknown type would leave `dst` unwritten, a wrong prompt and no error
     if (n_embd % 256 != 0 || !is_iq(t) || !is_iq(up_type)) { basalt::log::error("basalt", "iq_dequant_gu_f16: type %d / %d / %lld", t, up_type, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
-    dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, up_type, gate, up, per_row,
+    dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (hipStream_t) stream>>>(t, up_type, gate, up, per_row,
                                                                                            (__half*) dst, scale);
     check("iq_dequant_gu_f16");
 }
@@ -3753,6 +3770,1178 @@ __global__ void __launch_bounds__(256) gelu_q8_1_entries_kernel(const float* __r
     }
 }
 
+// ---------------------------------------------------------------- gfx906 decode experts (round 2)
+// The decode step's routed experts (T = 1: every group holds exactly one entry) on IQ1_S / IQ2_XXS weights. The generic
+// kernels above (a 32-lane "warp" per row, codebook in global memory) read ~60 GB/s on gfx906; here a block takes 128
+// row units of one expert with the codebook and the entry's q8_1 activations staged in LDS, LPR lanes share a unit
+// (each lane a 32-value sub-block at a time, sub-blocks j, j + LPR, ...), and the per-row sum is a fixed xor tree, so a
+// row's value does not depend on the grid. A unit is one row (RPL 1) or two rows that read the same activations
+// (RPL 2: gate row r with up row r; down rows 2r, 2r+1), whose sub-block activations are read from LDS once.
+// Same integer dot products as vec_dot_iq1_s_q8_1 / vec_dot_iq2_xxs_q8_1; only the order of the float sums over the
+// row differs. BASALT_G906_EXP=0 turns it off, =1 / =2 picks RPL.
+constexpr int kG9Units = 128;    // row units a block takes
+constexpr int kG9MaxXb = 160;    // q8_1 blocks of the longest row (n_embd 5120)
+
+template<int T> struct G9Fmt;
+template<> struct G9Fmt<19> { static constexpr int bytes = 50, words = NGRID_IQ1S; };   // codebook: uint32 nibbles
+template<> struct G9Fmt<16> { static constexpr int bytes = 66, words = 512; };          // codebook: 256 x uint2
+
+__device__ __forceinline__ uint32_t g9_ld16(const uint8_t* p) { return *(const uint16_t*) p; }
+
+// One 32-value sub-block `sb` of a row at `w` against the activations u[0..8) with scale dx.
+template<int T>
+__device__ __forceinline__ float g9_sub(const uint8_t* __restrict__ w, int sb, const int* u, float dx, const uint32_t* tab) {
+    if constexpr (T == 19) {
+        const uint8_t* b = w + (sb >> 3) * 50;
+        const int i = sb & 7;
+        const uint32_t dh = g9_ld16(b);
+        const uint32_t qs = g9_ld16(b + 2 + 4 * i) | (g9_ld16(b + 4 + 4 * i) << 16);
+        const int qh = (int) g9_ld16(b + 34 + 2 * i);
+        int sumi = 0, sumy = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int grid = (int) tab[((qs >> (8 * l)) & 0xff) | (((qh >> (3 * l)) & 0x07) << 8)];
+            const int u0 = u[2 * l], u1 = u[2 * l + 1];
+            sumi = ggml_cuda_dp4a(grid & 0x0F0F0F0F, u0, sumi);
+            sumi = ggml_cuda_dp4a((grid >> 4) & 0x0F0F0F0F, u1, sumi);
+            sumy = ggml_cuda_dp4a(u0, 0x01010101, sumy);
+            sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
+        }
+        __half_raw hr;
+        hr.x = (unsigned short) dh;
+        const float d1q = __half2float(__half(hr)) * (((qh >> 11) & 0x0E) + 1);
+        const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+        return d1q * dx * ((float) sumi + delta * (float) sumy);
+    } else {
+        const uint8_t* b = w + (sb >> 3) * 66;
+        const int i = sb & 7;
+        const uint32_t dh = g9_ld16(b);
+        const uint32_t q2 = g9_ld16(b + 2 + 8 * i) | (g9_ld16(b + 4 + 8 * i) << 16);
+        const uint32_t aux32 = g9_ld16(b + 6 + 8 * i) | (g9_ld16(b + 8 + 8 * i) << 16);
+        int sumi = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t gi = (q2 >> (8 * k)) & 0xff;
+            const uint32_t gx = tab[2 * gi], gy = tab[2 * gi + 1];
+            const uint32_t signs = unpack_ksigns(aux32 >> (7 * k));
+            const int s0 = __vcmpne4(signs & 0x08040201, 0);
+            sumi = ggml_cuda_dp4a((int) __vsub4(gx ^ s0, s0), u[2 * k], sumi);
+            const int s1 = __vcmpne4(signs & 0x80402010, 0);
+            sumi = ggml_cuda_dp4a((int) __vsub4(gy ^ s1, s1), u[2 * k + 1], sumi);
+        }
+        const int ls = aux32 >> 27 | 1;
+        sumi = sumi * ls / 8;
+        __half_raw hr;
+        hr.x = (unsigned short) dh;
+        return __half2float(__half(hr)) * dx * sumi;
+    }
+}
+
+__device__ __forceinline__ float g9_xor(float v, int lane, int o) {
+    return __int_as_float(__builtin_amdgcn_ds_bpermute((lane ^ o) << 2, __float_as_int(v)));
+}
+
+// MODE 0: gate and up rows (2 n_ff of n_embd; out0 gate, out1 up, entry row e); MODE 1: down rows (n_embd of n_ff;
+// out0 row ent[e]). NSB: 32-value sub-blocks of a row. LPR: lanes a unit. RPL: rows a unit.
+template<int T, int MODE, int NSB, int LPR, int RPL>
+__global__ void __launch_bounds__(256) g9_exp_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                     const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                                                     const int32_t* __restrict__ ent, const block_q8_1* __restrict__ X,
+                                                     NativeExpertLayout L, float* __restrict__ out0, float* __restrict__ out1) {
+    __shared__ uint32_t tab[G9Fmt<T>::words];
+    __shared__ block_q8_1 xs[kG9MaxXb];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;   // uniform in the block, before any barrier
+    const uint32_t* src = T == 19 ? (const uint32_t*) iq1s_grid_gpu : (const uint32_t*) iq2xxs_grid;
+    for (int i = threadIdx.x; i < G9Fmt<T>::words; i += 256) tab[i] = src[i];
+    const int e = grp_start[g];
+    const block_q8_1* xsrc = MODE == 0 ? X + (size_t) ent[e] * NSB : X + (size_t) e * NSB;
+    for (int i = threadIdx.x; i < NSB * 9; i += 256) ((uint32_t*) xs)[i] = ((const uint32_t*) xsrc)[i];
+    __syncthreads();
+    const int nrows = MODE == 0 ? 2 * (int) L.n_ff : (int) L.n_embd;
+    const int nunits = nrows / RPL;
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    constexpr int UPP = 64 / LPR;
+    const int sub = lane / LPR, j = lane % LPR;
+    const uint8_t* base = (const uint8_t*) grp_ptr[g];
+    const int u0 = blockIdx.x * kG9Units;
+    for (int uu = wave * UPP; uu < kG9Units; uu += 4 * UPP) {
+        const int unit = u0 + uu + sub;
+        float acc[RPL];
+#pragma unroll
+        for (int q = 0; q < RPL; ++q) acc[q] = 0.0f;
+        int rows[RPL];
+        if (unit < nunits) {
+            const uint8_t* w[RPL];
+#pragma unroll
+            for (int q = 0; q < RPL; ++q) {
+                // RPL 1: unit = row; RPL 2: MODE 0 gate/up row `unit`, MODE 1 rows 2 unit, 2 unit + 1
+                const int row = RPL == 1 ? unit : (MODE == 0 ? unit + q * (int) L.n_ff : 2 * unit + q);
+                rows[q] = row;
+                if constexpr (MODE == 0) {
+                    const bool is_up = row >= (int) L.n_ff;
+                    w[q] = base + (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
+                } else {
+                    w[q] = base + L.down_off + (size_t) row * L.d_row;
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < (NSB + LPR - 1) / LPR; ++k) {
+                const int sb = j + k * LPR;
+                if (NSB % LPR == 0 || sb < NSB) {
+                    int u[8];
+                    const int* xq = (const int*) xs[sb].qs;
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) u[t] = xq[t];
+                    const float dx = __low2float(xs[sb].ds);
+#pragma unroll
+                    for (int q = 0; q < RPL; ++q) acc[q] += g9_sub<T>(w[q], sb, u, dx, tab);
+                }
+            }
+        }
+#pragma unroll
+        for (int q = 0; q < RPL; ++q) {
+#pragma unroll
+            for (int o = LPR / 2; o > 0; o >>= 1) acc[q] += g9_xor(acc[q], lane, o);
+        }
+        if (j == 0 && unit < nunits) {
+#pragma unroll
+            for (int q = 0; q < RPL; ++q) {
+                const int row = rows[q];
+                if constexpr (MODE == 0) {
+                    const bool is_up = row >= (int) L.n_ff;
+                    (is_up ? out1 : out0)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = acc[q];
+                } else {
+                    out0[(size_t) ent[e] * L.n_embd + row] = acc[q];
+                }
+            }
+        }
+    }
+}
+
+// ---- round 3: g9p = g9_exp_kernel with every raw weight word of a lane's sub-blocks loaded before any math
+// (sched_barrier), so a lane keeps KI x 4-5 loads in flight instead of one sub-block's; the integer dots, the float
+// expression and the summation order are g9_sub's, so the output is bitwise g9_exp_kernel's (RPL 1).
+// BASALT_G906_EXP=3 picks it.
+template<int T, int MODE, int NSB, int LPR, int UNITS = kG9Units>
+__global__ void __launch_bounds__(256) g9p_exp_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                      const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                                                      const int32_t* __restrict__ ent, const block_q8_1* __restrict__ X,
+                                                      NativeExpertLayout L, float* __restrict__ out0, float* __restrict__ out1) {
+    __shared__ uint32_t tab[G9Fmt<T>::words];
+    __shared__ block_q8_1 xs[kG9MaxXb];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const uint32_t* src = T == 19 ? (const uint32_t*) iq1s_grid_gpu : (const uint32_t*) iq2xxs_grid;
+    for (int i = threadIdx.x; i < G9Fmt<T>::words; i += 256) tab[i] = src[i];
+    const int e = grp_start[g];
+    const block_q8_1* xsrc = MODE == 0 ? X + (size_t) ent[e] * NSB : X + (size_t) e * NSB;
+    for (int i = threadIdx.x; i < NSB * 9; i += 256) ((uint32_t*) xs)[i] = ((const uint32_t*) xsrc)[i];
+    __syncthreads();
+    const int nrows = MODE == 0 ? 2 * (int) L.n_ff : (int) L.n_embd;
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    constexpr int UPP = 64 / LPR;
+    constexpr int KI = (NSB + LPR - 1) / LPR;
+    const int sub = lane / LPR, j = lane % LPR;
+    const uint8_t* base = (const uint8_t*) grp_ptr[g];
+    const int u0 = blockIdx.x * UNITS;
+    for (int uu = wave * UPP; uu < UNITS; uu += 4 * UPP) {
+        const int row = u0 + uu + sub;
+        float acc = 0.0f;
+        if (row < nrows) {
+            const uint8_t* w;
+            if constexpr (MODE == 0) {
+                const bool is_up = row >= (int) L.n_ff;
+                w = base + (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
+            } else {
+                w = base + L.down_off + (size_t) row * L.d_row;
+            }
+            uint32_t r0[KI], r1[KI], r2[KI];
+#pragma unroll
+            for (int k = 0; k < KI; ++k) {
+                const int sb = j + k * LPR;
+                r0[k] = r1[k] = r2[k] = 0;
+                if (NSB % LPR == 0 || sb < NSB) {
+                    const int i = sb & 7;
+                    if constexpr (T == 19) {
+                        const uint8_t* b = w + (sb >> 3) * 50;
+                        r0[k] = g9_ld16(b) | (g9_ld16(b + 34 + 2 * i) << 16);                    // dh | qh
+                        r1[k] = g9_ld16(b + 2 + 4 * i) | (g9_ld16(b + 4 + 4 * i) << 16);          // qs
+                    } else {
+                        const uint8_t* b = w + (sb >> 3) * 66;
+                        r0[k] = g9_ld16(b);                                                        // dh
+                        r1[k] = g9_ld16(b + 2 + 8 * i) | (g9_ld16(b + 4 + 8 * i) << 16);          // q2
+                        r2[k] = g9_ld16(b + 6 + 8 * i) | (g9_ld16(b + 8 + 8 * i) << 16);          // aux32
+                    }
+                }
+            }
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int k = 0; k < KI; ++k) {
+                const int sb = j + k * LPR;
+                if (NSB % LPR == 0 || sb < NSB) {
+                    int u[8];
+                    const int* xq = (const int*) xs[sb].qs;
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) u[t] = xq[t];
+                    const float dx = __low2float(xs[sb].ds);
+                    float v;
+                    if constexpr (T == 19) {
+                        const uint32_t dh = r0[k] & 0xffff, qs = r1[k];
+                        const int qh = (int) (r0[k] >> 16);
+                        int sumi = 0, sumy = 0;
+#pragma unroll
+                        for (int l = 0; l < 4; ++l) {
+                            const int grid = (int) tab[((qs >> (8 * l)) & 0xff) | (((qh >> (3 * l)) & 0x07) << 8)];
+                            const int u0_ = u[2 * l], u1_ = u[2 * l + 1];
+                            sumi = ggml_cuda_dp4a(grid & 0x0F0F0F0F, u0_, sumi);
+                            sumi = ggml_cuda_dp4a((grid >> 4) & 0x0F0F0F0F, u1_, sumi);
+                            sumy = ggml_cuda_dp4a(u0_, 0x01010101, sumy);
+                            sumy = ggml_cuda_dp4a(u1_, 0x01010101, sumy);
+                        }
+                        __half_raw hr;
+                        hr.x = (unsigned short) dh;
+                        const float d1q = __half2float(__half(hr)) * (((qh >> 11) & 0x0E) + 1);
+                        const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+                        v = d1q * dx * ((float) sumi + delta * (float) sumy);
+                    } else {
+                        const uint32_t dh = r0[k], q2 = r1[k], aux32 = r2[k];
+                        int sumi = 0;
+#pragma unroll
+                        for (int kk = 0; kk < 4; ++kk) {
+                            const uint32_t gi = (q2 >> (8 * kk)) & 0xff;
+                            const uint32_t gx = tab[2 * gi], gy = tab[2 * gi + 1];
+                            const uint32_t signs = unpack_ksigns(aux32 >> (7 * kk));
+                            const int s0 = __vcmpne4(signs & 0x08040201, 0);
+                            sumi = ggml_cuda_dp4a((int) __vsub4(gx ^ s0, s0), u[2 * kk], sumi);
+                            const int s1 = __vcmpne4(signs & 0x80402010, 0);
+                            sumi = ggml_cuda_dp4a((int) __vsub4(gy ^ s1, s1), u[2 * kk + 1], sumi);
+                        }
+                        const int ls = aux32 >> 27 | 1;
+                        sumi = sumi * ls / 8;
+                        __half_raw hr;
+                        hr.x = (unsigned short) dh;
+                        v = __half2float(__half(hr)) * dx * sumi;
+                    }
+                    acc += v;
+                }
+            }
+        }
+#pragma unroll
+        for (int o = LPR / 2; o > 0; o >>= 1) acc += g9_xor(acc, lane, o);
+        if (j == 0 && row < nrows) {
+            if constexpr (MODE == 0) {
+                const bool is_up = row >= (int) L.n_ff;
+                (is_up ? out1 : out0)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = acc;
+            } else {
+                out0[(size_t) ent[e] * L.n_embd + row] = acc;
+            }
+        }
+    }
+}
+
+// ---- round 8: g9r = g9p on IQ1_S rows with less ALU a sub-block (BASALT_G906_EXP=5). g9p is ALU-bound on gfx906
+// (~90 VALU a 32-value sub-block: k=6 gate/up 89 us against a ~60 us VALU floor), so: the codebook is staged split
+// (each entry's low and high nibbles, already masked: one 64-bit LDS read instead of one read + 3 ops a lookup), the
+// activations' byte sums of each sub-block (sumy, 8 dp4a a sub-block in g9p) are taken once a block, and W waves
+// share one block's tables. A lane's sub-blocks, the raw loads, the integer dots (the same integers: grid & 0x0F0F0F0F,
+// (grid >> 4) & 0x0F0F0F0F), the float expression and the order of the sums are g9p's: every output is bitwise g9p's.
+typedef unsigned int g9r_v2 __attribute__((ext_vector_type(2)));
+// SWF (down only): the entry's clamped SwiGLU and its q8_1 blocks are made here from gate / up
+// (swiglu_clamp_q8_1_entries_kernel's code, written to LDS instead of hq): one launch less a call, the same bits.
+template<int MODE, int NSB, int LPR, int W, bool SWF = false>
+__global__ void __launch_bounds__(64 * W) __attribute__((amdgpu_waves_per_eu(4))) g9r_exp_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                         const int32_t* __restrict__ grp_start,
+                                                         const int32_t* __restrict__ n_groups,
+                                                         const int32_t* __restrict__ ent, const block_q8_1* __restrict__ X,
+                                                         NativeExpertLayout L, float* __restrict__ out0,
+                                                         float* __restrict__ out1, const float* __restrict__ gate = nullptr,
+                                                         const float* __restrict__ up = nullptr, float limit = 0.0f) {
+    __shared__ g9r_v2 tab2[NGRID_IQ1S];
+    __shared__ block_q8_1 xs[NSB];
+    __shared__ int ys[NSB];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const uint32_t* src = (const uint32_t*) iq1s_grid_gpu;
+    for (int i = threadIdx.x; i < NGRID_IQ1S; i += 64 * W) {
+        const int v = (int) src[i];
+        g9r_v2 t;
+        t.x = (unsigned) (v & 0x0F0F0F0F);
+        t.y = (unsigned) ((v >> 4) & 0x0F0F0F0F);
+        tab2[i] = t;
+    }
+    const int e = grp_start[g];
+    const block_q8_1* xsrc = MODE == 0 ? X + (size_t) ent[e] * NSB : X + (size_t) e * NSB;
+    if constexpr (SWF) {
+        static_assert(MODE == 1, "g9r: SwiGLU fused into the down rows only");
+        const float* ge = gate + (size_t) e * L.n_ff;
+        const float* ue = up + (size_t) e * L.n_ff;
+        for (int i = threadIdx.x; i < NSB * 32; i += 64 * W) {   // NSB * 32 = n_ff: whole 32-lane blocks
+            const float gv = fminf(ge[i], limit);
+            const float uv = fmaxf(fminf(ue[i], limit), -limit);
+            const float h = __fmul_rn(gv / (1.0f + expf(-gv)), uv);
+            q8_1_store(h, xs, i);
+        }
+    } else {
+        for (int i = threadIdx.x; i < NSB * 9; i += 64 * W) ((uint32_t*) xs)[i] = ((const uint32_t*) xsrc)[i];
+    }
+    __syncthreads();
+    for (int sb = threadIdx.x; sb < NSB; sb += 64 * W) {
+        const int* xq = (const int*) xs[sb].qs;
+        int sumy = 0;
+#pragma unroll
+        for (int t = 0; t < 8; ++t) sumy = ggml_cuda_dp4a(xq[t], 0x01010101, sumy);
+        ys[sb] = sumy;
+    }
+    __syncthreads();
+    const int nrows = MODE == 0 ? 2 * (int) L.n_ff : (int) L.n_embd;
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    constexpr int UPP = 64 / LPR;
+    constexpr int KI = (NSB + LPR - 1) / LPR;
+    const int sub = lane / LPR, j = lane % LPR;
+    const uint8_t* base = (const uint8_t*) grp_ptr[g];
+    // a block takes passes of W * UPP rows, blockIdx.x, blockIdx.x + gridDim.x, ... (gridDim.x sized to the resident
+    // blocks, not to the rows: no tail round)
+    for (int r0 = blockIdx.x * (W * UPP) + wave * UPP; r0 < nrows; r0 += gridDim.x * (W * UPP)) {
+        const int row = r0 + sub;
+        float acc = 0.0f;
+        if (row < nrows) {
+            const uint8_t* w;
+            if constexpr (MODE == 0) {
+                const bool is_up = row >= (int) L.n_ff;
+                w = base + (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
+            } else {
+                w = base + L.down_off + (size_t) row * L.d_row;
+            }
+            // a lane's sub-blocks sb = j + k LPR sit at (j >> 3) + k LPR / 8 blocks, word i = j & 7 in each: one address a
+            // field, the k steps as immediate offsets of global loads
+            typedef const __attribute__((address_space(1))) uint16_t g16;
+            const int i = j & 7;
+            const uint8_t* pb = w + (j >> 3) * 50;
+            g16* p_dh = (g16*) pb;
+            g16* p_qh = (g16*) (pb + 34 + 2 * i);
+            g16* p_qs = (g16*) (pb + 2 + 4 * i);
+            constexpr int KS = LPR / 8 * 25;   // the k step, in 16-bit words
+            uint32_t r0[KI], r1[KI];
+#pragma unroll
+            for (int k = 0; k < KI; ++k) {
+                const int sb = j + k * LPR;
+                r0[k] = r1[k] = 0;
+                if (NSB % LPR == 0 || sb < NSB) {
+                    r0[k] = (uint32_t) p_dh[k * KS] | ((uint32_t) p_qh[k * KS] << 16);                // dh | qh
+                    r1[k] = (uint32_t) p_qs[k * KS] | ((uint32_t) p_qs[k * KS + 1] << 16);            // qs
+                }
+            }
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int k = 0; k < KI; ++k) {
+                const int sb = j + k * LPR;
+                if (NSB % LPR == 0 || sb < NSB) {
+                    int u[8];
+                    const int* xq = (const int*) xs[sb].qs;
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) u[t] = xq[t];
+                    const float dx = __low2float(xs[sb].ds);
+                    const uint32_t dh = r0[k] & 0xffff, qs = r1[k];
+                    const int qh = (int) (r0[k] >> 16);
+                    int sumi = 0;
+                    const int sumy = ys[sb];
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        const g9r_v2 gr = tab2[((qs >> (8 * l)) & 0xff) | (((qh >> (3 * l)) & 0x07) << 8)];
+                        sumi = ggml_cuda_dp4a((int) gr.x, u[2 * l], sumi);
+                        sumi = ggml_cuda_dp4a((int) gr.y, u[2 * l + 1], sumi);
+                    }
+                    __half_raw hr;
+                    hr.x = (unsigned short) dh;
+                    const float d1q = __half2float(__half(hr)) * (((qh >> 11) & 0x0E) + 1);
+                    const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+                    const float v = d1q * dx * ((float) sumi + delta * (float) sumy);
+                    acc += v;
+                }
+            }
+        }
+#pragma unroll
+        for (int o = LPR / 2; o > 0; o >>= 1) acc += g9_xor(acc, lane, o);
+        if (j == 0 && row < nrows) {
+            if constexpr (MODE == 0) {
+                const bool is_up = row >= (int) L.n_ff;
+                (is_up ? out1 : out0)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = acc;
+            } else {
+                out0[(size_t) ent[e] * L.n_embd + row] = acc;
+            }
+        }
+    }
+}
+
+// g9r's shape: "W,BPC" from BASALT_G9R_GU (gate/up) or BASALT_G9R_DN (down): W waves a block (4 or 8), BPC blocks a CU
+// over all the call's experts (grid.x = BPC x CUs / experts, at least 1).
+struct G9rShape { int w, bpc; };
+G9rShape g9r_shape(bool down) {
+    static const G9rShape s[2] = {[] {
+        G9rShape r{8, 2};
+        if (const char* v = std::getenv("BASALT_G9R_GU"); v && *v) std::sscanf(v, "%d,%d", &r.w, &r.bpc);
+        return r;
+    }(), [] {
+        G9rShape r{8, 2};
+        if (const char* v = std::getenv("BASALT_G9R_DN"); v && *v) std::sscanf(v, "%d,%d", &r.w, &r.bpc);
+        return r;
+    }()};
+    return s[down ? 1 : 0];
+}
+
+int g9r_cus() {
+    static const int n = [] {
+        int dev = 0, cu = 0;
+        if (hipGetDevice(&dev) != hipSuccess || hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || cu <= 0)
+            cu = 60;
+        return cu;
+    }();
+    return n;
+}
+
+template<int MODE, int NSB, int LPR>
+void g9r_launch(int nrows, hipStream_t s, int groups, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                const int32_t* n_groups, const int32_t* ent, const block_q8_1* X, const NativeExpertLayout& L, float* o0,
+                float* o1, const float* gate = nullptr, const float* up = nullptr, float limit = 0.0f) {
+    const G9rShape sh = g9r_shape(MODE == 1);
+    const int w = sh.w == 4 ? 4 : 8;
+    const int passes = (nrows + w * (64 / LPR) - 1) / (w * (64 / LPR));
+    const int gx = std::max(1, std::min(passes, sh.bpc * g9r_cus() / std::max(1, groups)));
+    const dim3 grid((unsigned) gx, (unsigned) groups);
+    if constexpr (MODE == 1) {
+        if (gate) {
+            if (w == 4) g9r_exp_kernel<MODE, NSB, LPR, 4, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1, gate, up, limit);
+            else g9r_exp_kernel<MODE, NSB, LPR, 8, true><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1, gate, up, limit);
+            return;
+        }
+    }
+    if (w == 4) g9r_exp_kernel<MODE, NSB, LPR, 4><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+    else g9r_exp_kernel<MODE, NSB, LPR, 8><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+}
+
+// ---- round 11: g9d = IQ2_XXS down rows (n_ff 2304: 9 blocks, 72 sub-blocks, 8 lanes a row, T = 1 groups) with the
+// codebook and a sign-mask table in LDS, every raw weight word of a lane loaded before any math, and g9r's persistent
+// W-wave blocks. The signs: the reference makes each signed grid word as __vsub4(g ^ m, m) (m: 0xff bytes where the
+// sign bit is set) and dots it; here dot(g, u) - 2 dot(g & m, u), the same integer (|g| <= 43: no byte wraps; the int32
+// sums are exact). The sign byte is unpack_ksigns' (7 sign bits, bit 7 = their parity), looked up as two masks. The
+// float expression and the order of the sums are the reference's: ORD 0 g9p's (one accumulator a lane over its
+// sub-blocks j, j + 8, ..., then the xor tree), ORD 1 native_down_sub8_kernel's (four accumulators a lane, sub-block
+// t + 8 i + 32 m into a[i], (a0 + a2) + (a1 + a3), then the xor tree): each output bitwise the kernel it replaces.
+// BASALT_G9D: bit 0 the g9 path's IQ2_XXS down (g9p), bit 1 the generic path's (native_down_sub8, all-IQ2_XXS layers).
+int g9d_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("BASALT_G9D");
+        return v && *v ? std::atoi(v) : 3;
+    }();
+    return m;
+}
+
+__device__ __forceinline__ int g9d_sumi(uint32_t q2, uint32_t aux32, const uint2* tab, const uint2* smask, const int* u) {
+    int s1 = 0, s2 = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint2 gp = tab[(q2 >> (8 * k)) & 0xff];
+        const uint2 m = smask[(aux32 >> (7 * k)) & 0x7f];
+        s1 = ggml_cuda_dp4a((int) gp.x, u[2 * k], s1);
+        s2 = ggml_cuda_dp4a((int) (gp.x & m.x), u[2 * k], s2);
+        s1 = ggml_cuda_dp4a((int) gp.y, u[2 * k + 1], s1);
+        s2 = ggml_cuda_dp4a((int) (gp.y & m.y), u[2 * k + 1], s2);
+    }
+    return s1 - 2 * s2;
+}
+
+template<int ORD, int W>
+__global__ void __launch_bounds__(64 * W) g9d_exp_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                         const int32_t* __restrict__ grp_start,
+                                                         const int32_t* __restrict__ n_groups,
+                                                         const int32_t* __restrict__ ent, const block_q8_1* __restrict__ X,
+                                                         NativeExpertLayout L, float* __restrict__ out) {
+    constexpr int NSB = 72, LPR = 8, KI = 9, UPP = 64 / LPR;
+    __shared__ uint2 tab[256];
+    __shared__ uint2 smask[128];
+    __shared__ block_q8_1 xs[NSB];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const uint2* src = (const uint2*) iq2xxs_grid;
+    for (int i = threadIdx.x; i < 256; i += 64 * W) tab[i] = src[i];
+    for (int i = threadIdx.x; i < 128; i += 64 * W) {
+        const uint32_t s8 = (uint32_t) i | ((uint32_t) (__popc(i) & 1) << 7);
+        uint2 m;
+        m.x = ((s8 & 1u) ? 0xffu : 0u) | ((s8 & 2u) ? 0xff00u : 0u) | ((s8 & 4u) ? 0xff0000u : 0u) | ((s8 & 8u) ? 0xff000000u : 0u);
+        m.y = ((s8 & 16u) ? 0xffu : 0u) | ((s8 & 32u) ? 0xff00u : 0u) | ((s8 & 64u) ? 0xff0000u : 0u) | ((s8 & 128u) ? 0xff000000u : 0u);
+        smask[i] = m;
+    }
+    const int e = grp_start[g];
+    const block_q8_1* xsrc = X + (size_t) e * NSB;
+    for (int i = threadIdx.x; i < NSB * 9; i += 64 * W) ((uint32_t*) xs)[i] = ((const uint32_t*) xsrc)[i];
+    __syncthreads();
+    const int nrows = (int) L.n_embd;
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    const int sub = lane / LPR, j = lane % LPR;
+    const uint8_t* base = (const uint8_t*) grp_ptr[g];
+    for (int r0 = blockIdx.x * (W * UPP) + wave * UPP; r0 < nrows; r0 += gridDim.x * (W * UPP)) {
+        const int row = r0 + sub;
+        float res = 0.0f;
+        if (row < nrows) {
+            const uint8_t* w = base + L.down_off + (size_t) row * L.d_row;
+            uint32_t rd[KI], rq[KI], ra[KI];
+#pragma unroll
+            for (int k = 0; k < KI; ++k) {   // sub-block j + 8 k sits in block k, word j
+                const uint8_t* b = w + k * 66;
+                rd[k] = g9_ld16(b);
+                rq[k] = g9_ld16(b + 2 + 8 * j) | (g9_ld16(b + 4 + 8 * j) << 16);
+                ra[k] = g9_ld16(b + 6 + 8 * j) | (g9_ld16(b + 8 + 8 * j) << 16);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < KI; ++k) {
+                const int sb = j + k * LPR;
+                int u[8];
+                const int* xq = (const int*) xs[sb].qs;
+#pragma unroll
+                for (int t = 0; t < 8; ++t) u[t] = xq[t];
+                const float dx = __low2float(xs[sb].ds);
+                int sumi = g9d_sumi(rq[k], ra[k], tab, smask, u);
+                const int ls = ra[k] >> 27 | 1;
+                sumi = sumi * ls / 8;
+                __half_raw hr;
+                hr.x = (unsigned short) rd[k];
+                if constexpr (ORD == 0) {
+                    const float v = __half2float(__half(hr)) * dx * sumi;
+                    acc += v;
+                } else {
+                    const float d = __half2float(__half(hr)) * dx;
+                    a[k & 3] += d * sumi;
+                }
+            }
+            if constexpr (ORD == 0) {
+                res = acc;
+            } else {
+                res = __fadd_rn(__fadd_rn(a[0], a[2]), __fadd_rn(a[1], a[3]));
+            }
+        }
+        if constexpr (ORD == 0) {
+#pragma unroll
+            for (int o = LPR / 2; o > 0; o >>= 1) res += g9_xor(res, lane, o);
+        } else {
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) res += w32_shfl_xor(0xffffffffu, res, o);
+        }
+        if (j == 0 && row < nrows) out[(size_t) ent[e] * L.n_embd + row] = res;
+    }
+}
+
+template<int ORD>
+void g9d_launch(hipStream_t s, int groups, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                const int32_t* n_groups, const int32_t* ent, const block_q8_1* X, const NativeExpertLayout& L, float* out) {
+    static const int bpc = [] {
+        const char* v = std::getenv("BASALT_G9D_BPC");
+        return v && *v ? std::max(1, std::atoi(v)) : 2;
+    }();
+    constexpr int W = 8;
+    const int passes = (int) ((L.n_embd + W * 8 - 1) / (W * 8));
+    const int gx = std::max(1, std::min(passes, bpc * g9r_cus() / std::max(1, groups)));
+    g9d_exp_kernel<ORD, W><<<dim3((unsigned) gx, (unsigned) groups), 64 * W, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, out);
+}
+
+// ---- round 12: g9e = the IQ2_XXS gate/up rows (n_embd 5120, n_ff 2304) of one-entry groups, bitwise native_gu2's:
+// 32 lanes a row, lane l sums the calls l, l + 32, ..., l + 128 of the row in that order as fused multiply-adds of
+// the block scale product (fp16 d * activation d) and the float of the integer sum (dot * ls / 8), then the 32-lane
+// xor tree. The integers are made as g9d makes them (grid and sign-mask tables in LDS, dot(g,u) - 2 dot(g&m,u)),
+// a lane's raw words all loaded before the math, persistent 8-wave blocks. BASALT_G9D bit 2.
+template<int W>
+__global__ void __launch_bounds__(64 * W) g9e_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                       const int32_t* __restrict__ grp_start,
+                                                       const int32_t* __restrict__ n_groups,
+                                                       const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ X,
+                                                       NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up) {
+    constexpr int NSB = 160, LPR = 32, KI = 5, UPP = 64 / LPR;
+    __shared__ uint2 tab[256];
+    __shared__ uint2 smask[128];
+    __shared__ block_q8_1 xs[NSB];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const uint2* src = (const uint2*) iq2xxs_grid;
+    for (int i = threadIdx.x; i < 256; i += 64 * W) tab[i] = src[i];
+    for (int i = threadIdx.x; i < 128; i += 64 * W) {
+        const uint32_t s8 = (uint32_t) i | ((uint32_t) (__popc(i) & 1) << 7);
+        uint2 m;
+        m.x = ((s8 & 1u) ? 0xffu : 0u) | ((s8 & 2u) ? 0xff00u : 0u) | ((s8 & 4u) ? 0xff0000u : 0u) | ((s8 & 8u) ? 0xff000000u : 0u);
+        m.y = ((s8 & 16u) ? 0xffu : 0u) | ((s8 & 32u) ? 0xff00u : 0u) | ((s8 & 64u) ? 0xff0000u : 0u) | ((s8 & 128u) ? 0xff000000u : 0u);
+        smask[i] = m;
+    }
+    const int e = grp_start[g];
+    const block_q8_1* xsrc = X + (size_t) ent_tok[e] * NSB;
+    for (int i = threadIdx.x; i < NSB * 9; i += 64 * W) ((uint32_t*) xs)[i] = ((const uint32_t*) xsrc)[i];
+    __syncthreads();
+    const int n_ff = (int) L.n_ff, nrows = 2 * n_ff;
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    const int sub = lane / LPR, j = lane % LPR;
+    const uint8_t* base = (const uint8_t*) grp_ptr[g];
+    for (int r0 = blockIdx.x * (W * UPP) + wave * UPP; r0 < nrows; r0 += gridDim.x * (W * UPP)) {
+        const int row = r0 + sub;
+        float acc = 0.0f;
+        const bool is_up = row >= n_ff;
+        const int r = is_up ? row - n_ff : row;
+        if (row < nrows) {
+            const uint8_t* w = base + (is_up ? L.up_off : 0) + (size_t) r * (is_up ? L.up_row : L.gu_row);
+            uint32_t rd[KI], rq[KI], ra[KI];
+#pragma unroll
+            for (int it = 0; it < KI; ++it) {   // call j + 32 it: block j / 8 + 4 it, part j % 8
+                const uint8_t* b = w + ((j >> 3) + 4 * it) * 66;
+                const int p = j & 7;
+                rd[it] = g9_ld16(b);
+                rq[it] = g9_ld16(b + 2 + 8 * p) | (g9_ld16(b + 4 + 8 * p) << 16);
+                ra[it] = g9_ld16(b + 6 + 8 * p) | (g9_ld16(b + 8 + 8 * p) << 16);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int it = 0; it < KI; ++it) {
+                const int k = j + 32 * it;
+                int u[8];
+                const int* xq = (const int*) xs[k].qs;
+#pragma unroll
+                for (int t = 0; t < 8; ++t) u[t] = xq[t];
+                const int sumi = g9d_sumi(rq[it], ra[it], tab, smask, u);
+                const int ls = (int) (ra[it] >> 27 | 1);
+                const int si = sumi * ls / 8;
+                __half_raw hr;
+                hr.x = (unsigned short) rd[it];
+                const float d = __fmul_rn(__half2float(__half(hr)), __low2float(xs[k].ds));
+                acc = __fmaf_rn(d, (float) si, acc);
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc += w32_shfl_xor(0xffffffffu, acc, o);
+        if (j == 0 && row < nrows) (is_up ? up : gate)[(size_t) e * n_ff + r] = acc;
+    }
+}
+
+void g9e_launch(hipStream_t s, int groups, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
+                float* gate, float* up) {
+    static const int bpc = [] {
+        const char* v = std::getenv("BASALT_G9E_BPC");
+        return v && *v ? std::max(1, std::atoi(v)) : 2;
+    }();
+    constexpr int W = 8;
+    const int passes = (int) ((2 * L.n_ff + W * 2 - 1) / (W * 2));
+    const int gx = std::max(1, std::min(passes, bpc * g9r_cus() / std::max(1, groups)));
+    g9e_gu_kernel<W><<<dim3((unsigned) gx, (unsigned) groups), 64 * W, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+}
+
+// ---- track G: verify windows. A window's group holds every entry (row of the window) routed to its expert; the generic
+// kernels read such a group at ~140 GB/s on gfx906. g9m_exp_kernel stages up to NE entries' activations in LDS, decodes
+// each weight sub-block once (g9_dec) and dots it with every entry (g9_dot): the same integer dots and the same float
+// expression and order as g9_sub / g9_exp_kernel for one entry, so a window row's expert output keeps the bits a
+// one-token decode step gives it (verify = greedy decode). Groups with more than NE entries take further passes.
+template<int T> struct G9W;
+template<> struct G9W<19> { int q[8]; float d1q, delta; };
+template<> struct G9W<16> { int q[8]; int ls; float d; };
+
+template<int T>
+__device__ __forceinline__ G9W<T> g9_dec(const uint8_t* __restrict__ w, int sb, const uint32_t* tab) {
+    G9W<T> r;
+    if constexpr (T == 19) {
+        const uint8_t* b = w + (sb >> 3) * 50;
+        const int i = sb & 7;
+        const uint32_t dh = g9_ld16(b);
+        const uint32_t qs = g9_ld16(b + 2 + 4 * i) | (g9_ld16(b + 4 + 4 * i) << 16);
+        const int qh = (int) g9_ld16(b + 34 + 2 * i);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int grid = (int) tab[((qs >> (8 * l)) & 0xff) | (((qh >> (3 * l)) & 0x07) << 8)];
+            r.q[2 * l] = grid & 0x0F0F0F0F;
+            r.q[2 * l + 1] = (grid >> 4) & 0x0F0F0F0F;
+        }
+        __half_raw hr;
+        hr.x = (unsigned short) dh;
+        r.d1q = __half2float(__half(hr)) * (((qh >> 11) & 0x0E) + 1);
+        r.delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+    } else {
+        const uint8_t* b = w + (sb >> 3) * 66;
+        const int i = sb & 7;
+        const uint32_t dh = g9_ld16(b);
+        const uint32_t q2 = g9_ld16(b + 2 + 8 * i) | (g9_ld16(b + 4 + 8 * i) << 16);
+        const uint32_t aux32 = g9_ld16(b + 6 + 8 * i) | (g9_ld16(b + 8 + 8 * i) << 16);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t gi = (q2 >> (8 * k)) & 0xff;
+            const uint32_t gx = tab[2 * gi], gy = tab[2 * gi + 1];
+            const uint32_t signs = unpack_ksigns(aux32 >> (7 * k));
+            const int s0 = __vcmpne4(signs & 0x08040201, 0);
+            r.q[2 * k] = (int) __vsub4(gx ^ s0, s0);
+            const int s1 = __vcmpne4(signs & 0x80402010, 0);
+            r.q[2 * k + 1] = (int) __vsub4(gy ^ s1, s1);
+        }
+        r.ls = aux32 >> 27 | 1;
+        __half_raw hr;
+        hr.x = (unsigned short) dh;
+        r.d = __half2float(__half(hr));
+    }
+    return r;
+}
+
+template<int T>
+__device__ __forceinline__ float g9_dot(const G9W<T>& wd, const int* u, float dx) {
+    if constexpr (T == 19) {
+        int sumi = 0, sumy = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int u0 = u[2 * l], u1 = u[2 * l + 1];
+            sumi = ggml_cuda_dp4a(wd.q[2 * l], u0, sumi);
+            sumi = ggml_cuda_dp4a(wd.q[2 * l + 1], u1, sumi);
+            sumy = ggml_cuda_dp4a(u0, 0x01010101, sumy);
+            sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
+        }
+        return wd.d1q * dx * ((float) sumi + wd.delta * (float) sumy);
+    } else {
+        int sumi = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            sumi = ggml_cuda_dp4a(wd.q[2 * k], u[2 * k], sumi);
+            sumi = ggml_cuda_dp4a(wd.q[2 * k + 1], u[2 * k + 1], sumi);
+        }
+        sumi = sumi * wd.ls / 8;
+        return wd.d * dx * sumi;
+    }
+}
+
+// MODE 0: gate/up rows (out0 gate, out1 up, row of entry e); MODE 1: down rows (activations of entry e, out0 row ent[e]).
+template<int T, int MODE, int NSB, int LPR, int NE>
+__global__ void __launch_bounds__(256) g9m_exp_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                      const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                                                      const int32_t* __restrict__ ent, const block_q8_1* __restrict__ X,
+                                                      NativeExpertLayout L, float* __restrict__ out0, float* __restrict__ out1) {
+    __shared__ uint32_t tab[G9Fmt<T>::words];
+    __shared__ block_q8_1 xs[NE * NSB];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;   // uniform in the block, before any barrier
+    const uint32_t* src = T == 19 ? (const uint32_t*) iq1s_grid_gpu : (const uint32_t*) iq2xxs_grid;
+    for (int i = threadIdx.x; i < G9Fmt<T>::words; i += 256) tab[i] = src[i];
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int nrows = MODE == 0 ? 2 * (int) L.n_ff : (int) L.n_embd;
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    constexpr int UPP = 64 / LPR;
+    const int sub = lane / LPR, j = lane % LPR;
+    const uint8_t* base = (const uint8_t*) grp_ptr[g];
+    const int u0 = blockIdx.x * kG9Units;
+    for (int c0 = e0; c0 < e1; c0 += NE) {
+        const int nc = min(NE, e1 - c0);
+        if (c0 > e0) __syncthreads();   // the last pass is done with xs
+        for (int c = 0; c < nc; ++c) {
+            const block_q8_1* xsrc = MODE == 0 ? X + (size_t) ent[c0 + c] * NSB : X + (size_t) (c0 + c) * NSB;
+            for (int i = threadIdx.x; i < NSB * 9; i += 256) ((uint32_t*) (xs + c * NSB))[i] = ((const uint32_t*) xsrc)[i];
+        }
+        __syncthreads();
+        for (int uu = wave * UPP; uu < kG9Units; uu += 4 * UPP) {
+            const int row = u0 + uu + sub;
+            float acc[NE];
+#pragma unroll
+            for (int c = 0; c < NE; ++c) acc[c] = 0.0f;
+            if (row < nrows) {
+                const uint8_t* w;
+                if constexpr (MODE == 0) {
+                    const bool is_up = row >= (int) L.n_ff;
+                    w = base + (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
+                } else {
+                    w = base + L.down_off + (size_t) row * L.d_row;
+                }
+#pragma unroll
+                for (int k = 0; k < (NSB + LPR - 1) / LPR; ++k) {
+                    const int sb = j + k * LPR;
+                    if (NSB % LPR == 0 || sb < NSB) {
+                        const G9W<T> wd = g9_dec<T>(w, sb, tab);
+#pragma unroll
+                        for (int c = 0; c < NE; ++c) {
+                            if (c < nc) {
+                                int u[8];
+                                const int* xq = (const int*) xs[c * NSB + sb].qs;
+#pragma unroll
+                                for (int t = 0; t < 8; ++t) u[t] = xq[t];
+                                acc[c] += g9_dot<T>(wd, u, __low2float(xs[c * NSB + sb].ds));
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NE; ++c) {
+                if (c < nc) {
+#pragma unroll
+                    for (int o = LPR / 2; o > 0; o >>= 1) acc[c] += g9_xor(acc[c], lane, o);
+                }
+            }
+            if (j == 0 && row < nrows) {
+#pragma unroll
+                for (int c = 0; c < NE; ++c) {
+                    if (c < nc) {
+                        const int e = c0 + c;
+                        if constexpr (MODE == 0) {
+                            const bool is_up = row >= (int) L.n_ff;
+                            (is_up ? out1 : out0)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = acc[c];
+                        } else {
+                            out0[(size_t) ent[e] * L.n_embd + row] = acc[c];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- round 12: g9q = g9m with the round 8-11 one-entry techniques: persistent 8-wave blocks, a lane's raw weight words
+// all loaded before its math, IQ1_S grid pre-split in LDS with each entry's byte sums (ys) made once, IQ2_XXS signs
+// from an LDS mask table (bytes negated as (g ^ m) + (m & 0x01010101), no carries: grid bytes are 8..43). A sub-block
+// is decoded once and dotted with up to NE entries; each entry's integers, float expression and sums are g9m's (so a
+// one-token decode step's). BASALT_G9Q=1.
+int g9q_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("BASALT_G9Q");
+        return v && *v ? std::atoi(v) : 0;
+    }();
+    return m;
+}
+
+template<int T, int MODE, int NSB, int LPR, int NE, int W>
+__global__ void __launch_bounds__(64 * W) g9q_exp_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                        const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                                                        const int32_t* __restrict__ ent, const block_q8_1* __restrict__ X,
+                                                        NativeExpertLayout L, float* __restrict__ out0, float* __restrict__ out1) {
+    constexpr int TABN = T == 19 ? NGRID_IQ1S : 256;
+    __shared__ uint2 tab[TABN];
+    __shared__ uint2 smask[T == 19 ? 1 : 128];
+    __shared__ block_q8_1 xs[NE * NSB];
+    __shared__ int ys[T == 19 ? NE * NSB : 1];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    if constexpr (T == 19) {
+        const uint32_t* src = (const uint32_t*) iq1s_grid_gpu;
+        for (int i = threadIdx.x; i < NGRID_IQ1S; i += 64 * W) {
+            const int v = (int) src[i];
+            uint2 t;
+            t.x = (unsigned) (v & 0x0F0F0F0F);
+            t.y = (unsigned) ((v >> 4) & 0x0F0F0F0F);
+            tab[i] = t;
+        }
+    } else {
+        const uint2* src = (const uint2*) iq2xxs_grid;
+        for (int i = threadIdx.x; i < 256; i += 64 * W) tab[i] = src[i];
+        for (int i = threadIdx.x; i < 128; i += 64 * W) {
+            const uint32_t s8 = (uint32_t) i | ((uint32_t) (__popc(i) & 1) << 7);
+            uint2 m;
+            m.x = ((s8 & 1u) ? 0xffu : 0u) | ((s8 & 2u) ? 0xff00u : 0u) | ((s8 & 4u) ? 0xff0000u : 0u) | ((s8 & 8u) ? 0xff000000u : 0u);
+            m.y = ((s8 & 16u) ? 0xffu : 0u) | ((s8 & 32u) ? 0xff00u : 0u) | ((s8 & 64u) ? 0xff0000u : 0u) | ((s8 & 128u) ? 0xff000000u : 0u);
+            smask[i] = m;
+        }
+    }
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int nrows = MODE == 0 ? 2 * (int) L.n_ff : (int) L.n_embd;
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    constexpr int UPP = 64 / LPR;
+    constexpr int KI = (NSB + LPR - 1) / LPR;
+    const int sub = lane / LPR, j = lane % LPR, i8 = j & 7;
+    const uint8_t* base = (const uint8_t*) grp_ptr[g];
+    typedef const __attribute__((address_space(1))) uint16_t g16;
+    for (int c0 = e0; c0 < e1; c0 += NE) {
+        const int nc = min(NE, e1 - c0);
+        if (c0 > e0) __syncthreads();   // the last pass is done with xs / ys
+        for (int c = 0; c < nc; ++c) {
+            const block_q8_1* xsrc = MODE == 0 ? X + (size_t) ent[c0 + c] * NSB : X + (size_t) (c0 + c) * NSB;
+            for (int i = threadIdx.x; i < NSB * 9; i += 64 * W) ((uint32_t*) (xs + c * NSB))[i] = ((const uint32_t*) xsrc)[i];
+        }
+        __syncthreads();
+        if constexpr (T == 19) {
+            for (int q = threadIdx.x; q < nc * NSB; q += 64 * W) {
+                const int* xq = (const int*) xs[q].qs;
+                int sumy = 0;
+#pragma unroll
+                for (int t = 0; t < 8; ++t) sumy = ggml_cuda_dp4a(xq[t], 0x01010101, sumy);
+                ys[q] = sumy;
+            }
+            __syncthreads();
+        }
+        for (int r0 = blockIdx.x * (W * UPP) + wave * UPP; r0 < nrows; r0 += gridDim.x * (W * UPP)) {
+            const int row = r0 + sub;
+            float acc[NE];
+#pragma unroll
+            for (int c = 0; c < NE; ++c) acc[c] = 0.0f;
+            if (row < nrows) {
+                const uint8_t* w;
+                if constexpr (MODE == 0) {
+                    const bool is_up = row >= (int) L.n_ff;
+                    w = base + (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
+                } else {
+                    w = base + L.down_off + (size_t) row * L.d_row;
+                }
+                uint32_t ra[KI], rb[KI], rc[KI];
+#pragma unroll
+                for (int k = 0; k < KI; ++k) {
+                    const int sb = j + k * LPR;
+                    ra[k] = rb[k] = rc[k] = 0;
+                    if (NSB % LPR == 0 || sb < NSB) {
+                        if constexpr (T == 19) {
+                            const uint8_t* b = w + (sb >> 3) * 50;
+                            ra[k] = (uint32_t) *(g16*) b | ((uint32_t) *(g16*) (b + 34 + 2 * i8) << 16);
+                            rb[k] = (uint32_t) *(g16*) (b + 2 + 4 * i8) | ((uint32_t) *(g16*) (b + 4 + 4 * i8) << 16);
+                        } else {
+                            const uint8_t* b = w + (sb >> 3) * 66;
+                            ra[k] = g9_ld16(b);
+                            rb[k] = g9_ld16(b + 2 + 8 * i8) | (g9_ld16(b + 4 + 8 * i8) << 16);
+                            rc[k] = g9_ld16(b + 6 + 8 * i8) | (g9_ld16(b + 8 + 8 * i8) << 16);
+                        }
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                for (int k = 0; k < KI; ++k) {
+                    const int sb = j + k * LPR;
+                    if (NSB % LPR == 0 || sb < NSB) {
+                        int q[8];
+                        if constexpr (T == 19) {
+                            const uint32_t qs = rb[k];
+                            const int qh = (int) (ra[k] >> 16);
+#pragma unroll
+                            for (int l = 0; l < 4; ++l) {
+                                const uint2 gr = tab[((qs >> (8 * l)) & 0xff) | (((qh >> (3 * l)) & 0x07) << 8)];
+                                q[2 * l] = (int) gr.x;
+                                q[2 * l + 1] = (int) gr.y;
+                            }
+                            __half_raw hr;
+                            hr.x = (unsigned short) (ra[k] & 0xffff);
+                            const float d1q = __half2float(__half(hr)) * (((qh >> 11) & 0x0E) + 1);
+                            const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+#pragma unroll
+                            for (int c = 0; c < NE; ++c) {
+                                if (c < nc) {
+                                    const int* xq = (const int*) xs[c * NSB + sb].qs;
+                                    int sumi = 0;
+#pragma unroll
+                                    for (int l = 0; l < 4; ++l) {
+                                        sumi = ggml_cuda_dp4a(q[2 * l], xq[2 * l], sumi);
+                                        sumi = ggml_cuda_dp4a(q[2 * l + 1], xq[2 * l + 1], sumi);
+                                    }
+                                    const float dx = __low2float(xs[c * NSB + sb].ds);
+                                    const int sumy = ys[c * NSB + sb];
+                                    const float v = d1q * dx * ((float) sumi + delta * (float) sumy);
+                                    acc[c] += v;
+                                }
+                            }
+                        } else {
+                            const uint32_t q2 = rb[k], aux32 = rc[k];
+#pragma unroll
+                            for (int l = 0; l < 4; ++l) {
+                                const uint2 gp = tab[(q2 >> (8 * l)) & 0xff];
+                                const uint2 m = smask[(aux32 >> (7 * l)) & 0x7f];
+                                q[2 * l] = (int) ((gp.x ^ m.x) + (m.x & 0x01010101u));
+                                q[2 * l + 1] = (int) ((gp.y ^ m.y) + (m.y & 0x01010101u));
+                            }
+                            const int ls = (int) (aux32 >> 27 | 1);
+                            __half_raw hr;
+                            hr.x = (unsigned short) ra[k];
+                            const float d = __half2float(__half(hr));
+#pragma unroll
+                            for (int c = 0; c < NE; ++c) {
+                                if (c < nc) {
+                                    const int* xq = (const int*) xs[c * NSB + sb].qs;
+                                    int sumi = 0;
+#pragma unroll
+                                    for (int l = 0; l < 4; ++l) {
+                                        sumi = ggml_cuda_dp4a(q[2 * l], xq[2 * l], sumi);
+                                        sumi = ggml_cuda_dp4a(q[2 * l + 1], xq[2 * l + 1], sumi);
+                                    }
+                                    sumi = sumi * ls / 8;
+                                    const float dx = __low2float(xs[c * NSB + sb].ds);
+                                    const float v = d * dx * sumi;
+                                    acc[c] += v;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NE; ++c) {
+                if (c < nc) {
+#pragma unroll
+                    for (int o = LPR / 2; o > 0; o >>= 1) acc[c] += g9_xor(acc[c], lane, o);
+                }
+            }
+            if (j == 0 && row < nrows) {
+#pragma unroll
+                for (int c = 0; c < NE; ++c) {
+                    if (c < nc) {
+                        const int e = c0 + c;
+                        if constexpr (MODE == 0) {
+                            const bool is_up = row >= (int) L.n_ff;
+                            (is_up ? out1 : out0)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = acc[c];
+                        } else {
+                            out0[(size_t) ent[e] * L.n_embd + row] = acc[c];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<int T, int MODE, int NSB, int LPR>
+void g9q_launch(int ne, int nrows, hipStream_t s, int groups, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                const int32_t* n_groups, const int32_t* ent, const block_q8_1* X, const NativeExpertLayout& L, float* o0,
+                float* o1) {
+    static const int bpc = [] {
+        const char* v = std::getenv("BASALT_G9Q_BPC");
+        return v && *v ? std::max(1, std::atoi(v)) : 2;
+    }();
+    constexpr int W = 8;
+    const int passes = (nrows + W * (64 / LPR) - 1) / (W * (64 / LPR));
+    const dim3 grid((unsigned) std::max(1, std::min(passes, bpc * g9r_cus() / std::max(1, groups))), (unsigned) groups);
+    if (ne <= 2) g9q_exp_kernel<T, MODE, NSB, LPR, 2, W><<<grid, 64 * W, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+    else g9q_exp_kernel<T, MODE, NSB, LPR, 4, W><<<grid, 64 * W, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+}
+
+template<int T, int MODE, int NSB, int LPR>
+void g9m_launch(int ne, int nrows, hipStream_t s, int groups, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                const int32_t* n_groups, const int32_t* ent, const block_q8_1* X, const NativeExpertLayout& L, float* o0,
+                float* o1) {
+    if (g9q_mode() == 1) {   // round 12: g9q, g9m's bits
+        g9q_launch<T, MODE, NSB, LPR>(ne, nrows, s, groups, grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+        return;
+    }
+    const dim3 grid((unsigned) ((nrows + kG9Units - 1) / kG9Units), (unsigned) groups);
+    if (ne <= 2) g9m_exp_kernel<T, MODE, NSB, LPR, 2><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+    else g9m_exp_kernel<T, MODE, NSB, LPR, 4><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+}
+
+// BASALT_G906_EXPW=0: verify windows on the generic grouped kernels
+bool g9w_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("BASALT_G906_EXPW");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+
+int g9_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("BASALT_G906_EXP");
+        return v && *v ? std::atoi(v) : 5;   // round 8: g9r on IQ1_S rows (g9p on the others) by default; 3 = round 3 g9p,
+                                                // 1 = round 2 g9, 2 = RPL 2, 0 = generic
+    }();
+    return m;
+}
+
+template<int T, int MODE, int NSB, int LPR>
+void g9_launch(int rpl, int nrows, hipStream_t s, int groups, const unsigned long long* grp_ptr, const int32_t* grp_start,
+               const int32_t* n_groups, const int32_t* ent, const block_q8_1* X, const NativeExpertLayout& L, float* o0,
+               float* o1) {
+    if (rpl == 5) {   // round 8: g9r on IQ1_S rows; g9p on the others
+        if constexpr (T == 19) {
+            g9r_launch<MODE, NSB, LPR>(nrows, s, groups, grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+            return;
+        }
+        if constexpr (T == 16 && MODE == 1 && NSB == 72 && LPR == 8) {   // round 11: g9d, bitwise g9p's
+            if ((g9d_mode() & 1) && nrows == (int) L.n_embd) {
+                g9d_launch<0>(s, groups, grp_ptr, grp_start, n_groups, ent, X, L, o0);
+                return;
+            }
+        }
+        rpl = 3;
+    }
+    const dim3 grid((unsigned) ((nrows / rpl + kG9Units - 1) / kG9Units), (unsigned) groups);
+    if (rpl == 3) {
+        // rows per block: BASALT_G9P_UNITS 32/64/128/256 fixes it; by default by the experts in the call (exp_bench,
+        // IQ1_S down: k1 62 -> 40 us at 32, k2-5 best at 64, k6+ at 128; every row's value is the same in all of them)
+        static const int forced = [] {
+            const char* v = std::getenv("BASALT_G9P_UNITS");
+            const int u = v && *v ? std::atoi(v) : 128;   // 0: by the call's experts (zh decode A/B: 30.7 vs 31.2 at 128)
+            return u == 32 || u == 64 || u == 128 || u == 256 ? u : 0;
+        }();
+        const int units = forced ? forced : groups <= 2 ? 32 : groups <= 5 ? 64 : 128;
+        const unsigned gy = (unsigned) groups;
+        if (units == 32) g9p_exp_kernel<T, MODE, NSB, LPR, 32><<<dim3((unsigned) ((nrows + 31) / 32), gy), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+        else if (units == 64) g9p_exp_kernel<T, MODE, NSB, LPR, 64><<<dim3((unsigned) ((nrows + 63) / 64), gy), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+        else if (units == 256) g9p_exp_kernel<T, MODE, NSB, LPR, 256><<<dim3((unsigned) ((nrows + 255) / 256), gy), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+        else g9p_exp_kernel<T, MODE, NSB, LPR, 128><<<dim3((unsigned) ((nrows + 127) / 128), gy), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+    }
+    else if (rpl == 2) g9_exp_kernel<T, MODE, NSB, LPR, 2><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+    else g9_exp_kernel<T, MODE, NSB, LPR, 1><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
+}
+
+// The decode-shape grouped call on gfx906 kernels when it fits (DeepSeek-V4.1-Flash: n_embd 5120, n_ff 2304, IQ1_S
+// gate/up, IQ1_S or IQ2_XXS down, one entry a group); false: the caller runs the generic kernels.
+// round 9: native_expert_grouped_clamped_split's one-entry groups (-1: no split), read by the next g9_expert_grouped
+thread_local int64_t g_win_single = -1;
+
+bool g9_expert_grouped(const NativeExpertLayout& L, bool clamp, float limit, const unsigned long long* grp_ptr,
+                       const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                       int64_t cap_groups, int64_t cap_entries, const block_q8_1* X, float* gate, float* up,
+                       block_q8_1* hq, float* out, hipStream_t s) {
+    const int mode = g9_mode();
+    if (mode <= 0 || g_old_kernels || g_grouped_v1 || g_exp_phase != 0) return false;
+    const bool win = cap_entries != cap_groups;   // track G: a verify window's groups (several entries each)
+    if (cap_groups <= 0 || cap_groups > 64 || cap_entries < cap_groups || (win && !g9w_on())) return false;
+    if (L.n_embd != 5120 || L.n_ff != 2304 || L.gu_type != 19 || L.up_type != 19 || (L.d_type != 19 && L.d_type != 16))
+        return false;
+    if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f) return false;
+    const int rpl = mode == 2 ? 2 : mode == 3 ? 3 : mode == 5 ? 5 : 1;
+    const int ne = (int) (cap_entries - cap_groups + 1);   // the most entries a group can hold
+    // round 9 split: groups [0, ns) hold one entry each (the one-token kernels), [ns, cap_groups) the rest (window kernel)
+    const int ns = win && g_win_single > 0 ? (int) std::min<int64_t>(g_win_single, cap_groups) : 0;
+    const int nm = (int) cap_groups - ns;
+    if (ns > 0) {
+        g9_launch<19, 0, 160, 32>(rpl, 2 * (int) L.n_ff, s, ns, grp_ptr, grp_start, n_groups + 1, ent_tok, X, L, gate, up);
+        if (nm > 0)
+            g9m_launch<19, 0, 160, 32>(ne, 2 * (int) L.n_ff, s, nm, grp_ptr + ns, grp_start + ns, n_groups + 2, ent_tok, X, L, gate, up);
+    } else if (win)
+        g9m_launch<19, 0, 160, 32>(ne, 2 * (int) L.n_ff, s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    else
+        g9_launch<19, 0, 160, 32>(rpl, 2 * (int) L.n_ff, s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    check("g9_expert_grouped/gu");
+    // round 8: BASALT_G9R_SWF=1 makes the clamped SwiGLU in g9r's down kernel instead of its own launch. Bitwise the
+    // same, but off: every block of the down kernel redoes the n_ff SwiGLU (exp_bench k=6 125.7 vs 121.5 us).
+    static const bool swf_env = [] {
+        const char* v = std::getenv("BASALT_G9R_SWF");
+        return v && v[0] == '1';
+    }();
+    if (rpl == 5 && clamp && !win && L.d_type == 19 && swf_env) {
+        g9r_launch<1, 72, 8>((int) L.n_embd, s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr,
+                             gate, up, limit);
+        check("g9_expert_grouped/down+swiglu");
+        return true;
+    }
+    const long long nh = (long long) cap_entries * L.n_ff;
+    if (clamp)
+        swiglu_clamp_q8_1_entries_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
+                                                                                            (int) L.n_ff, limit, hq);
+    else
+        swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups, (int) L.n_ff, hq);
+    check("g9_expert_grouped/swiglu");
+    if (ns > 0) {
+        if (L.d_type == 19) {
+            g9_launch<19, 1, 72, 8>(rpl, (int) L.n_embd, s, ns, grp_ptr, grp_start, n_groups + 1, ent_dst, hq, L, out, nullptr);
+            if (nm > 0)
+                g9m_launch<19, 1, 72, 8>(ne, (int) L.n_embd, s, nm, grp_ptr + ns, grp_start + ns, n_groups + 2, ent_dst, hq, L, out, nullptr);
+        } else {
+            g9_launch<16, 1, 72, 8>(rpl, (int) L.n_embd, s, ns, grp_ptr, grp_start, n_groups + 1, ent_dst, hq, L, out, nullptr);
+            if (nm > 0)
+                g9m_launch<16, 1, 72, 8>(ne, (int) L.n_embd, s, nm, grp_ptr + ns, grp_start + ns, n_groups + 2, ent_dst, hq, L, out, nullptr);
+        }
+    } else if (win && L.d_type == 19)
+        g9m_launch<19, 1, 72, 8>(ne, (int) L.n_embd, s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
+    else if (win)
+        g9m_launch<16, 1, 72, 8>(ne, (int) L.n_embd, s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
+    else if (L.d_type == 19)
+        g9_launch<19, 1, 72, 8>(rpl, (int) L.n_embd, s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
+    else
+        g9_launch<16, 1, 72, 8>(rpl, (int) L.n_embd, s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
+    check("g9_expert_grouped/down");
+    return true;
+}
+
 enum class Act { Plain, Clamp, Softcap, Gelu };
 
 // native_expert_grouped's body; ACT selects the activation at compile time, so the plain instantiation is the original
@@ -3769,13 +4958,18 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         std::exit(1);
     }
     if (L.n_ff % 32 != 0) { basalt::log::error("basalt", "native_expert_grouped: n_ff %lld", (long long) L.n_ff); std::exit(1); }
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
     float* gate = (float*) scratch;
     float* up = (float*) ((uint8_t*) scratch + fa);
     float* h = (float*) ((uint8_t*) scratch + 2 * fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
+    if constexpr (ACT == Act::Clamp || ACT == Act::Plain) {   // gfx906 port, round 2: the decode shape on its own kernels
+        if (g9_expert_grouped(L, ACT == Act::Clamp, limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups,
+                              cap_entries, X, gate, up, hq, out, s))
+            return;
+    }
     const bool v1 = g_grouped_v1;
     const bool chain = g_gu2 >= 2 && !v1 && !g_old_kernels;   // SwiGLU and down as dependents
     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
@@ -3801,6 +4995,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         launch_gu_stream<40, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else if (!v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
+    } else if (!v1 && !g_old_kernels && g_gu2 && L.gu_type == 16 && cap_entries == cap_groups && cap_groups <= 64 &&
+               L.n_ff == 2304 && L.n_embd == 5120 && gu2_usable(L, 160) && (g9d_mode() & 4)) {
+        g9e_launch(s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // round 12: gu2's bits
     } else
     switch (L.gu_type) {
 #define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, !v1, gu_rows2_on() && cap_entries <= 16); break;
@@ -3857,6 +5054,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         down_stream<40>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else if (!v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
+    } else if (!v1 && !g_old_kernels && !g_grouped_v1 && L.d_type == 16 && cap_entries == cap_groups && cap_groups <= 64 &&
+               L.n_ff == 2304 && L.n_embd == 5120 && (g9d_mode() & 2)) {
+        g9d_launch<1>(s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // round 11: sub8's bits
     } else switch (L.d_type) {
 #define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain); break;
         D_FMTS(DOWN_CASE)
@@ -3908,6 +5108,16 @@ void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_lim
                              out, stream, grid_groups, swiglu_limit);
 }
 
+void native_expert_grouped_clamped_split(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,
+                                         const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                         const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                                         int64_t n_single, const void* x_q8_1, void* scratch, float* out, void* stream) {
+    g_win_single = n_single;
+    native_expert_grouped_clamped(L, swiglu_limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                  x_q8_1, scratch, out, stream, 0);
+    g_win_single = -1;
+}
+
 namespace {
 __global__ void gated_mlp_plan_kernel(const void* blob, int n_tok, unsigned long long* ptr, int32_t* start, int32_t* n_groups,
                                       int32_t* dst, int32_t* tok) {
@@ -3932,7 +5142,7 @@ size_t gated_mlp_scratch_bytes(int64_t cap_tok, int64_t n_ff) {
 void gated_mlp_clamped(const NativeExpertLayout& L, float swiglu_limit, const void* blob, int n_tok, int64_t cap_tok,
                        const void* x_q8_1, void* scratch, float* out, void* stream) {
     if (n_tok <= 0) return;
-    cudaStream_t s = (cudaStream_t) stream;
+    hipStream_t s = (hipStream_t) stream;
     uint8_t* plan = (uint8_t*) scratch + plan_offset(cap_tok, L.n_ff);
     auto* ptr = (unsigned long long*) plan;
     auto* start = (int32_t*) (plan + 8);

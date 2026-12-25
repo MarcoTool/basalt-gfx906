@@ -6,7 +6,7 @@
 // router's tail skip dropped - the tier's zero row. One kernel sums the three without the host copying anything.
 #pragma once
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 
@@ -26,12 +26,12 @@ struct RowPtrs {
 /// out[t][i] = sum over k < K of w[t * K + k] * p[t * K + k][i], for t < n_tokens (K ascending, the order the host
 /// reference sums it in). `n` is the model's width; `w` and `out` are device memory.
 void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K, int n, float* out,
-                        cudaStream_t stream);
+                        hipStream_t stream);
 
 /// The same sum over a prompt chunk's rows in one block: token t's k-th pick is row map[t * K + k] of `rows` (n floats
 /// apart), and a pick whose map is negative adds nothing. Every operand is device memory.
 void weighted_sum_map(const float* rows, const int32_t* map, const float* w, int n_tokens, int K, int n, float* out,
-                      cudaStream_t stream);
+                      hipStream_t stream);
 
 /// The grouped experts of one block, in the shape kernels::native_expert_grouped reads: group g's blob sits at the
 /// device address ptr[g] and covers the entries [start[g], start[g + 1]); entry e reads token tok[e]'s q8_1 activation
@@ -49,6 +49,6 @@ constexpr int kPlanWords = (int) (sizeof(ExpertPlan) / 4);
 /// dst[0..n_words) = src[0..n_words) (n_words <= kPlanWords) for `src` in host memory: the words ride in the kernel's
 /// parameters, so the plan reaches the device in stream order instead of queueing a copy-engine job behind the tier's
 /// copies, and the host may overwrite `src` as soon as the call returns.
-void put_words(const void* src, void* dst, int n_words, cudaStream_t stream);
+void put_words(const void* src, void* dst, int n_words, hipStream_t stream);
 
 }  // namespace basalt::models::glm5next

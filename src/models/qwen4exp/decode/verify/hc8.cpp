@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #include "common.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -30,7 +31,7 @@ const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows
     const void* key = basalt::kernels::hc8_register(w, rows, cols, &q, &s);
     if (key == nullptr || q == nullptr) return key;
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     const uint64_t nq = (uint64_t) rows * cols, ns = (uint64_t) rows * c->srow * 2;
     for (const auto& [from, to, n] : {std::make_tuple((const uint8_t*) c->q(), (void*) q, nq),
                                       std::make_tuple((const uint8_t*) c->s(), (void*) s, ns)}) {
@@ -58,7 +59,7 @@ bool fp8_held(const std::string& name, int64_t lb, int64_t le) {
 // queue the copy's reads into `at` and register it with hc_fp8 (keyed by its codes)
 void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads) {
     int dev = 0;
-    cudaGetDevice(&dev);
+    hipGetDevice(&dev);
     LoadItem it;
     it.file = reads.file(c.path);
     it.off = c.codes;
@@ -83,8 +84,8 @@ uint64_t hc_fp8_bytes(int64_t lb, int64_t le) {
 
 bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan& reads, std::string& err) {
     const uint64_t bytes = hc_fp8_bytes(lb, le);
-    if (at == nullptr && bytes > 0 && cudaMalloc((void**) &at, bytes) != cudaSuccess) {
-        cudaGetLastError();
+    if (at == nullptr && bytes > 0 && hipMalloc((void**) &at, bytes) != hipSuccess) {
+        hipGetLastError();
         err = "hc_fp8: no room for " + std::to_string(bytes >> 20) + " MiB of FP8 hyper-connection matrices";
         return false;
     }
@@ -107,8 +108,8 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
 const uint8_t* hc_fp8_draft(const std::string& name, int rows, int cols, LoadPlan& reads) {
     const HcFp8Copy* c = hc_fp8_find(name, rows, cols);
     uint8_t* at = nullptr;
-    if (c == nullptr || cudaMalloc((void**) &at, fp8_room(*c)) != cudaSuccess) {
-        cudaGetLastError();
+    if (c == nullptr || hipMalloc((void**) &at, fp8_room(*c)) != hipSuccess) {
+        hipGetLastError();
         return nullptr;
     }
     fp8_read_into(*c, at, reads);

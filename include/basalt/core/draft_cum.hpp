@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // include/basalt/core/draft_cum.hpp - the cumulative draft-length rule.
 //
 // The MTP chain keeps draft j while the estimated chance that drafts 0..j are ALL accepted stays at or above the
@@ -12,7 +13,7 @@
 
 #include <cmath>
 
-#if defined(__CUDACC__)
+#if defined(__HIPCC__)
 #define DRAFT_CUM_HD __host__ __device__
 #else
 #define DRAFT_CUM_HD

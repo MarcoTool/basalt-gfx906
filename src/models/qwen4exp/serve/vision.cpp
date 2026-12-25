@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/vision.cpp - pictures on Flash-Next's slots: the encoder on the expert cache's lent tail, the
 // pictures' rows through the prompt path, and every slot's own rows of the image position table.
 //
@@ -121,15 +122,15 @@ bool Engine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& 
     if (sv.needs_sync) {
         {
             const basalt::core::OnDevice on0(0);
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
+            if (hipDeviceSynchronize() != hipSuccess) {
+                e = std::string("image positions: ") + hipGetErrorString(hipGetLastError());
                 return false;
             }
         }
         for (auto& st : stages) {
             const basalt::core::OnDevice on(st->dev);
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
+            if (hipDeviceSynchronize() != hipSuccess) {
+                e = std::string("image positions: ") + hipGetErrorString(hipGetLastError());
                 return false;
             }
         }
@@ -142,17 +143,17 @@ bool Engine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& 
     {
         const basalt::core::OnDevice on0(0);
         ok = (sync_upload
-                  ? basalt::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
-                  : cudaMemcpyAsync(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, main_stream)) ==
-             cudaSuccess;
+                  ? basalt::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, hipMemcpyHostToDevice)
+                  : hipMemcpyAsync(d_mrope + off, mrope_host.data() + off, bytes, hipMemcpyHostToDevice, main_stream)) ==
+             hipSuccess;
     }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
         ok = ok &&
              (sync_upload
-                  ? basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
-                  : cudaMemcpyAsync(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, st->stream)) ==
-                 cudaSuccess;
+                  ? basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, hipMemcpyHostToDevice)
+                  : hipMemcpyAsync(st->mrope + off, mrope_host.data() + off, bytes, hipMemcpyHostToDevice, st->stream)) ==
+                 hipSuccess;
     }
     if (!ok) { e = "the image position upload failed"; return false; }
     sv.dirty_from = target;
@@ -251,7 +252,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
-    if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (hipDeviceSynchronize() != hipSuccess) { e = std::string("device: ") + hipGetErrorString(hipGetLastError()); return false; }
     PfPart& p = pf_parts[0];
     for (const PfPart& q : pf_parts)
         if (!q.lent.empty()) { e = "a prompt's loan is still out"; return false; }

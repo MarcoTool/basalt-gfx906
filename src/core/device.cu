@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/core/device.cu - the CUDA side of the runtime core.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device.hpp"
@@ -5,11 +6,14 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/dynlib.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -17,9 +21,9 @@ namespace basalt::core {
 
 namespace {
 
-void check(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        throw CudaError(std::string(what) + ": " + cudaGetErrorString(e), (int) e);
+void check(hipError_t e, const char* what) {
+    if (e != hipSuccess) {
+        throw CudaError(std::string(what) + ": " + hipGetErrorString(e), (int) e);
     }
 }
 
@@ -44,15 +48,15 @@ void plan_sms_device(int ordinal) { g_plan_device.store(ordinal, std::memory_ord
 int plan_sms(int ordinal) {
     int dev = g_plan_device.load(std::memory_order_relaxed);
     if (dev < 0) dev = ordinal;
-    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
-        cudaGetLastError();
+    if (dev < 0 && hipGetDevice(&dev) != hipSuccess) {
+        hipGetLastError();
         dev = 0;
     }
     if (dev < 0 || dev >= 64) dev = 0;
     int v = g_plan_sms[dev].load(std::memory_order_relaxed);
     if (v == 0) {
-        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || v <= 0) {
-            cudaGetLastError();
+        if (hipDeviceGetAttribute(&v, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || v <= 0) {
+            hipGetLastError();
             v = 1;
         }
         g_plan_sms[dev].store(v, std::memory_order_relaxed);
@@ -62,17 +66,17 @@ int plan_sms(int ordinal) {
 
 int device_count() {
     int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipGetDeviceCount(&count) != hipSuccess) {
+        hipGetLastError();
         return 0;
     }
     return count < 0 ? 0 : count;
 }
 
 bool device_summary(int ordinal, std::string& name, std::string& detail) {
-    cudaDeviceProp p{};
-    if (ordinal < 0 || ordinal >= device_count() || cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) {
-        cudaGetLastError();
+    hipDeviceProp_t p{};
+    if (ordinal < 0 || ordinal >= device_count() || hipGetDeviceProperties(&p, ordinal) != hipSuccess) {
+        hipGetLastError();
         return false;
     }
     char buf[160];
@@ -85,20 +89,74 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
 
 bool device_pci_bus_id(int ordinal, std::string& id) {
     char buf[64] = {};
-    if (ordinal < 0 || cudaDeviceGetPCIBusId(buf, sizeof buf, ordinal) != cudaSuccess) {
-        cudaGetLastError();
+    if (ordinal < 0 || hipDeviceGetPCIBusId(buf, sizeof buf, ordinal) != hipSuccess) {
+        hipGetLastError();
         return false;
     }
     id = buf;
     return true;
 }
 
+#if defined(BASALT_HIP)
+namespace {
+
+// The narrowest PCIe link between the card and its root complex, from sysfs: bytes per second and direction after line
+// encoding (8b/10b to generation 2, 128b/130b from generation 3 on). Every link up the path counts: a Vega 20 board sits
+// behind its own switch, whose GPU side reports 16 GT/s x16 whatever the slot trained to (an MI50 in a Gen3 x8 slot).
+// 0 when sysfs does not know the card.
+double sysfs_link_bytes(std::string bus) {
+    for (char& c : bus) c = (char) std::tolower((unsigned char) c);
+    char real[PATH_MAX];
+    if (!realpath(("/sys/bus/pci/devices/" + bus).c_str(), real)) return 0;
+    std::string p = real;
+    double least = 0;
+    for (;;) {
+        double gts = 0;
+        int w = 0;
+        FILE* f = std::fopen((p + "/current_link_speed").c_str(), "r");
+        if (!f) break;
+        const int a = std::fscanf(f, "%lf", &gts);
+        std::fclose(f);
+        f = std::fopen((p + "/current_link_width").c_str(), "r");
+        if (!f) break;
+        const int b = std::fscanf(f, "%d", &w);
+        std::fclose(f);
+        if (a == 1 && b == 1 && gts > 0 && w > 0) {
+            const double lane = gts <= 5.0 ? gts * 1e8 : gts * 1e9 / 8.0 * 128.0 / 130.0;
+            least = least == 0 ? lane * w : std::min(least, lane * w);
+        }
+        const size_t s = p.rfind('/');
+        if (s == std::string::npos || s == 0) break;
+        p.resize(s);
+    }
+    return least;
+}
+
+}  // namespace
+
+// No NVML on ROCm: the link from sysfs, the clock from the runtime (the CU count times the peak engine clock).
+DeviceRates device_rates(int ordinal) {
+    DeviceRates r;
+    std::string bus;
+    int cus = 0, khz = 0;
+    if (!device_pci_bus_id(ordinal, bus) || hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, ordinal) != hipSuccess) {
+        hipGetLastError();
+        return r;
+    }
+    if (hipDeviceGetAttribute(&khz, hipDeviceAttributeClockRate, ordinal) == hipSuccess && khz > 0)
+        r.sm_hz = (double) cus * (double) khz * 1e3;
+    else
+        hipGetLastError();
+    r.link_bytes = sysfs_link_bytes(bus);
+    return r;
+}
+#else
 DeviceRates device_rates(int ordinal) {
     DeviceRates r;
     std::string bus;
     int sms = 0;
-    if (!device_pci_bus_id(ordinal, bus) || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ordinal) != cudaSuccess) {
-        cudaGetLastError();
+    if (!device_pci_bus_id(ordinal, bus) || hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, ordinal) != hipSuccess) {
+        hipGetLastError();
         return r;
     }
     const platform::DynLib lib = platform::DynLib::open_nvml();
@@ -119,8 +177,8 @@ DeviceRates device_rates(int ordinal) {
         // NVML_SUCCESS: a plan built on that 0.25 GB/s "link" is worse off than on nothing, which is what a card
         // NVML cannot open leaves as unknown.
         int integrated = 0;
-        const bool asked = cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, ordinal) == cudaSuccess;
-        if (!asked) cudaGetLastError();   // a probe that failed leaves its code for whatever reads the last error next
+        const bool asked = hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, ordinal) == hipSuccess;
+        if (!asked) hipGetLastError();   // a probe that failed leaves its code for whatever reads the last error next
         const bool on_link = !asked || integrated == 0;
         if (on_link && gen && width && gen(h, &g) == 0 && width(h, &w) == 0 && g >= 1 && g <= 6)
             r.link_bytes = kLaneBytes[g] * w;
@@ -129,11 +187,12 @@ DeviceRates device_rates(int ordinal) {
     if (shut) shut();
     return r;
 }
+#endif
 
 namespace {
 
-std::string device_fault(const char* call, cudaError_t e, int ordinal) {
-    return std::string(call) + ": " + cudaGetErrorString(e) + " (code " + std::to_string((int) e) + "), device " +
+std::string device_fault(const char* call, hipError_t e, int ordinal) {
+    return std::string(call) + ": " + hipGetErrorString(e) + " (code " + std::to_string((int) e) + "), device " +
            std::to_string(ordinal) + " of " + std::to_string(device_count());
 }
 
@@ -141,22 +200,22 @@ std::string device_fault(const char* call, cudaError_t e, int ordinal) {
 
 bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std::string& why) {
     int prev = 0;
-    cudaError_t e = cudaGetDevice(&prev);
+    hipError_t e = hipGetDevice(&prev);
     const int at = ordinal < 0 ? prev : ordinal;
-    const char* call = "cudaGetDevice";
-    if (e == cudaSuccess && ordinal >= 0 && ordinal != prev) {
-        call = "cudaSetDevice";
-        e = cudaSetDevice(ordinal);
+    const char* call = "hipGetDevice";
+    if (e == hipSuccess && ordinal >= 0 && ordinal != prev) {
+        call = "hipSetDevice";
+        e = hipSetDevice(ordinal);
     }
     size_t f = 0, t = 0;
-    if (e == cudaSuccess) {
-        call = "cudaMemGetInfo";
+    if (e == hipSuccess) {
+        call = "hipMemGetInfo";
         e = basalt::core::gpu_mem_info(&f, &t);
-        if (ordinal >= 0 && ordinal != prev) cudaSetDevice(prev);
+        if (ordinal >= 0 && ordinal != prev) hipSetDevice(prev);
     }
-    if (e != cudaSuccess) {
+    if (e != hipSuccess) {
         why = device_fault(call, e, at);
-        cudaGetLastError();
+        hipGetLastError();
         return false;
     }
     free_bytes = f;
@@ -169,18 +228,18 @@ bool devices_allocate(const std::vector<int>& ordinals, std::string& why) {
         uint64_t f = 0, t = 0;
         if (!device_memory(ordinal, f, t, why)) return false;
         int prev = 0;
-        cudaGetDevice(&prev);
+        hipGetDevice(&prev);
         const int d = ordinal < 0 ? prev : ordinal;
         void* p = nullptr;
-        cudaError_t e = d == prev ? cudaSuccess : cudaSetDevice(d);
-        if (e == cudaSuccess) {
-            e = cudaMalloc(&p, 1ull << 20);
-            if (e == cudaSuccess) cudaFree(p);
-            if (d != prev) cudaSetDevice(prev);
+        hipError_t e = d == prev ? hipSuccess : hipSetDevice(d);
+        if (e == hipSuccess) {
+            e = hipMalloc(&p, 1ull << 20);
+            if (e == hipSuccess) hipFree(p);
+            if (d != prev) hipSetDevice(prev);
         }
-        if (e != cudaSuccess) {
-            why = device_fault("cudaMalloc of 1 MiB", e, d);
-            cudaGetLastError();
+        if (e != hipSuccess) {
+            why = device_fault("hipMalloc of 1 MiB", e, d);
+            hipGetLastError();
             return false;
         }
     }
@@ -191,40 +250,40 @@ double device_h2d_gbps(int ordinal) {
     constexpr size_t kBytes = 256ull << 20;
     constexpr int kCopies = 6;
     int prev = 0;
-    if (ordinal < 0 || ordinal >= device_count() || cudaGetDevice(&prev) != cudaSuccess || cudaSetDevice(ordinal) != cudaSuccess) {
-        cudaGetLastError();
+    if (ordinal < 0 || ordinal >= device_count() || hipGetDevice(&prev) != hipSuccess || hipSetDevice(ordinal) != hipSuccess) {
+        hipGetLastError();
         return 0;
     }
     void* host = nullptr;
     void* dev = nullptr;
-    cudaStream_t st = nullptr;
-    cudaEvent_t ev[kCopies + 1] = {};
-    bool ok = cudaHostAlloc(&host, kBytes, cudaHostAllocPortable) == cudaSuccess;
-    ok = ok && cudaMalloc(&dev, kBytes) == cudaSuccess && cudaStreamCreate(&st) == cudaSuccess;
-    for (cudaEvent_t& e : ev) ok = ok && cudaEventCreate(&e) == cudaSuccess;
+    hipStream_t st = nullptr;
+    hipEvent_t ev[kCopies + 1] = {};
+    bool ok = hipHostAlloc(&host, kBytes, hipHostMallocPortable) == hipSuccess;
+    ok = ok && hipMalloc(&dev, kBytes) == hipSuccess && hipStreamCreate(&st) == hipSuccess;
+    for (hipEvent_t& e : ev) ok = ok && hipEventCreate(&e) == hipSuccess;
     double best = 0;
     if (ok) {
-        cudaMemcpyAsync(dev, host, kBytes, cudaMemcpyHostToDevice, st);   // the copy engine and the link up
-        cudaStreamSynchronize(st);
-        cudaEventRecord(ev[0], st);
+        hipMemcpyAsync(dev, host, kBytes, hipMemcpyHostToDevice, st);   // the copy engine and the link up
+        hipStreamSynchronize(st);
+        hipEventRecord(ev[0], st);
         for (int i = 0; i < kCopies; ++i) {
-            cudaMemcpyAsync(dev, host, kBytes, cudaMemcpyHostToDevice, st);
-            cudaEventRecord(ev[i + 1], st);
+            hipMemcpyAsync(dev, host, kBytes, hipMemcpyHostToDevice, st);
+            hipEventRecord(ev[i + 1], st);
         }
-        if (cudaEventSynchronize(ev[kCopies]) == cudaSuccess)
+        if (hipEventSynchronize(ev[kCopies]) == hipSuccess)
             for (int i = 0; i < kCopies; ++i) {
                 float ms = 0.f;
-                if (cudaEventElapsedTime(&ms, ev[i], ev[i + 1]) == cudaSuccess && ms > 0.01f)
+                if (hipEventElapsedTime(&ms, ev[i], ev[i + 1]) == hipSuccess && ms > 0.01f)
                     best = std::max(best, (double) kBytes / ((double) ms * 1e-3) / 1e9);
             }
     }
-    for (cudaEvent_t e : ev)
-        if (e) cudaEventDestroy(e);
-    if (st) cudaStreamDestroy(st);
-    if (dev) cudaFree(dev);
-    if (host) cudaFreeHost(host);
-    cudaGetLastError();
-    cudaSetDevice(prev);
+    for (hipEvent_t e : ev)
+        if (e) hipEventDestroy(e);
+    if (st) hipStreamDestroy(st);
+    if (dev) hipFree(dev);
+    if (host) hipHostFree(host);
+    hipGetLastError();
+    hipSetDevice(prev);
     return best;
 }
 
@@ -235,16 +294,16 @@ namespace basalt::core {
 
 std::string device_code_error() {
     // every .cu of the engine is compiled for the same CMAKE_CUDA_ARCHITECTURES, so this kernel stands for all
-    cudaFuncAttributes a{};
-    const cudaError_t e = cudaFuncGetAttributes(&a, poison_kernel);
-    if (e == cudaSuccess) return {};
-    cudaGetLastError();
-    return cudaGetErrorString(e);
+    hipFuncAttributes a{};
+    const hipError_t e = hipFuncGetAttributes(&a,reinterpret_cast<const void*>(poison_kernel));
+    if (e == hipSuccess) return {};
+    hipGetLastError();
+    return hipGetErrorString(e);
 }
 
 DeviceInfo device_info(int ordinal) {
     int count = 0;
-    check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
+    check(hipGetDeviceCount(&count), "hipGetDeviceCount");
     if (count == 0) {
         throw CudaError("no CUDA device is present; this build needs an NVIDIA GPU of compute capability " + cuda_cc_dotted(), -1);
     }
@@ -255,41 +314,49 @@ DeviceInfo device_info(int ordinal) {
     }
     DeviceInfo d;
     d.ordinal = ordinal;
-    check(cudaSetDevice(ordinal), "cudaSetDevice");
+    check(hipSetDevice(ordinal), "hipSetDevice");
 
-    cudaDeviceProp p{};
-    check(cudaGetDeviceProperties(&p, ordinal), "cudaGetDeviceProperties");
+    hipDeviceProp_t p{};
+    check(hipGetDeviceProperties(&p, ordinal), "hipGetDeviceProperties");
     d.name = p.name;
     d.cc_major = p.major;
     d.cc_minor = p.minor;
     d.multi_processor_count = p.multiProcessorCount;
 
     size_t free_b = 0, total_b = 0;
-    check(basalt::core::gpu_mem_info(&free_b, &total_b), "cudaMemGetInfo");
+    check(basalt::core::gpu_mem_info(&free_b, &total_b), "hipMemGetInfo");
     d.free_bytes = free_b;
     d.total_bytes = total_b;
 
-    check(cudaDriverGetVersion(&d.driver_version), "cudaDriverGetVersion");
-    check(cudaRuntimeGetVersion(&d.runtime_version), "cudaRuntimeGetVersion");
+    check(hipDriverGetVersion(&d.driver_version), "hipDriverGetVersion");
+    check(hipRuntimeGetVersion(&d.runtime_version), "hipRuntimeGetVersion");
 
     // The binary holds code for one compute capability only; a card of another compute capability is refused here rather than failing
     // at its first kernel launch.
+#if defined(BASALT_HIP)
+    // HIP port: the code objects are gfx906 only; accept the card by its architecture name (gfx906[:sramecc+:xnack-]).
+    if (std::string(p.gcnArchName).rfind("gfx906", 0) != 0) {
+        throw CudaError("device " + d.name + " is " + std::string(p.gcnArchName) + "; this build needs a gfx906 GPU (MI50/MI60)",
+                        -1);
+    }
+#else
     if (!cuda_cc_is_ours(d.cc_major, d.cc_minor)) {
         throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) + "." +
                             std::to_string(d.cc_minor) + "; this build needs an NVIDIA GPU of compute capability " +
                             cuda_cc_dotted(),
                         -1);
     }
+#endif
     return d;
 }
 
 DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
     : capacity_(bytes), ordinal_(ordinal), poison_(poison) {
     if (bytes == 0) throw CudaError("DeviceArena of 0 bytes", -1);
-    check(cudaSetDevice(ordinal), "cudaSetDevice");
+    check(hipSetDevice(ordinal), "hipSetDevice");
     // One allocation for the whole region.  cudaMalloc of a large block is the thing that can fail late, so it
     // happens once, here, before anything depends on it.
-    check(cudaMalloc(&base_, (size_t) bytes), "cudaMalloc");
+    check(hipMalloc(&base_, (size_t) bytes), "hipMalloc");
     if (poison_) {
         try {
             const int threads = 256;
@@ -301,12 +368,12 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
             for (uint64_t b = 0; b < blocks; b += max_blocks) {
                 const uint64_t chunk = (blocks - b < max_blocks) ? (blocks - b) : max_blocks;
                 poison_kernel<<<(unsigned) chunk, threads>>>((float*) base_ + b * threads, n - b * threads);
-                check(cudaGetLastError(), "poison_kernel");
+                check(hipGetLastError(), "poison_kernel");
             }
-            check(cudaDeviceSynchronize(), "poison sync");
+            check(hipDeviceSynchronize(), "poison sync");
         } catch (...) {
-            (void) cudaDeviceSynchronize();
-            cudaFree(base_);
+            (void) hipDeviceSynchronize();
+            hipFree(base_);
             base_ = nullptr;
             throw;
         }
@@ -316,7 +383,7 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
 DeviceArena::~DeviceArena() {
     if (!base_) return;
     const OnDevice on(ordinal_);
-    cudaFree(base_);          // best effort: a destructor must not throw
+    hipFree(base_);          // best effort: a destructor must not throw
 }
 
 void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {

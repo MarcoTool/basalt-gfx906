@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // src/models/gemma4/vision_parity.cpp - Gemma 4's image encoder on the real projector: per picture its plan, the encode time
 // and the rows, written for an outside reference with the picture the encoder read.
 //
