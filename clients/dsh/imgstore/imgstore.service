@@ -1,0 +1,20 @@
+# Reference unit for imgstore. Replace YOUR_USER, the script path and the allow-list before installing:
+#   sudo cp imgstore.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now imgstore
+[Unit]
+Description=imgstore: content-addressed screenshot store for Basalt
+After=network-online.target
+
+[Service]
+User=YOUR_USER
+Environment=IMGSTORE_DIR=/var/lib/imgstore
+Environment=IMGSTORE_PORT=8081
+Environment=IMGSTORE_MAX_GB=20
+# The machine running imgproxy, plus loopback. Keep this list as short as possible.
+Environment=IMGSTORE_ALLOW=127.0.0.1,CLIENT_IP
+ExecStart=/usr/bin/python3 /opt/imgstore/imgstore.py
+Restart=always
+RestartSec=5
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

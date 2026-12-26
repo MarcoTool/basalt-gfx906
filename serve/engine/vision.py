@@ -26,17 +26,33 @@ VISION_READY_S = 300.0
 VISION_ENCODE_S = 300.0
 VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
 
-# 2026-12-14 lazy pictures (SVL1). BASALT_VISION_STORE=<dir> keeps every picture's encoder answer (.sve) on disk under
+# Lazy pictures (SVL1). BASALT_VISION_STORE=<dir> keeps every picture's encoder answer (.sve) on disk under
 # its content key, with an index (key -> tokens, grid). A request then hands the engine a manifest naming each picture
 # by key and file instead of one combined embeddings file: the engine reads the rows only for pictures past the prefix
-# its cache already holds, so a long chat with hundreds of screenshots costs nothing per step for the old ones. A source
-# under /mnt/nvme/imgstore/<sha256>.<ext> (written by imgstore) is not even read: its name is its content key.
+# its cache already holds, so a long chat with hundreds of screenshots costs nothing per step for the old ones. With
+# BASALT_IMGSTORE_DIR=<dir>, a source at <dir>/<sha256>.<ext> (written by clients/dsh/imgstore) is not even read: its
+# name is its content key. Unset, every source is read and hashed.
 # BASALT_VISION_STORE_GB caps the store (default 40); the least recently used answers leave first.
 import re as _re
 import struct as _struct
 LAZY_STORE = os.environ.get("BASALT_VISION_STORE") or None
 LAZY_STORE_BYTES = int(float(os.environ.get("BASALT_VISION_STORE_GB", "40")) * (1 << 30))
-_IMGSTORE = _re.compile(r"^(?:file://)?/mnt/nvme/imgstore/([0-9a-f]{64})\.(?:png|jpg|jpeg|webp|gif)$")
+_IMGSTORE_DIR = (os.environ.get("BASALT_IMGSTORE_DIR") or "").rstrip("/")
+_IMGSTORE = (_re.compile(r"^(?:file://)?" + _re.escape(_IMGSTORE_DIR) + r"/([0-9a-f]{64})\.(?:png|jpg|jpeg|webp|gif)$")
+             if _IMGSTORE_DIR else None)
+
+
+def _imgstore_allowed(src: str, allowed: ImageSources | None) -> bool:
+    """Whether a request may name an imgstore file by its key alone (no read): a local request, or one whose
+    --image-dir covers the store. Otherwise a cached embedding would answer for a file the request may not read."""
+    if allowed is None:
+        return False
+    if allowed.local:
+        return True
+    from serve.engine.image_source import _within
+    path = src[7:] if src.startswith("file://") else src
+    real = os.path.realpath(path)
+    return any(_within(real, r) and real != r for r in allowed.dirs)
 IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImagePixels
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
@@ -482,7 +498,9 @@ class Vision:
             idx = self._lazy_index()
         recs, need = [None] * len(sources), []
         for i, src in enumerate(sources):
-            m = _IMGSTORE.match(src) if isinstance(src, str) else None
+            m = _IMGSTORE.match(src) if _IMGSTORE is not None and isinstance(src, str) else None
+            if m and not _imgstore_allowed(src, allowed):
+                m = None                            # not this request's to name: read it under the normal policy
             data = None
             if m:
                 key = m.group(1)[:32]

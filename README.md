@@ -1,120 +1,254 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
+# Basalt-gfx906
 
-Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
-on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
-(Arm64, sm_121), with what does not fit in VRAM
-(the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basalt.jgulfo.com](https://basalt.jgulfo.com).
+**A HIP / ROCm port of [Basalt](https://github.com/jesdga95/basalt) that runs DeepSeek-V4.1-Flash on two AMD Instinct MI50 (gfx906).**
 
-<p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
+[Results](#results) · [How it works](#how-it-works-on-gfx906) · [Build guide](docs/gfx906/building.md) · [Known limitations](#known-limitations)
 
-**Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
+## Results
 
-Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
+DeepSeek-V4.1-Flash UD-IQ1_S on 2× MI50 32 GB, 1M-token context.
 
-<p align="center">
-  <a href="https://github.com/sponsors/jesdga95"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
-  <a href="https://ko-fi.com/jesdga"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
-  <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
-</p>
+| | |
+|---|---|
+| **Decode, speculative (`--spec 3`)** | **43–46 tok/s** |
+| **Decode, plain (`--spec 0`)** | **31.5 tok/s** |
+| **Prefill, peak** | **1,177 tok/s** (128K prompt) |
+| **Prefill, full 1M prompt** | **897 tok/s** |
+| **Accuracy (KL vs reference, fp8 KV)** | **≈ 0.010** |
+
+### Reference hardware
+
+The other rows are runs that upstream Basalt users submitted with `basalt-bench --community`
+([docs/community/runs](docs/community/runs/deepseek-v4.1-flash)), on NVIDIA Blackwell cards with speculative decoding on.
+The MI50 row comes from this fork's own runs, not from that benchmark. Its decode figure is the closest match, a code
+answer with `--spec 3`, which lines up with the community "structured" column. Quantizations differ by row, so read this
+as a rough guide, not a ranking.
+
+| GPU | CPU | CPU expert path | RAM bandwidth | Quant | Prefill 16K | Prefill 64K | Decode, structured |
+|---|---|---|---|---|---|---|---|
+| **2× MI50 32 GB (this fork)** | **Threadripper 1920X, 12 cores (Zen 1)** | **AVX2** | **56 GB/s** | **UD-IQ1_S** | **939** | **1,160** | **43–46** |
+| RTX 5060 Ti 16 GB | EPYC 7K62, 48 cores (Zen 2) | AVX2 | 115 GB/s | IQ1_M | 558 | 673 | 29.8 |
+| RTX 5070 Ti 16 GB | Xeon Gold 6252, 48 cores (Cascade Lake) | AVX2 ¹ | 164 GB/s | IQ1_M | 957 | 1,187 | 51.8 |
+| 2× RTX 5060 Ti 16 GB | Ryzen 9 9950X, 16 cores (Zen 5) | AVX-512 | 62 GB/s | IQ2_S | 693 | 1,359 | 77.3 |
+| RTX PRO 4500 Blackwell 32 GB | Threadripper PRO 5975WX, 31 cores (Zen 3) | AVX2 | 112 GB/s | IQ2_XXS | 1,322 | 1,640 | 68.7 |
+| RTX 5090 Laptop 24 GB | Core Ultra 9 275HX, 24 cores (Arrow Lake) | AVX-VNNI ² | 59 GB/s | IQ2_XXS | 956 | 1,097 | 18.8 |
+| RTX 5090 32 GB | Ryzen 9 7950X3D, 16 cores (Zen 4) | AVX-512 | 54 GB/s | IQ2_XXS | 2,545 | 3,183 | 98.7 |
+
+¹ Basalt's AVX-512 expert kernels need AVX-512 VBMI and VNNI. Cascade Lake has AVX-512 without VBMI, so it runs the AVX2
+path. ² Inferred from the CPU's instruction set (AVX2 with AVX-VNNI, no AVX-512; Basalt's IQ kernels select their AVX-VNNI variant on such CPUs); the run file does not record
+which path was used. The "CPU expert path" column for the other rows is inferred the same way.
+
+### Details
+
+Measured on the [test hardware](#test-hardware) with the reference settings. Some rows were measured on the earlier
+DeepSeek-V4.1-Flash-1017 UD-IQ1_S file, which has the same architecture; the table says which.
+
+#### Decode (tok/s)
+
+| Workload | Model file | Decode |
+|---|---|---|
+| `--spec 0`, p50 over 128 generated tokens | 1017 | 31.5 |
+| `--spec 3`, coding question, 300 generated tokens | 1214 | 43.4–44.6 |
+| `--spec 3`, 4K code context, 1,000+ generated tokens | 1017 | 45.5–46.4 |
+| `--spec 3`, 110,253-token code context | 1017 | 33.9 |
+
+#### Prefill vs prompt length (tok/s)
+
+CLI, fp8 KV, 16,384-token chunks, 1017 file:
+
+| Prompt | 4K | 16K | 32K | 64K | 128K | 256K | 512K | 1M |
+|---|---|---|---|---|---|---|---|---|
+| Prefill | 523 | 939 | 1,081 | 1,160 | 1,177 | 1,147 | 1,056 | 897 |
+
+#### Images
+
+A 1078×904 screenshot (596 image tokens): time to first token about 5.7 s for a new image, 0.33 s for the same image
+again. Prefill and decode speed after the image are the same as without one.
+
+#### Accuracy
+
+Teacher-forced KL divergence over the last 256 positions of an 845-token prompt: about 0.010 with fp8 KV
+(same top-1 token 94–95%), 0.0055–0.0073 with fp16 KV. TODO: confirm how the reference logits were produced
+(believed to be a llama.cpp GPU run).
+
+### Test hardware
+
+| Part | Model | What matters for these numbers |
+|---|---|---|
+| GPU | 2× AMD Radeon Instinct MI50 32 GB (gfx906, Vega 20) | HBM2, 1,024 GB/s rated per card (about 780–835 GB/s measured streaming read). No matrix cores: int8 `v_dot4` and fp16 `v_dot2` do the math. |
+| GPU link | PCIe 3.0 x16 per card | The two cards sit on different PCIe root complexes, no peer-to-peer; the split-mode handoff goes through host memory. |
+| CPU | AMD Ryzen Threadripper 1920X (Zen 1), 12 cores / 24 threads | AVX2 only (no AVX-512, no VNNI). Runs the experts that do not fit in VRAM; the CPU expert path is compute-bound on IQ1_S decode. |
+| RAM | 128 GB DDR4-2666, quad channel (8× 16 GB) | About 56 GB/s measured streaming read. Holds about 82 GiB of experts and engram after load. |
+| Storage | NVMe SSD (PCIe 3.0) | Holds the 242 GB `.basalt` file; affects load time only. |
+| Software | Ubuntu 22.04, in-kernel `amdgpu`; build and run inside a ROCm 7.14 gfx906 container (HIP 7.14, g++ 13, CMake 3.28) | No ROCm install on the host. |
+
+## Overview
+
+Upstream Basalt is a CUDA inference engine written for NVIDIA Blackwell. It keeps the dense part of a
+mixture-of-experts model on the GPU and the experts that do not fit in VRAM in system RAM. That split is also what an
+MI50 owner needs for DeepSeek-V4.1-Flash: two 32 GB cards cannot hold the experts, but they can hold the dense layers,
+the KV cache and a good share of the experts, with the rest computed on the CPU.
+
+This fork is upstream Basalt `cc48d62` plus one commit that ports the DeepSeek-V4.1 path to HIP for gfx906 (wave64,
+no matrix cores, no virtual memory management). The reference setup is DeepSeek-V4.1-Flash-1214 UD-IQ1_S on 2× MI50
+with split mode, fp8 KV, a 1M-token context, DSpark speculative decoding and image input.
+
+The scope is deliberately narrow: **DeepSeek-V4.1-Flash only.** The other models upstream supports are not built
+(`BASALT_MODELS` must be `deepseek41`), and nothing here targets other AMD architectures. The upstream README is kept
+at [docs/upstream/README.md](docs/upstream/README.md); the rest of `docs/` is still upstream's CUDA documentation
+unless it lives under `docs/gfx906/`.
+
+## Status
+
+| Configuration | Notes |
+|---|---|
+| DeepSeek-V4.1-Flash-1214 UD-IQ1_S, 2× MI50, `--gpu-mode split`, `--kv fp8`, `--spec 3`, `--vision dynamic`, `--max-running 1`, 1M context | Reference setup; the settings used in this README |
+| One MI50, MI60, other quants, other host RAM sizes | Not tested |
+| Any other model | Not built |
+
+## How it works on gfx906
+
+The port keeps upstream's engine (scheduler, expert tiering, server, tokenizer, `.basalt` file format) and replaces
+what depends on Blackwell:
+
+- **Hipified sources with a compatibility layer.** `include/hip_compat.h` covers the CUDA intrinsics hipify leaves
+  behind (dp4a, byte-lane SIMD, PDL calls); `include/warp32.h` emulates a 32-lane warp as two halves of a wave64.
+- **Blackwell-only paths replaced or gated off.** Thread-block clusters / DSMEM, TMA, cp.async, FP8/FP4 tensor ops and
+  NVML are not available; their callers fall back to portable paths (single-block sampler, NVML-free memory queries,
+  PDL as a no-op). The int8-MMA probe reports unavailable and the dp4a (`v_dot4`) kernels run instead.
+- **No VMM.** MI50 reports no virtual memory management support, so the elastic KV pool and the expert cache are
+  allocated once up front instead of growing and shrinking. `--vram-reserve-mib` matters more here than upstream.
+- **New kernels for gfx906:**
+  - `g906_mv`: decode matvec for Q5_K, Q6_K and Q8_0 dense weights (row kernel adapted from G0ldd1's gfx906 work, see
+    [Credits](#credits-and-license)).
+  - `mmq_g906`: prompt-path MoE and dense products with `v_dot4` instead of llama.cpp's mma-only MMQ (layout and
+    decoders adapted from ruby-gfx906).
+  - `prefill_attn_g906`: prompt attention (MQA) using `dot2`.
+  - Cluster-free index keys, SWAR / "g9" routed-expert kernels for the IQ1_S / IQ2_XXS experts, and a gfx906 path for
+    the vision encoder.
+- **Split mode across two cards.** Layers 0–19 (about 8.5 GiB of dense weights) plus the DSpark drafter, KV cache and
+  vision encoder sit on the first card; layers 20–39 (about 4.5 GiB) and the output head on the second. The remaining
+  VRAM is filled with experts; experts that do not fit run on the CPU with Basalt's IQ1_S AVX2 kernel.
+
+`tests_hip/` holds parity tests and microbenchmarks for the new kernels. Details and commands are in the
+[build guide](docs/gfx906/building.md#verification).
 
 ## Requirements
 
-- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
-- Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
-- Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1) and CUDA 13.4+ ([Arm64](docs/arm64.md#windows-on-arm)).
-- CUDA 13.
-- CMake 3.24+ and Ninja, GCC 13+ (Linux), Python 3.12+, and enough system RAM for the experts that do not fit in VRAM.
-- The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
+These come from the test hardware, not tested minimums.
+
+| Item | Needed |
+|---|---|
+| GPU | 2× MI50 32 GB (or another gfx906 card; only MI50 tested). The device check rejects non-gfx906 GPUs. |
+| System RAM | Basalt itself holds 82–86 GiB after load with the reference settings. 128 GB works; 96 GB is untested and likely too tight. |
+| Disk | About 242 GB for the downloaded GGUFs, about 242.6 GB for the converted `.basalt` file, and up to 80 GiB for the image and conversation caches if enabled (40 GiB each in the reference setup) |
+| CPU | x86-64 with AVX2 (the CPU expert kernel uses it) |
+| Software | Docker with `/dev/kfd` and `/dev/dri` access, a ROCm 7.x gfx906 build environment, Python 3.12+ for the server and the converter |
 
 ## Quick start
 
-Prebuilt Linux and Windows archives for x64 and Arm64 are attached to each
-[release](https://github.com/jesdga95/basalt/releases) ([what they need](docs/platforms.md#release-archives)); otherwise build from source:
+The full version with every flag explained is in [docs/gfx906/building.md](docs/gfx906/building.md). No prebuilt
+images or binaries are published.
 
-```sh
-git clone https://github.com/jesdga95/basalt && cd basalt
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all
-cmake --build build                     # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
-                                        # Windows: from an x64 VS 2022 prompt, an Arm64 machine from an Arm64 one
-                                        # ([platforms](docs/platforms.md#building-on-windows))
-                                        # Ninja runs one compile a CPU thread; another generator: [building](docs/building.md#the-generator)
-                                        # -DBASALT_MODELS is required: all, or the ids of the models you want, such as -DBASALT_MODELS=qwen4exp ([building](docs/building.md#building-only-some-models))
-pip install -r requirements.txt
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-NVFP4-DQ6_K.basalt --local-dir models
+```bash
+# 1. Source
+git clone https://github.com/MarcoTool/basalt-gfx906.git /path/to/basalt-gfx906
+cd /path/to/basalt-gfx906
+
+# 2. Python 3.12+ venv for the server and the converter (Ubuntu 22.04's python3 is too old;
+#    the venv and its base interpreter must also be mounted into the serve container, see the build guide)
+/path/to/python3.13/bin/python3 -m venv /path/to/venv
+/path/to/venv/bin/pip install Jinja2==3.1.6 MarkupSafe==3.0.4 numpy==2.5.5 pillow==13.0.0 \
+  PyYAML==6.0.4 regex==2026.12.8 tqdm==4.70.1
+
+# 3. Model files (about 242 GB) from unsloth/DeepSeek-V4.1-Flash-1214-GGUF
+#    UD-IQ1_S/*-0000{1..5}-of-00005.gguf, dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf, mmproj-F16.gguf
+#    into /path/to/models (see the build guide for the file list and sizes)
+
+# 4. Convert to a .basalt file (on the host)
+/path/to/venv/bin/python tools/convert/convert.py \
+  --gguf   /path/to/models/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf \
+  --dspark /path/to/models/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf \
+  --mmproj /path/to/models/mmproj-F16.gguf \
+  --out    /path/to/models/DeepSeek-V4.1-Flash-1214-UD-IQ1_S.basalt
+
+# 5. Build container and binary
+docker build -t basalt-gfx906-build docker/gfx906
+#    then run the cmake configure + build from the build guide inside it -> bin/basalt
+
+# 6. Serve: the binary runs inside the build container (it needs the image's ROCm 7.14 / Ubuntu 24.04 runtime).
+#    Use the complete `docker run` from section 7 of the build guide (devices, mounts, environment variables).
+#    The engine part of it is:
+#      bin/basalt serve /path/to/models/DeepSeek-V4.1-Flash-1214-UD-IQ1_S.basalt \
+#        --python /path/to/venv/bin/python --host 127.0.0.1 --port 8080 \
+#        --gpu 0,1 --gpu-mode split --kv fp8 --max-context 1048576 \
+#        --ram-reserve-mib 20480 --vram-reserve-mib 2048 --spec 3 --max-running 1 --vision dynamic
 ```
 
-Put the settings in `basalt_config.json`:
+The server speaks the OpenAI and Anthropic APIs as upstream does.
 
-```json
-{
-  "version": 2,
-  "models": [{ "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt", "gpu": "0,1", "gpu-mode": "peer", "kv": "int8" }],
-  "engine": { "resident-experts": true },
-  "server": { "port": 8080 }
-}
+## Known limitations
+
+1. **No VMM on gfx906.** The KV pool and expert cache are one fixed allocation each. VRAM lent to the expert cache is not
+   given back, so leave headroom with `--vram-reserve-mib` (2048 in the reference setup).
+2. **Decode is bound by the CPU experts.** Experts that do not fit in VRAM run on the CPU, and the GPU waits for them.
+3. **Concurrency does not scale well.** Prompts queue, and the checkpoint pool turns off when RAM runs short.
+   `--max-running 1` is the tested setting.
+4. **Set `BASALT_PARK_FLOOR_MIB`.** Without it, the serving RAM guard and the conversation cache take
+   `--ram-reserve-mib` as their floor. That value is sized for loading and is never met again once the model is loaded
+   on a 128 GB host, so the guard stays tripped: disk cache writes are refused and every request waits 30 s first. This
+   fork adds the variable to set the serving floor separately (2048 MiB in the reference setup).
+5. **Output is not bit-stable across settings.** Greedy output with `--spec 3` and `--spec 0` differs token by token for
+   the same prompt, and so can greedy output with a 33K vs a 1M `--max-context`.
+6. **Unported code.** 23 call sites still hit `BASALT_GFX906_STUB` and throw "not ported to gfx906 yet". The reference
+   setup does not reach them. Several upstream targets and tools are not built at all (see the build guide).
+7. **warp32 emulation.** Kernels with `blockDim.x = 32` waste half a wave64.
+8. **Cache invalidation.** The image embedding cache is keyed on image content only. Clear both the vision and the
+   conversation cache directories when you switch model files.
+
+## Repository layout
+
+What this fork adds or changes on top of upstream `cc48d62`:
+
+```
+README.md                         this file (upstream's is in docs/upstream/README.md)
+THIRD_PARTY_NOTICES.md            third-party code in the gfx906 port and its licences
+CMakeLists.txt                    reduced to the targets the deepseek41 build needs, HIP language, gfx906 default
+cmake/target_arch.cmake           HIP architecture handling
+include/hip_compat.h              CUDA intrinsics and PDL shims for HIP
+include/warp32.h                  32-lane warp emulation on wave64
+include/basalt/kernels/g906_mv.hpp
+src/kernels/cuda/g906_mv.cu(h)    gfx906 decode matvec (Q5_K / Q6_K / Q8_0)
+src/prefill/mmq/mmq_g906.cu       gfx906 prompt-path MMQ
+src/models/deepseek41/kernels/prefill_attn_g906.cu   gfx906 prompt attention
+tools/convert/model_sections.py   accepts the unsloth.reflink_pad metadata key of the 1214 GGUFs
+tests_hip/                        parity tests and microbenchmarks for the new kernels
+docker/gfx906/Dockerfile          build container (reconstructed, see the build guide)
+docs/gfx906/building.md           build, convert, run and verify
+clients/dsh/                      reference client configuration for dsh (not maintained, see its README)
 ```
 
-```sh
-bin/basalt serve --config basalt_config.json
-```
+Plus hipified edits across `src/` and `include/` (see `git show 1ead54a5 --stat`).
 
-The server listens on 127.0.0.1. Every setting: [configuration](docs/configuration/index.md). More examples:
-[example configurations](docs/configuration/examples.md).
+For long screenshot-heavy conversations from the dsh client, [clients/dsh/](clients/dsh/README.md) has reference
+configuration that keeps the prompt prefix stable and raises client timeouts for long prefills.
 
-## Models
+## Credits and license
 
-| Model | Context | Drafter | Images | Pack | Precision |
-|---|---|---|---|---|---|
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) | [precision](docs/precision/qwen4-35b-a3b.md) |
-| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
-| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
-| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
-| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
-| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
-| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
+- **[Basalt](https://github.com/jesdga95/basalt)** by Jesús Gulfo, MIT License. This fork is Basalt with a HIP port; the
+  root [LICENSE](LICENSE) is upstream's and is kept unchanged. Upstream's third-party notices are in
+  [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+- **[ruby-gfx906](https://github.com/G0ldd1/ruby-gfx906)** by G0ldd1, MIT License: the items layout and the `Mmqk<T>`
+  decoders in `mmq_g906.cu`, and the port of the row matvec used in `g906_mv.cuh`.
+- **[mi50-playground](https://github.com/G0ldd1/mi50-playground)**, MIT License: the gfx906 llama.cpp row matvec
+  (`g906-mmvq.cuh`) that `g906_mv.cuh` derives from.
+- **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)**, MIT License, © The ggml authors: the GGUF block layouts
+  and the code the above derives from.
+- **[mixa3607/ML-gfx906](https://github.com/mixa3607/ML-gfx906)**, MIT License: the ROCm 7.14 gfx906 container image the
+  build container is based on.
+- **[Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF)**: the UD-IQ1_S GGUFs, the DSpark drafter
+  and the mmproj file this fork is tested with.
 
-Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
-
-STQ-Trellis (`v8`) packs use mixed-bitrate per-expert trellis quantization (1.50 to 4.00 bpw) for smaller RAM footprints and lower KLD at matched size; currently supported for DeepSeek-V4.1-Flash (single GPU and two-GPU `--gpu-mode split`), with `--gpu-mode peer` and further models to follow.
-
-All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
-
-## Video
-
-Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video; DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and GLM-5.3-Flash do not. A video is named like an image in a chat message, and needs
-`--vision` and FFmpeg on the machine. Flash-Next decodes frames on the GPU with NVDEC; the 27B decodes them on the CPU.
-How a request names a video, and the limits: [video](docs/running.md#video).
-
-## Documentation
-
-- **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
-  [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
-  [documents](docs/configuration/documents.md),
-  [diagnostics](docs/configuration/diagnostics.md), [basalt-probe](docs/probe.md), [platforms](docs/platforms.md).
-- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [DeepSeek](docs/models/deepseek41.md),
-  [Qwen3.8-27B](docs/models/qwen38-27b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Hy4-flash](docs/models/hy4-flash.md), [Inkling 2 Mini](docs/models/inkling2.md),
-  [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md),
-  [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
-- **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
-  [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
-
-## Credits
-
-- **Code:** [Strata](https://github.com/Niko1221/Strata), the project Basalt forks (MIT); [Infernix](https://github.com/Wallawalla47/Infernix)
-  (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
-  (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
-  kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-- **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash) and [Google](https://huggingface.co/google) (Gemma 4), under the licences on their cards;
-  [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
-  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
-
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
-[sponsored](https://github.com/sponsors/jesdga95) the project.
-
-## License
-
-MIT, see [LICENSE](LICENSE).
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full licence texts and the file mapping. The model weights
+are not part of this repository; their licence is set by DeepSeek and the GGUF publisher. TODO: link the model card
+licence section.

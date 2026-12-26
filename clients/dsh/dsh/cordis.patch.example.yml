@@ -1,0 +1,45 @@
+# Reference dsh profile patch for Basalt. Tested with dsh 0.3.0-alpha.1; dsh config keys and entry ids may change
+# between releases. Merge the entries below into your profile's cordis.patch.yml (a top-level YAML array of patch
+# entries) instead of replacing the file.
+
+- id: llm-pi-ai
+  config:
+    providers:
+      basalt:
+        displayName: Basalt
+        api: openai-completions
+        # imgproxy on this machine; it forwards to the gateway (or Basalt) given by IMGPROXY_UPSTREAM
+        baseURL: http://127.0.0.1:8082/v1
+        apiKeyEnv: BASALT_API_KEY          # set in dsh's .env; any placeholder if the upstream checks no key
+        # long prefills can exceed dsh's 300 s defaults before the first token arrives
+        timeoutMs: 1200000
+        streamIdleTimeoutMs: 1200000
+        # high enough that dsh never drops or offloads old screenshots itself; imgproxy decides instead
+        maxRequestImages: 100000
+        imageOffloadCountQuantum: 100000
+        maxRequestImageBytes: 2097152000
+        requestImageBudgetCount: 100000
+        # level selected for a new conversation
+        reasoning: high
+        models:
+          # id must match the model name served by Basalt (or the gateway's alias for it);
+          # imgproxy sends images as paths only when the name contains one of IMGPROXY_PATH_MODELS
+          - id: deepseek-v4.1-flash
+            name: DeepSeek V4.1 Flash
+            contextWindow: 1048576
+            input: [ text, image ]
+            # Basalt accepts "none" or an integer 1-100 as reasoning_effort
+            reasoningEfforts:
+              off: "none"
+              minimal: "10"
+              low: "25"
+              medium: "50"
+              high: "75"
+              xhigh: "90"
+              max: "100"
+
+# optional: make this the default model for new conversations
+- id: agent-default-model
+  config:
+    provider: basalt
+    model: deepseek-v4.1-flash

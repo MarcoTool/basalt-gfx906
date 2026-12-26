@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Third-party notice: part of the gfx906 matvec derived from mi50-playground / ruby-gfx906 (MIT) and ggml (MIT,
+// Copyright (c) 2023-2026 The ggml authors); see src/kernels/cuda/g906_mv.cuh and THIRD_PARTY_NOTICES.md.
 // g906_mv.cu - gfx906 (wave64) decode matvec for Q5_K, Q6_K and Q8_0 (include/basalt/kernels/g906_mv.hpp).
 // Kernels in g906_mv.cuh. MIT License, Copyright (c) 2023-2026 The ggml authors (see native_mmvq.cu).
 //

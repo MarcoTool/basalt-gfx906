@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: MIT
+// Third-party notice (see THIRD_PARTY_NOTICES.md):
+//   The ROW kernel decoders and header sharing are derived from the gfx906 llama.cpp patch in mi50-playground
+//   (https://github.com/G0ldd1/mi50-playground, ggml/src/ggml-cuda/g906-mmvq.cuh; repository MIT License,
+//   Copyright (c) 2026 Peasant Smith and the Project Maya contributors, Copyright (c) 2026 Niko1221 and the Strata
+//   contributors), as ported to ruby-gfx906 (https://github.com/G0ldd1/ruby-gfx906, src/kernels/mv_row.inc),
+//   Copyright (c) 2026 G0ldd1, MIT License. That code carries Copyright (c) 2023-2026 The ggml authors, MIT License.
+//   Modifications for Basalt-gfx906 are distributed under the MIT License, as Basalt (LICENSE).
+//
 // g906_mv.cuh - gfx906 (wave64) decode matvec kernels for Q5_K, Q6_K and Q8_0 on row-major GGUF weights and Q8_1
 // activations. Included by g906_mv.cu inside basalt::kernels::(anonymous).
 //

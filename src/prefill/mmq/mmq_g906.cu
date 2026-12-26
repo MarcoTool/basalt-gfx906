@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: MIT
+// Third-party notice (see THIRD_PARTY_NOTICES.md):
+//   Portions of this file (the items layout of k_mmqk_items and the Mmqk<T> block decoders) are adapted from
+//   ruby-gfx906 (https://github.com/G0ldd1/ruby-gfx906), Copyright (c) 2026 G0ldd1, MIT License.
+//   The GGUF block layouts and decoding follow ggml, Copyright (c) 2023-2026 The ggml authors, MIT License.
+//   Modifications for Basalt-gfx906 are distributed under the MIT License, as Basalt (LICENSE).
+//
 // src/prefill/mmq/mmq_g906.cu (HIP port, gfx906) - the prompt path's MoE / dense products without tensor cores.
 //
 // Replaces llama.cpp's mma-only MMQ (mul_mat_q) behind mmq::Context::run. Items layout after ruby-gfx906's
