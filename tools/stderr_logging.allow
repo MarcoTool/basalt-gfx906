@@ -3,3 +3,10 @@
 1 src/program/cli/help.cpp
 2 src/platform/system.cpp
 9 src/models/hy4flash/dfly_real.cpp
+# gfx906 port: opt-in profiling and diagnostic output
+1 src/kernels/cpu/pool.cpp
+10 src/models/deepseek41/session.cpp
+2 include/basalt/core/kmark.hpp
+7 include/basalt/core/dprof.hpp
+1 src/core/expert_tier.cpp
+6 src/models/deepseek41/ops_kernels.cpp

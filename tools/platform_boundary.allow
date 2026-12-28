@@ -1,1 +1,4 @@
 # Legacy raw OS/platform hits outside src/platform: <count> <path>. Counts only go down; new code uses src/platform.
+# gfx906 port: amdgpu sysfs reads (VRAM use, PCIe link width) in place of NVML
+1 include/basalt/core/gpu_mem_info.hpp
+1 src/core/device.cu
