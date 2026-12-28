@@ -1,5 +1,5 @@
 // swq_test : the shared expert's clamped SwiGLU + q8_1 quantize, swiglu_clamped then native_quantize_q8_1 (the reference)
-// against round 8's swiglu_clamped_quantize_q8_1 (must be byte-identical) and round 7's native_swiglu_clamped_quantize_q8_1
+// against swiglu_clamped_quantize_q8_1 (must be byte-identical) and native_swiglu_clamped_quantize_q8_1
 // (fast-math, expected to differ). Random gate/up over several scales, some all-zero blocks, values past the limit.
 #include <hip/hip_runtime.h>
 #include "basalt/kernels/dense_ops.hpp"

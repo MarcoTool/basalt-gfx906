@@ -64,9 +64,9 @@ constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-win
     } while (0)
 
 constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
-constexpr int kHcCounters = 16;     // round 7: words behind the hc workspace (hc_mix_norm_decode's counters)
+constexpr int kHcCounters = 16;     // words behind the hc workspace (hc_mix_norm_decode's counters)
 
-// gfx906 port, round 7: BASALT_HC_FUSE=1 runs a decode token's hc_pre_rms_norm and hc_mixes as one launch
+// gfx906 port: BASALT_HC_FUSE=1 runs a decode token's hc_pre_rms_norm and hc_mixes as one launch
 // (hc_mix_norm_decode, bit-identical), in the one-stream head only.
 inline bool hc_fuse_on() {
     static const bool v = dprof::env_int("BASALT_HC_FUSE", 1) != 0;
@@ -83,7 +83,7 @@ struct WindowRows {
           *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
           *rlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr;
     int32_t *ids = nullptr, *am_dev = nullptr;
-    float *pred_logits = nullptr, *pred_rw = nullptr;   // round 3: next-layer routing prediction (one row)
+    float *pred_logits = nullptr, *pred_rw = nullptr;   // next-layer routing prediction (one row)
     int32_t* pred_ids = nullptr;
     void *am_ws = nullptr, *q8 = nullptr, *vhead_scratch = nullptr;
     std::vector<float*> ekv;
@@ -309,7 +309,7 @@ public:
                 w->ekv.push_back(kv);
                 w->eq8.push_back(q);
             }
-            // round 7: hc_mix_norm_decode's counters behind the workspace, 0 between calls
+            // hc_mix_norm_decode's counters behind the workspace, 0 between calls
             ok = ok && hipMemset(w->hc_ws + hc_mixes_workspace_floats(B), 0, kHcCounters * sizeof(float)) == hipSuccess;
             uint8_t* q8 = nullptr;
             ok = ok && w->buf(q8, std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), B), 1 << 16));
@@ -587,9 +587,9 @@ public:
         return {};
     }
 
-    // 2026-12-15: pictures read in the same chunks as the text around them (Prefill::set_mixed). Alone, every picture and
-    // every stretch of text between two pictures was its own pass through all the layers, each streaming the RAM experts:
-    // a chat of screenshots read at about 250 tokens/s against 800 for text. BASALT_MIXED_IMAGES=0: the old way.
+    // Pictures read in the same chunks as the text around them (Prefill::set_mixed). Alone, every picture and
+    // every stretch of text between two pictures is its own pass through all the layers, each streaming the RAM experts:
+    // a chat of screenshots reads at about 250 tokens/s against 800 for text. BASALT_MIXED_IMAGES=0: one pass per picture.
     bool prefill_mixed_images() const override {
         static const bool on = [] {
             const char* e = std::getenv("BASALT_MIXED_IMAGES");
@@ -1069,7 +1069,7 @@ public:
             if (t0) t0->shrink();
             const vclk::time_point vl1 = vclk::now();
             // BASALT_VISION_HOST_CACHE (default 1): the projector file is read once and its bytes (about 1 GB) stay in host
-            // RAM, so a later picture uploads from memory instead of reading the pack again (0.9 s on this box). 0: read per picture.
+            // RAM, so a later picture uploads from memory instead of reading the pack again (about 0.9 s). 0: read per picture.
             static const bool host_cache = [] {
                 const char* e = std::getenv("BASALT_VISION_HOST_CACHE");
                 return !(e && e[0] == '0');
@@ -1250,9 +1250,9 @@ public:
     // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
     // RAM experts twice as often while still honouring BYIELD boundaries.
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
-    // gfx906 port, round 4: alone, a read takes parts of BASALT_ALONE_ROWS (default 32768) tokens: the prompt path's chunk
-    // (up to kMaxChunk with the ext arena's VRAM, round 4) streams the RAM experts once per chunk, and a part boundary
-    // ends a chunk; 8192 made a 16K prompt two passes over the bus
+    // gfx906 port: alone, a read takes parts of BASALT_ALONE_ROWS (default 32768) tokens: the prompt path's chunk
+    // (up to kMaxChunk with the ext arena's VRAM) streams the RAM experts once per chunk, and a part boundary
+    // ends a chunk; 8192 makes a 16K prompt two passes over the bus
     int prefill_alone_rows() const override {
         static const int v = [] {
             const char* e = std::getenv("BASALT_ALONE_ROWS");
@@ -1484,7 +1484,7 @@ private:
             const char* e = std::getenv("BASALT_PROMPT_MARGIN_MIB");
             return e && *e ? (int64_t) std::atoll(e) : (int64_t) -1;
         }();
-        // gfx906 port, round 2: 384 MiB instead of kMargin (1 GiB) by default: on 2x MI50 that is the difference between
+        // gfx906 port: 384 MiB instead of kMargin (1 GiB) by default: on 2x MI50 that is the difference between
         // 1024- and 2048-token chunks beside the default tier (4K prompt 18.4 -> 15.2 s; every chunk streams the RAM experts)
         const uint64_t long_margin = margin_mib >= 0 ? (uint64_t) margin_mib << 20 : (384ull << 20);
         const uint64_t margin = std::max(beside ? prefillp::kShortMargin : long_margin, floor_b);
@@ -1581,7 +1581,7 @@ private:
         if (!t || prefill_) return;
         short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
         if (short_prompt_) return;
-        // gfx906 port, round 4: each card's shrink waits for the driver to free its ext arena (~0.36 s): both at once
+        // gfx906 port: each card's shrink waits for the driver to free its ext arena (~0.36 s): both at once
         const auto shrink_card = [this](int c) {
             std::string ec;
             core::OnDevice here(cs_[(size_t) c].dev);
@@ -1665,7 +1665,7 @@ private:
         prefill_.reset();
         const auto cp2 = CpClock::now();
         double cp_tier[2][2] = {{0, 0}, {0, 0}};
-        // gfx906 port, round 2: at a prompt's end the refill waits for the session's next call (the first token goes out
+        // gfx906 port: at a prompt's end the refill waits for the session's next call (the first token goes out
         // first; a next long prompt, which reads with these slots closed anyway, skips the copies). BASALT_DEFER_REFILL=0: off.
         static const bool defer = [] {
             const char* e = std::getenv("BASALT_DEFER_REFILL");
@@ -2047,7 +2047,7 @@ private:
         // graph launch starts the collapse's branch first)
         DS_CUDA(hipEventRecord(mix_ev_[0], stream_));
         const bool hcf = hc_fuse_on() && T == 1 && linear_head();
-        if (hcf && pre_prev) {   // round 7: the collapse, its norm and this sublayer's mixes in one launch
+        if (hcf && pre_prev) {   // the collapse, its norm and this sublayer's mixes in one launch
             ::basalt::kernels::hc_mix_norm_decode(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"),
                                hca, hc_ws_, coef_a_, hc_counter(0), pre_prev, wf(il, "attn_norm.weight"), g_.rms_eps, cur_,
                                normed_, st);
@@ -2081,7 +2081,7 @@ private:
         // next layer, so they join at the end of the head
         DS_CUDA(hipEventRecord(mix_ev_[2], stream_));
         DS_CUDA(hipStreamWaitEvent(mix_st_, mix_ev_[2], 0));
-        if (hcf) {   // round 7: the FFN collapse (with the attention's pre-mix), its norm and the FFN mixes in one launch
+        if (hcf) {   // the FFN collapse (with the attention's pre-mix), its norm and the FFN mixes in one launch
             ::basalt::kernels::hc_mix_norm_decode(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"),
                                hca, hc_ws_, coef_f, hc_counter(1), coef_a_, wf(il, "ffn_norm.weight"), g_.rms_eps, cur_,
                                normed_, st);
@@ -2102,7 +2102,7 @@ private:
         ops_->stage_rows(T, normed_, row_st_);
         kmark::mark("h.stage_rows", st);
         DS_CUDA(hipEventRecord(row_ev_[1], row_st_));
-        // round 7 (BASALT_ROUTER_FUSE, default 1): one token's logits, selection and the ids' copy to the host in one launch
+        // BASALT_ROUTER_FUSE (default 1): one token's logits, selection and the ids' copy to the host in one launch
         static const bool rfuse = dprof::env_int("BASALT_ROUTER_FUSE", 1) != 0;
         const bool routed_fused = rfuse && T == 1 && !lossy_ && linear_head() && ops_->staged_ids_dst() &&
             ::basalt::kernels::router_decode_fused(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), ra,
@@ -2120,7 +2120,7 @@ private:
         if (!routed_fused) ops_->stage_ids(T, ids_, st);
         kmark::mark("h.stage_ids", st);
         if (T == 1) kmark::ts((unsigned) il * 16 + 1, st);
-        // round 3 (BASALT_PRED): the next layer's router on this layer's FFN input, its ids to pinned memory (same card)
+        // BASALT_PRED: the next layer's router on this layer's FFN input, its ids to pinned memory (same card)
         if (T == 1 && dprof::pred_on() && pred_ids_ && !lossy_ && il + 1 < (int) g_.n_layers && !(split_ && il + 1 == xcut_)) {
             RouterArgs rp = ra;
             router(normed_, wf(il + 1, "ffn_gate_inp.weight"), wf(il + 1, "exp_probs_b.bias"), 1, rp, pred_logits_, pred_ids_,
@@ -2152,7 +2152,7 @@ private:
         return true;
     }
 
-    // gfx906 port, round 7 (BASALT_HEADBENCH=N): after the N-th single-token step, each layer's head and tail run
+    // gfx906 port (BASALT_HEADBENCH=N): after the N-th single-token step, each layer's head and tail run
     // uncaptured BASALT_HEADBENCH_REPS times with events between their ops (kmark), then as graphs; prints the per-op GPU
     // microseconds per token (summed over the layers of a card and compress ratio). The caller exits afterwards: the
     // reruns rewrite this position's state.
@@ -2175,7 +2175,7 @@ private:
         }
         // pass 0: uncaptured, a mark after each op (host launch gaps included); pass 1: head + tail captured with the
         // marks as event nodes; pass 2: head + tail captured without marks, timed around the launch
-        // round 9 (BASALT_HEADBENCH_T=T > 1): pass 0 only, every layer's head and tail over a window of T rows
+        // BASALT_HEADBENCH_T=T > 1: pass 0 only, every layer's head and tail over a window of T rows
         const int HT = std::max(1, dprof::env_int("BASALT_HEADBENCH_T", 1));
         if (HT > 1) {
             std::string se;
@@ -2227,7 +2227,7 @@ private:
         std::fprintf(stderr, "\n");
     }
     int64_t hb_steps_ = 0, ts_steps_ = 0;
-    // round 7: router_decode_fused against router on the layer's live normed row: logits, ids, weights
+    // router_decode_fused against router on the layer's live normed row: logits, ids, weights
     long router_check(int il) {
         RouterArgs ra;
         ra.n_expert = g_.n_expert;
@@ -2257,7 +2257,7 @@ private:
     }
     unsigned* hc_counter(int k) const { return (unsigned*) (hc_ws_ + hc_mixes_workspace_floats(m_.batch_rows())) + k; }
 
-    // round 7: hc_mix_norm_decode against hc_pre_rms_norm + hc_mixes on the layer's live streams (both sublayers' forms);
+    // hc_mix_norm_decode against hc_pre_rms_norm + hc_mixes on the layer's live streams (both sublayers' forms);
     // returns the differing bytes of cur, normed and coef
     long hc_check(int il) {
         const size_t n = (size_t) g_.n_embd;

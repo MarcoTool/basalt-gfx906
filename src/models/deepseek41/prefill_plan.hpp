@@ -38,7 +38,7 @@ constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from 
 inline int64_t ahead_pairs() {
     static const int64_t v = [] {
         const char* e = std::getenv("BASALT_AHEAD_PAIRS");
-        // gfx906 port, round 4: 12000 by default (a 4K chunk 11.33 -> 10.64 s; the second card's 2.7K rows of a 16K prompt
+        // gfx906 port: 12000 by default (a 4K chunk 11.33 -> 10.64 s; the second card's 2.7K rows of a 16K prompt
         // 2.02 -> 1.36 s routed): with the ext arena's VRAM the staged groups fit beside the chunk
         return e && *e ? std::max<int64_t>(1, std::atoll(e)) : (int64_t) 12000;
     }();

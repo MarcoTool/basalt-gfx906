@@ -183,7 +183,7 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
-// gfx906 port, round 7: swiglu_clamped (dense_ops.cu) and native_quantize_q8_1 in one pass: the clamped SwiGLU value
+// gfx906 port: swiglu_clamped (dense_ops.cu) and native_quantize_q8_1 in one pass: the clamped SwiGLU value
 // is swiglu_clamped_kernel's expression with its product rounded on its own, then the quantize kernel's code unchanged.
 // NOT bit-identical: this file builds with -ffast-math (approximate divide and exp) and dense_ops.cu without it, so the
 // session keeps it off unless BASALT_SWQ_FUSE=1.
@@ -1859,7 +1859,7 @@ int mmvq_mma_sms() {
 // 32 rows per block while that still gives every SM a block, else 16
 void launch_iq4_xs_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, int sms,
                        hipStream_t s) {
-    BASALT_GFX906_STUB("native_iq4_xs_mma_kernel (int8 mma.sync + cp.async)");   // HIP port M0
+    BASALT_GFX906_STUB("native_iq4_xs_mma_kernel (int8 mma.sync + cp.async)");   // HIP port
     const auto* w = static_cast<const IQ4XSBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     if ((n_out + 31) / 32 >= sms)
@@ -2045,7 +2045,7 @@ bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in,
     // a head-sized product (many blocks of 16 rows) from 4 columns, others from 7 (narrow dense products lose at 4-6
     // columns, where 16-row blocks at two a SM hide less latency)
     if (mmvq_mma_sms() == 0 || ncols < (n_out >= 65536 ? 4 : 7)) return false;
-    BASALT_GFX906_STUB("native_q80_mma_kernel (int8 mma.sync + cp.async)");   // HIP port M0
+    BASALT_GFX906_STUB("native_q80_mma_kernel (int8 mma.sync + cp.async)");   // HIP port
     launch_pdl(native_q80_mma_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0, s,
                static_cast<const Q80Block*>(weights), static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols);
     return true;
@@ -2559,7 +2559,7 @@ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int 
     const dim3 grid{unsigned(end)}, threads(WARP, WARPS);
     using F = SmallTraits<Q80Block, 8>;
     if (mma) {
-        BASALT_GFX906_STUB("native_q80_mma_seg_kernel (int8 mma.sync + cp.async)");   // HIP port M0
+        BASALT_GFX906_STUB("native_q80_mma_seg_kernel (int8 mma.sync + cp.async)");   // HIP port
         launch_pdl(native_q80_mma_seg_kernel, grid, dim3(256), 0, s, w, a, n_in, ncols);
     } else {
         switch (ncols) {
@@ -2938,7 +2938,7 @@ int sm_count() {
 // columns); every shape gives a value the same chain.
 void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
                       int ncols, hipStream_t s, float softcap) {
-    BASALT_GFX906_STUB("native_q8p_chain_kernel (Q8_0 planes: int8 mma.sync + ldmatrix + cp.async)");   // HIP port M0
+    BASALT_GFX906_STUB("native_q8p_chain_kernel (Q8_0 planes: int8 mma.sync + ldmatrix + cp.async)");   // HIP port
     if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
     // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
     int shape = 3;

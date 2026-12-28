@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
     hipStream_t s; CK(hipStreamCreate(&s));
     hipEvent_t a, b; hipEventCreate(&a); hipEventCreate(&b);
     std::printf("%3s %10s %10s %10s\n", "k", "us/call", "GB/s", "us/expert");
-    // round 11: EXP_K=k runs only that k; EXP_WARM=s keeps the card busy s seconds first (the guard's DPM switch to
+    // EXP_K=k runs only that k; EXP_WARM=s keeps the card busy s seconds first (the guard's DPM switch to
     // manual 8 needs ~1-2 s of busy samples); EXP_ITERS the timed calls
     const int only_k = std::getenv("EXP_K") ? atoi(std::getenv("EXP_K")) : 0;
     const double warm_s = std::getenv("EXP_WARM") ? atof(std::getenv("EXP_WARM")) : 0.0;

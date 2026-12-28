@@ -21,7 +21,7 @@ namespace basalt::prefill {
 class PeerShare {
 public:
     static constexpr int kMaxBufs = 3;       ///< the most buffer sets
-    static constexpr int kMaxStage = 40;     ///< gfx906 port, round 5: the most staged groups
+    static constexpr int kMaxStage = 40;     ///< gfx906 port: the most staged groups
 
     struct Dims {
         int64_t n_embd = 0, n_ff = 0;   ///< a routed expert's [2 n_ff, n_embd] gate/up and [n_embd, n_ff] down

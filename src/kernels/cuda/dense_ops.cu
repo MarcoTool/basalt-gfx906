@@ -139,7 +139,7 @@ __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limi
     h[i] = gv / (1.0f + expf(-gv)) * uv;
 }
 
-// gfx906 port, round 8: swiglu_clamped_kernel's value and native_quantize_q8_1_kernel's q8_1 block in one launch, bit-
+// gfx906 port: swiglu_clamped_kernel's value and native_quantize_q8_1_kernel's q8_1 block in one launch, bit-
 // identical to the two kernels (BASALT_SWQ_FUSE=2). The SwiGLU is swiglu_clamped_kernel's expression in this file's
 // build (no -ffast-math); the quantize repeats what native_mmvq.cu's -ffast-math build of native_quantize_q8_1_kernel
 // computes on gfx906 (its ISA): the block max and sum by the same xor shuffles, d = amax times the float 1/127 (the
@@ -437,7 +437,7 @@ __global__ void /* HIP port: __cluster_dims__(1, 1, GP_S) dropped, kernel is a s
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
-    __builtin_trap();   // HIP port M0: kernel stubbed (NVIDIA-only hardware), launcher throws
+    __builtin_trap();   // HIP port: kernel stubbed (NVIDIA-only hardware), launcher throws
 }
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
@@ -955,7 +955,7 @@ void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64
 }
 
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
-    BASALT_GFX906_STUB("bf16_rows_dot(_tiles)_kernel (bf16 mma.sync)");   // HIP port M0
+    BASALT_GFX906_STUB("bf16_rows_dot(_tiles)_kernel (bf16 mma.sync)");   // HIP port
     if (T <= 0) return;
     if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
     if (tiles && N <= 64 && K >= 1024 && K % RT_KC == 0) {   // few outputs over a long K: a warp per 8 outputs, x staged once
@@ -974,7 +974,7 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
     if (K % FD_K != 0) { basalt::log::error("basalt", "f32_rows_dot: K %lld", (long long) K); std::exit(1); }
     // HIP port: the cp.async + tf32-mma kernels are stubs on gfx906; the portable f32_rows_dot_kernel serves every shape
     if (!BASALT_HIP && K % 32 == 0 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {
-        BASALT_GFX906_STUB("f32_rows_dot_cpasync_kernel (cp.async + tf32 mma.sync)");   // HIP port M0 (unreachable)
+        BASALT_GFX906_STUB("f32_rows_dot_cpasync_kernel (cp.async + tf32 mma.sync)");   // HIP port (unreachable)
         if (T < 1024) {
             f32_rows_dot_cpasync_kernel<16, 32, 32, 3, 8, 8, 6>
                 <<<dim3((unsigned) ((T + 15) / 16), (unsigned) ((N + 31) / 32)), 64, 0, (hipStream_t) stream>>>(x, w, y, T, N, K);
@@ -994,7 +994,7 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
 
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
-    BASALT_GFX906_STUB("gdn_gating_proj (thread-block cluster + DSMEM)");   // HIP port M0
+    BASALT_GFX906_STUB("gdn_gating_proj (thread-block cluster + DSMEM)");   // HIP port
     if (T <= 0) return;
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
@@ -1007,7 +1007,7 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
 }
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
-    BASALT_GFX906_STUB("gdn_gating_proj (thread-block cluster + DSMEM)");   // HIP port M0
+    BASALT_GFX906_STUB("gdn_gating_proj (thread-block cluster + DSMEM)");   // HIP port
     if (T <= 0) return;
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);

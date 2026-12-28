@@ -96,7 +96,7 @@ public:
     virtual void reset() {}
     /// Called once per token, or per window of `n_tokens`, before its layers run.
     virtual void begin_token(int64_t pos, int n_tokens = 1) { (void) pos; (void) n_tokens; }
-    /// gfx906 port, round 7: the device address stage_ids copies a token's ids to (mapped host words), for a router
+    /// gfx906 port: the device address stage_ids copies a token's ids to (mapped host words), for a router
     /// launch that writes them itself; null when the ops have none.
     virtual int32_t* staged_ids_dst() { return nullptr; }
     /// Uploads what the layers read from device memory for the `n_tokens` tokens at `pos` (positions and window bounds),
@@ -131,7 +131,7 @@ public:
     /// Enqueues the copy of the router's expert ids [n_tokens][k] to pinned host memory: once they land, the host reads
     /// the rows too.
     virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;
-    /// round 3 (BASALT_PRED): the predicted ids of `layer` (computed during the previous layer's head) to pinned memory.
+    /// BASALT_PRED: the predicted ids of `layer` (computed during the previous layer's head) to pinned memory.
     virtual void stage_pred(int layer, const int32_t* ids, void* stream) { (void) layer; (void) ids; (void) stream; }
     /// The shared expert over the rows of a window.
     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;

@@ -1746,7 +1746,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // fetch_scratch only as overflow when claim() returns < 0; wide speculative bursts (T >= 4: struct) gate
     // permanent admission behind earns_slot() so burst misses stream through scratch without thrashing warm LRU.
     const bool protect_lru = s_.admit_uses > 0 || win_tok >= 4;
-    // gfx906 port, round 3: BASALT_BUS_NOPROBE=<bit mask of HIP devices> drops the forced probe fetch on those cards
+    // BASALT_BUS_NOPROBE=<bit mask of HIP devices> drops the forced probe fetch on those cards
     // (card 0's Gen3 x8 link moves an expert in ~1 ms, the CPU computes one in ~0.4 ms)
     // Default (unset): no probe on a card whose PCIe link moves less than 10 GB/s (4K decode A/B on card 0's x8 link:
     // 28.97 -> 29.65 tok/s); BASALT_BUS_NOPROBE=0 keeps the probe everywhere.
@@ -2132,7 +2132,7 @@ void ExpertTier::restore(bool ranked_too) {
 
 void ExpertTier::shrink(bool lend) {
     if (ext_per_layer_ == 0) {
-        // round 5: a long read right after another (the refill skipped): the arena is still lent, the pool starts over
+        // a long read right after another (the refill skipped): the arena is still lent, the pool starts over
         if (lend && lent_ext_ && core::lend_live(lend_dev_) == 0)
             core::lend_open(lend_dev_, ext_.base_ptr(), (size_t) ext_.mapped_bytes());
         return;
@@ -2167,9 +2167,9 @@ void ExpertTier::shrink(bool lend) {
     const double ext_gib = (double) ext_.mapped_bytes() / 1073741824.0;
     ext_.close();
     (void) hipMemGetInfo(&f1, &tt);
-    size_t fs = 0;   // round 4: the kernel driver's figure (sysfs), which the plans use
+    size_t fs = 0;   // the kernel driver's figure (sysfs), which the plans use
     (void) basalt::core::sysfs_vram_free(fs);
-    // gfx906 port, round 4: the driver frees the arena some time after hipFree (right after it neither hipMemGetInfo nor
+    // the driver frees the arena some time after hipFree (right after it neither hipMemGetInfo nor
     // sysfs shows it; a second later both do), and the prompt plans its workspaces right after this: wait until the
     // free figure has the arena back (most of it), at most BASALT_SHRINK_WAIT_MS (default 3000; 0: no wait).
     static const int wait_ms = [] {
@@ -2190,7 +2190,7 @@ void ExpertTier::shrink(bool lend) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
     }
-    if (std::getenv("BASALT_PREFILL_STATS"))   // round 3: does closing the ext slots give their VRAM back?
+    if (std::getenv("BASALT_PREFILL_STATS"))   // does closing the ext slots give their VRAM back?
         basalt::log::info(s_.area.c_str(), "tier shrink: ext %lld slots/layer (%.2f GiB) closed, free %.2f -> %.2f GiB (hipMemGetInfo), %.2f GiB (plan figure after %.0f ms)",
                           (long long) ext_per_layer_, ext_gib, f0 / 1073741824.0, f1 / 1073741824.0, fs / 1073741824.0, waited);
     ext_per_layer_ = 0;
@@ -2596,8 +2596,8 @@ bool ExpertTier::plan_ext(std::string& err) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
-    // round 8 (tuning): BASALT_EXT_GIVE_MIB=<n> gives n MiB of the room kept beside the slots (the short prompt's
-    // workspaces + module room) to more ext slots; 0 (default) as before
+    // BASALT_EXT_GIVE_MIB=<n> gives n MiB of the room kept beside the slots (the short prompt's
+    // workspaces + module room) to more ext slots; 0 (default) gives none
     static const uint64_t give = [] {
         const char* e = std::getenv("BASALT_EXT_GIVE_MIB");
         return e && *e ? (uint64_t) std::max(0, std::atoi(e)) << 20 : 0ull;
@@ -2683,7 +2683,7 @@ bool ExpertTier::grow_lent(bool background) {
 }
 
 void ExpertTier::grow(bool background) {
-    if (lent_ext_) {   // round 5: the arena a prompt borrowed comes back without an allocation
+    if (lent_ext_) {   // the arena a prompt borrowed comes back without an allocation
         if (ext_per_layer_ == 0 && ext_n_ >= 1) (void) grow_lent(background);
         return;
     }
@@ -2729,7 +2729,7 @@ void ExpertTier::grow(bool background) {
         });
         return;
     }
-    {   // gfx906 port, round 4: the driver frees the prompt workspaces some time after hipFree (as the ext arena at a
+    {   // the driver frees the prompt workspaces some time after hipFree (as the ext arena at a
         // shrink): wait until the arena fits, at most BASALT_SHRINK_WAIT_MS (default 3000)
         static const int wait_ms = [] {
             const char* e = std::getenv("BASALT_SHRINK_WAIT_MS");
@@ -2762,8 +2762,8 @@ void ExpertTier::grow(bool background) {
                  (long long) (per_layer_ + n), n_expert_, (long long) per_layer_);
     hipDeviceSynchronize();   // the arena's zeroing is not ordered against the copy stream
     if (recalled()) {   // what a shrink or lend took off the card goes back first
-        // gfx906 port, round 5: the copies (8-9 GB, 1.3-2 s over the link) no longer hold the first token: they land
-        // under the decode (BASALT_ASYNC_REFILL=0: wait as before). Not with file reads (they may overwrite RAM places).
+        // the copies (8-9 GB, 1.3-2 s over the link) do not hold the first token: they land
+        // under the decode (BASALT_ASYNC_REFILL=0: wait for them). Not with file reads (they may overwrite RAM places).
         static const bool async = [] {
             const char* e = std::getenv("BASALT_ASYNC_REFILL");
             return !(e && e[0] == '0');
@@ -2784,7 +2784,7 @@ void ExpertTier::grow(bool background) {
     const auto g_t1 = std::chrono::steady_clock::now();
     seed_copies(n);
     const auto g_t2 = std::chrono::steady_clock::now();
-    {   // round 3: where the refill's time goes
+    {   // where the refill's time goes
         const int64_t copies = promoted_ - promoted;
         const double ms_open = std::chrono::duration<double, std::milli>(g_t1 - g_t0).count();
         const double ms_seed = std::chrono::duration<double, std::milli>(g_t2 - g_t1).count();

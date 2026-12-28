@@ -277,7 +277,7 @@ inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 
 /// would go to the bus, keeping at least 1 probe fetch whenever `pinned > 0` and `m >= 2` so small-K single-token
 /// windows (e.g. K=6 at kBusShareMin=0.15) still observe fetch_ev_ and can recover from the floor; the CPU keeps every
 /// file-backed miss and the bus never takes more than `pinned`. At share == kBusShareInit this is exactly bus_count.
-/// gfx906 port, round 2 (tuning): BASALT_BUS_MIN replaces kBusShareMin.
+/// gfx906 port: BASALT_BUS_MIN overrides kBusShareMin.
 inline float bus_share_min() {
     static const float v = [] {
         const char* e = std::getenv("BASALT_BUS_MIN");

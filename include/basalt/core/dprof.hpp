@@ -44,7 +44,7 @@ inline int64_t g_ns[kSlots] = {};
 inline int64_t g_cnt[kCounts] = {};
 inline int64_t g_cpu_hist[8] = {};   // layers by CPU expert count 0..7
 inline bool g_seen[64] = {};
-/// round 3: BASALT_PRED=1 runs the next layer's router on this layer's FFN input (stats; BASALT_PREF acts on it)
+/// BASALT_PRED=1 runs the next layer's router on this layer's FFN input (stats; BASALT_PREF acts on it)
 inline bool pred_on() {
     static const bool v = env_int_early("BASALT_PRED", 0) != 0;
     return v;
@@ -64,7 +64,7 @@ inline Cfg& cfg() {
     static Cfg c = [] {
         Cfg v;
         v.pre = env_int("BASALT_PRELAUNCH", 0);   // off by default: not yet measured end to end
-        v.lin = env_int("BASALT_LINEAR", 1);   // round 2: one-stream decode head graphs, +9-20 % decode on gfx906 (BASALT_LINEAR=0: the forked graphs)
+        v.lin = env_int("BASALT_LINEAR", 1);   // one-stream decode head graphs, +9-20 % decode on gfx906 (BASALT_LINEAR=0: the forked graphs)
         v.graphs = env_int("BASALT_NO_GRAPHS", 0) ? 0 : 1;
         return v;
     }();

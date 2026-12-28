@@ -1,6 +1,6 @@
-# basalt, HIP / ROCm port for gfx906 (MI50), DeepSeek-V4.1 only (milestone M0: compile + link).
+# basalt, HIP / ROCm port for gfx906 (MI50), DeepSeek-V4.1 only.
 # Derived from the upstream CMakeLists.txt (cc48d62): only the targets the `basalt` exe needs with
-# BASALT_MODELS=deepseek41 are kept. See ../PORT_NOTES.md for every non-mechanical change.
+# BASALT_MODELS=deepseek41 are kept.
 cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
   set(CMAKE_HIP_ARCHITECTURES gfx906 CACHE STRING "HIP architectures")
@@ -130,7 +130,7 @@ add_library(core STATIC ${_core_srcs})
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(core PUBLIC model_file artifact platform warnings ${_gpu_runtime_target})
 
-# ---- kernels (DS-reachable subset; the rest of src/kernels/cuda is dropped, see PORT_NOTES.md) ----
+# ---- kernels (DS-reachable subset; the rest of src/kernels/cuda is dropped) ----
 set(_kernels_srcs src/kernels/cuda/sampler.cu src/kernels/cuda/logprobs.cu src/kernels/cuda/elementwise.cu
   src/kernels/cuda/native_mmvq.cu src/kernels/cuda/g906_mv.cu src/kernels/cuda/native_mmvq_wide_q80.cu src/kernels/cuda/native_mmvq_wide_kquant.cu
   src/kernels/cuda/q6k_vhead.cu src/kernels/cuda/iq_kernels.cu src/kernels/cuda/dense_ops.cu src/kernels/cuda/mhc.cu
@@ -301,7 +301,7 @@ foreach(_t iq_parity iq1s_parity iq_multi_parity mmvq_multi_parity row_norm_pari
 endforeach()
 target_compile_definitions(iq1s_parity PRIVATE BASALT_IQ1S_GPU=1)
 basalt_hip_parity(ds41_dspark_parity src/models/deepseek41/dspark_parity.cpp model_deepseek41 kernels kernels_cpu artifact)
-# track G: verify-window shape of the grouped routed-expert call (window kernel vs one-token calls, bench)
+# verify-window shape of the grouped routed-expert call (window kernel vs one-token calls, bench)
 set_source_files_properties(tests_hip/win_exp_test.cpp PROPERTIES LANGUAGE HIP)
 add_executable(win_exp_test EXCLUDE_FROM_ALL tests_hip/win_exp_test.cpp)
 target_include_directories(win_exp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -311,18 +311,18 @@ add_executable(ds41_prefill_attn_g906_test EXCLUDE_FROM_ALL tests_hip/prefill_at
 target_link_libraries(ds41_prefill_attn_g906_test PRIVATE deepseek41_attn kernels core ${_gpu_runtime_target})
 set_source_files_properties(tests_hip/mmq_g906_test.cpp PROPERTIES LANGUAGE HIP)
 add_executable(mmq_g906_test EXCLUDE_FROM_ALL tests_hip/mmq_g906_test.cpp)
-# gfx906 decode matvec (g906_mv.cu): GB/s and numerics on real GGUF tensors, old vs new kernels
+# gfx906 decode matvec (g906_mv.cu): GB/s and numerics on real GGUF tensors, upstream vs gfx906 kernels
 set_source_files_properties(tests_hip/mv_bench.cpp PROPERTIES LANGUAGE HIP)
 add_executable(g906_mv_bench EXCLUDE_FROM_ALL tests_hip/mv_bench.cpp)
 target_include_directories(g906_mv_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(g906_mv_bench PRIVATE deepseek41_attn kernels artifact core ${_gpu_runtime_target})
 target_link_libraries(mmq_g906_test PRIVATE mmq ggml_quants core ${_gpu_runtime_target})
-# round 2: decode-shape timing of the grouped routed-expert kernel
+# decode-shape timing of the grouped routed-expert kernel
 set_source_files_properties(tests_hip/exp_bench.cpp PROPERTIES LANGUAGE HIP)
 add_executable(exp_bench EXCLUDE_FROM_ALL tests_hip/exp_bench.cpp)
 target_include_directories(exp_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(exp_bench PRIVATE kernels core ${_gpu_runtime_target})
-# round 8: the shared expert's fused SwiGLU + quantize against the two kernels (byte parity)
+# the shared expert's fused SwiGLU + quantize against the two kernels (byte parity)
 set_source_files_properties(tests_hip/swq_test.cpp PROPERTIES LANGUAGE HIP)
 add_executable(swq_test EXCLUDE_FROM_ALL tests_hip/swq_test.cpp)
 target_include_directories(swq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -75,9 +75,9 @@ inline size_t integrated_free_bytes(size_t runtime_free, size_t total, uint64_t 
 ///
 /// An integrated GPU with a carve-out of its own, which the OS does not see, has its size in NVML: cudaMemGetInfo adds
 /// a shared segment of the OS's RAM to it and leaves out what the virtual memory API maps, so each figure is at most NVML's.
-/// gfx906 port, round 3: with peer access on, ROCm keeps what hipFree releases in the device's default memory pool and
-/// hipMemGetInfo does not count it (an 8 GiB hipFree left the free figure unchanged; hipMemPoolTrimTo(pool, 0) gave it
-/// back): the prompt path then sized its workspaces as if the expert tier's closed ext slots were still there.
+/// gfx906 port: with peer access on, ROCm keeps what hipFree releases in the device's default memory pool and
+/// hipMemGetInfo does not count it (an 8 GiB hipFree leaves the free figure unchanged; hipMemPoolTrimTo(pool, 0) gives it
+/// back): untrimmed, the prompt path sizes its workspaces as if the expert tier's closed ext slots were still there.
 /// Every query trims the pool first; BASALT_POOL_TRIM=0 turns it off.
 inline void trim_default_pool() {
     static const bool on = [] {
@@ -89,14 +89,14 @@ inline void trim_default_pool() {
     hipMemPool_t pool = nullptr;
     if (hipGetDevice(&dev) != hipSuccess || hipDeviceGetDefaultMemPool(&pool, dev) != hipSuccess || !pool ||
         hipMemPoolTrimTo(pool, 0) != hipSuccess)
-        (void) hipGetLastError();   // a runtime without pools: the query goes on as before
+        (void) hipGetLastError();   // a runtime without pools: the query goes on untrimmed
 }
 
-/// gfx906 port, round 4: the current device's free VRAM as the kernel driver counts it (sysfs mem_info_vram_total -
+/// gfx906 port: the current device's free VRAM as the kernel driver counts it (sysfs mem_info_vram_total -
 /// mem_info_vram_used of its PCI device; every process's allocations), or false where sysfs has no such files.
 /// With peer access on, ROCm's hipMemGetInfo stays at its old figure after the expert tier closes its ext arena
 /// (8.2 GiB hipFree'd; sysfs used drops by it, hipMemGetInfo and the pool trim show nothing): the prompt workspaces
-/// were planned with 2.6 GiB instead of ~10.8 GiB free. BASALT_SYSFS_FREE=0: off (hipMemGetInfo only).
+/// get planned with 2.6 GiB instead of ~10.8 GiB free. BASALT_SYSFS_FREE=0: off (hipMemGetInfo only).
 inline bool sysfs_vram_free(size_t& free_bytes) {
     static const bool on = [] {
         const char* v = std::getenv("BASALT_SYSFS_FREE");
@@ -125,7 +125,7 @@ inline bool sysfs_vram_free(size_t& free_bytes) {
     return true;
 }
 
-/// gfx906 port, round 5: the expert tier's ext arena lent to a long prompt's workspaces (one pool a device). While it
+/// gfx906 port: the expert tier's ext arena lent to a long prompt's workspaces (one pool a device). While it
 /// is open, ws_malloc carves from it (hipMalloc once it is used up), ws_free of a carved pointer only counts it, and
 /// gpu_mem_info counts what is left of it as free. lend_close succeeds once every carved buffer is freed.
 struct LendPool {

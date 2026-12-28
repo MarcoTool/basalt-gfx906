@@ -182,7 +182,7 @@ bool launch_q80_wide(const void* weights, const void* x_q8_1, float* y,
     const int sms = wide_device_sms();
     const int cap = sms > 0 ? q80_wide_mma_ready() : 0;
     if (cap == 0) return false;
-    BASALT_GFX906_STUB("native_q80_mma_wide_kernel (int8 mma.sync)");   // HIP port M0 (unreachable: cap is 0 on HIP)
+    BASALT_GFX906_STUB("native_q80_mma_wide_kernel (int8 mma.sync)");   // HIP port (unreachable: cap is 0 on HIP)
     const auto* w = static_cast<const WideQ80Block*>(weights);
     const auto* x = static_cast<const WideQ81Block*>(x_q8_1);
     const auto s = static_cast<hipStream_t>(stream);

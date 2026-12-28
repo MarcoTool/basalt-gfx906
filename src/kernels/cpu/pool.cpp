@@ -19,7 +19,7 @@
 #include <cstdlib>
 #include "basalt/log.hpp"
 
-// round 10 (BASALT_DPROF): a native multi batch's phases, summed over the run and printed at exit. t0 the start, first the
+// BASALT_DPROF: a native multi batch's phases, summed over the run and printed at exit. t0 the start, first the
 // first task claimed, gu the last expert's gate/up quantized, last the last task done, host the host's arrival at finish,
 // end the finish returning; busy the tasks' summed time; workers the threads that ran at least one task.
 namespace {

@@ -32,7 +32,7 @@
 namespace basalt::prefill::mmq::g906 {
 namespace {
 
-// gfx906 port, round 4: a Q6_K matrix unpacked to int8 for the v2 products (lossless; see Ck<kQ6I8>)
+// gfx906 port: a Q6_K matrix unpacked to int8 for the v2 products (lossless; see Ck<kQ6I8>)
 constexpr ggml_type kQ6I8 = (ggml_type) 5;   // an unused ggml slot (the removed Q4_3), so the enum value is in range
 constexpr int kQ6I8Bytes = 276;   // a superblock: 256 int8 values (q - 32, natural order), 16 int8 scales, fp32 d
 
@@ -388,7 +388,7 @@ bool launch_t(const Product& p, hipStream_t s) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// v2 (track F): wide column tiles. The v1 kernel decodes a 64-value chunk once a NC = 16 activation-row chunk and
+// v2: wide column tiles. The v1 kernel decodes a 64-value chunk once a NC = 16 activation-row chunk and
 // branches around every activation row (each row a basic block of 16 dependent sdot4s and its own scalar-load wait);
 // with ~56 rows an expert it decodes every weight 4 times and v_dot4 is ~51 % of its VALU stream.
 // v2 keeps the per-lane math (same decoded int8 words and float scales, same sdot4 sums, same per-32 float update, in
@@ -643,7 +643,7 @@ template <> struct Ck<GGML_TYPE_Q6_K> {
         for (int k = 0; k < 4; ++k) s[k] = d * (float) (int8_t) ((sc[0] >> (8 * k)) & 0xFF);
     }
 };
-// round 4: the int8 copy of a Q6_K superblock: chunk c's 16 words are its values 64c.. in order (what Ck<Q6_K>::decode
+// the int8 copy of a Q6_K superblock: chunk c's 16 words are its values 64c.. in order (what Ck<Q6_K>::decode
 // makes), the scales word 4c.. and d (the fp32 of the fp16): the same q and s as Ck<Q6_K>, dword-aligned, no realign
 template <> struct Ck<kQ6I8> {
     static constexpr bool ok = true, DS4 = false;
@@ -735,7 +735,7 @@ __device__ __forceinline__ void dotg(const int (&q)[16], const float (&s)[4], co
 
 // software-pipelined variant (PL): a group's activation words are loaded one group ahead into SGPRs; an explicit
 // lgkmcnt(0) at the top of each group (scalar loads return out of order, so only 0 is exact) covers the group's own
-// loads before the next group's are issued, so the wait no longer swallows the next group's latency.
+// loads before the next group's are issued, so the wait does not swallow the next group's latency.
 template <int CG>
 struct YG {
     int q[CG][16];
@@ -897,7 +897,7 @@ mmq_v2_kernel(const uint8_t* __restrict__ w0, size_t expert_bytes, const uint8_t
         if (t < nr) dst[(int64_t) ids[r0 + t] * ld_dst + row] = acc[t];
 }
 
-// round 4: Q6_K superblocks (ggml block_q6_K: ql[128], qh[64], scales[16], d fp16) -> kQ6I8, 64 threads a superblock
+// Q6_K superblocks (ggml block_q6_K: ql[128], qh[64], scales[16], d fp16) -> kQ6I8, 64 threads a superblock
 __global__ void __launch_bounds__(64) q6k_to_i8_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst) {
     const int64_t sb = blockIdx.x;
     const uint8_t* b = src + sb * 210;
@@ -927,7 +927,7 @@ std::mutex g_q6_mu;
 std::map<std::pair<int, hipStream_t>, std::pair<void*, size_t>> g_q6_scratch;
 int g_q6i8 = -1;   // BASALT_Q6_I8 (default on); test hook set_q6i8
 
-// round 5: converted copies of static weights, per (device, stream), least recently used replaced first
+// converted copies of static weights, per (device, stream), least recently used replaced first
 struct Q6Cached {
     const void* w = nullptr;
     size_t bytes = 0, cap = 0;
@@ -967,7 +967,7 @@ void* q6_cached(hipStream_t s, const void* w, size_t bytes, bool& fresh) {
         }
     }
     if (slot->buf && slot->cap < bytes) {
-        // round 5: a cached buffer is only reused for a copy that fits; a bigger one is allocated anew (the old one
+        // a cached buffer is only reused for a copy that fits; a bigger one is allocated anew (the old one
         // waits for its last reader on this stream)
         hipStreamSynchronize(s);
         hipFree(slot->buf);
@@ -1023,7 +1023,7 @@ void launch_v2_t(const Product& p, hipStream_t s, int n_sb, size_t row_bytes, in
                                                           p.dst, p.ld_dst, nchmax);
 }
 
-// Default schedule (track F microbench, hip/patches/F.md). What decides it is the scalar cache: every block streams its
+// Default schedule (from a microbenchmark). What decides it is the scalar cache: every block streams its
 // activation rows through s_load, so the rows in flight per CU (blocks a CU x rows a block) must stay small:
 //  - experts averaging fewer than kV1Rows rows keep v1 (a decode feeds ~as many rows either way; v1's 4 waves a SIMD
 //    and unrolled superblock edge it out there);
@@ -1076,7 +1076,7 @@ bool launch_any(const Product& p, hipStream_t s) {
         if (const char* n = std::getenv("BASALT_G906_PL")) g_pl = std::atoi(n);
         if (const char* n = std::getenv("BASALT_G906_ORD")) g_ord = std::atoi(n);
     }
-    if constexpr (T == GGML_TYPE_Q6_K) {   // round 4: the v2 products on a transient int8 copy
+    if constexpr (T == GGML_TYPE_Q6_K) {   // the v2 products on a transient int8 copy
         if (g_q6i8 < 0) {
             const char* e = std::getenv("BASALT_Q6_I8");
             g_q6i8 = e && *e ? std::atoi(e) : 1;
@@ -1129,10 +1129,10 @@ bool supported(int t) {
     }
 }
 
-// test hook (round 4): the Q6_K int8 copy on / off
+// test hook: the Q6_K int8 copy on / off
 void set_q6i8(int on) { g_q6i8 = on; }
 
-// round 4: frees the int8 copies' scratch of the current device (the prompt path's contexts close)
+// frees the int8 copies' scratch of the current device (the prompt path's contexts close)
 void release_scratch() {
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return;

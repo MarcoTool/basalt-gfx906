@@ -445,7 +445,7 @@ bool launch_kquant_wide(int ggml_type, const void* weights, const void* x_q8_1, 
     const int sms = wide_device_sms();
     const int cap = sms > 0 ? kquant_wide_mma_ready() : 0;
     if (cap == 0) return false;
-    BASALT_GFX906_STUB("native_q6k/q45k_mma_wide_kernel (int8 mma.sync)");   // HIP port M0 (unreachable: cap is 0 on HIP)
+    BASALT_GFX906_STUB("native_q6k/q45k_mma_wide_kernel (int8 mma.sync)");   // HIP port (unreachable: cap is 0 on HIP)
     const auto s = static_cast<hipStream_t>(stream);
     if (ggml_type == 14) {
         // Fall back to the 2-row tiled kernel when 16-row W16 tiles would not occupy every SM.

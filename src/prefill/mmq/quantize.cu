@@ -27,7 +27,7 @@ static __global__ void quantize_mmq_q8_1(
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
 
-    // gfx906 port, round 4: nsl > 0: a flat grid, block = row * nsl + slice (a row's slices in consecutive workgroups)
+    // gfx906 port: nsl > 0: a flat grid, block = row * nsl + slice (a row's slices in consecutive workgroups)
     const int64_t blk_x = nsl > 0 ? (int64_t) blockIdx.x / nsl : (int64_t) blockIdx.x;
     const int64_t blk_y = nsl > 0 ? (int64_t) blockIdx.x % nsl : (int64_t) blockIdx.y;
     const int64_t i0 = ((int64_t)blockDim.x*blk_y + threadIdx.x)*4;

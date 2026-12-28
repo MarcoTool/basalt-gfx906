@@ -440,7 +440,7 @@ public:
         int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
-        /// round 9, BASALT_SPEC_GATE=1: whether the drafter runs is decided before it runs (batch_round.cpp, spec_gate)
+        /// BASALT_SPEC_GATE=1: whether the drafter runs is decided before it runs (batch_round.cpp, spec_gate)
         struct SpecGate {
             bool drafted = false, paused = false, probe = false;
             int miss = 0, iv = 16;
@@ -510,7 +510,7 @@ public:
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
-    void spec_gate(BSlot& sl, SlotWin& w, int T, int a);   ///< round 9: BASALT_SPEC_GATE (batch_round.cpp)
+    void spec_gate(BSlot& sl, SlotWin& w, int T, int a);   ///< BASALT_SPEC_GATE (batch_round.cpp)
     int64_t gate_skipped = 0;   ///< windows the spec gate kept from drafting
     /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the
     /// drafts' read so the write overlaps a drafter still running on the GPU; slot_window_end writes it otherwise.

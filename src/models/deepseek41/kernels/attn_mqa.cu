@@ -192,8 +192,8 @@ struct RowFp4 {
 // LDS (cache_rows.cuh fp8x8_h2 / fp4x8_h2: the values in fp16), then S = Q K^T with the queries times the scale in
 // fp16 and fp32 sums (v_dot2_f32_f16), an online softmax over the two tiles, and O += P V with the weights in fp16
 // (v_dot2 over row pairs), fp32 sums. The upstream tensor-core chunk (mqa_tc_chunk) rounds the queries and the
-// weights to fp16 the same way and adds in fp16; the generic chunk (mqa::chunk on RowFp8 / RowFp4) decoded every value
-// once per use and spilled registers at 16 heads.
+// weights to fp16 the same way and adds in fp16; the generic chunk (mqa::chunk on RowFp8 / RowFp4) decodes every value
+// once per use and spills registers at 16 heads.
 namespace pk {
 
 using rows::hf2;

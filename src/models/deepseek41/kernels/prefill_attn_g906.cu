@@ -352,7 +352,7 @@ bool sparse_mqa_g906(const MqaArgs& a, void* stream) {
         return !(v != nullptr && v[0] == '0');
     }();
     if (!on || a.n_tokens < 1 || a.n_tokens > 65535 || a.n_sel < 0 || a.n_sel > 512 || a.win_cap < 1) return false;
-    // round 5: a head range (heads head0.. of `heads` a token) for the split across cards
+    // a head range (heads head0.. of `heads` a token) for the split across cards
     if (a.heads < g906::kH || a.heads > kAttnHeads || a.heads % g906::kH != 0 || a.head0 < 0 || a.head0 + a.heads > kAttnHeads) return false;
     const bool sparse = a.sel != nullptr && a.n_sel > 0;
     bool packed;

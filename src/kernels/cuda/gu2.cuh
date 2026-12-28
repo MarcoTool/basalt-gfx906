@@ -436,8 +436,8 @@ constexpr int GU2_ROWS = 16;   // rows per block: two a warp
 // three blocks an SM at 5120-value rows, where a format's decode fits the 80 registers that leaves (IQ2_S's and
 // IQ3_S's would spill); the 2560-value rows as they were
 #if defined(BASALT_HIP)
-// HIP port: on gfx906 the 5120-value decode needs ~120 VGPRs; three blocks a CU capped it at 84 and the compiler spilled
-// 236-308 VGPRs to scratch in every grid format (IQ1_S/IQ2_XXS gate/up of each decode step ran at ~40 GB/s)
+// HIP port: on gfx906 the 5120-value decode needs ~120 VGPRs; three blocks a CU cap it at 84 and the compiler spills
+// 236-308 VGPRs to scratch in every grid format (IQ1_S/IQ2_XXS gate/up of each decode step then run at ~40 GB/s)
 template<int TG, int KC> inline constexpr int kGu2MinBlocks = 1;
 #else
 template<int TG, int KC> inline constexpr int kGu2MinBlocks = KC == 160 && TG != 21 && TG != 22 ? 3 : 1;

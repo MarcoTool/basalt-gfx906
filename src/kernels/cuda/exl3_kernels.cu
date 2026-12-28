@@ -986,7 +986,7 @@ void set_smem() {
 // a band's warps: five where the input's 128-value blocks split evenly over them, else eight
 template<int NWARP>
 void launch_rows_w(int k2, dim3 grid, hipStream_t s, const RowsArgs& a) {
-    BASALT_GFX906_STUB("exl3_rows_kernel (f16 mma.sync)");   // HIP port M0
+    BASALT_GFX906_STUB("exl3_rows_kernel (f16 mma.sync)");   // HIP port
     switch (k2) {
 #define X(K2) case K2: launch_pdl(exl3_rows_kernel<K2, 0, NWARP>, grid, dim3(32 * NWARP), 0, s, a); break;
         EXL3_RATES(X)
@@ -997,7 +997,7 @@ void launch_rows_w(int k2, dim3 grid, hipStream_t s, const RowsArgs& a) {
 
 template<int NWARP>
 void launch_pair_rows_w(int n, dim3 grid, hipStream_t s, const RowsArgs& a) {
-    BASALT_GFX906_STUB("exl3_rows_kernel (f16 mma.sync)");   // HIP port M0
+    BASALT_GFX906_STUB("exl3_rows_kernel (f16 mma.sync)");   // HIP port
     switch (n) {
 #define X(N) case N: launch_pdl(exl3_rows_kernel<0, N, NWARP>, grid, dim3(32 * NWARP), 0, s, a); break;
         STQ_PAIR_RATES(X)
@@ -1022,7 +1022,7 @@ void launch_pair_rows(int n, dim3 grid, hipStream_t s, const RowsArgs& a) {
 bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,
                         const uint32_t* grp_mat_off, const Exl3RateBucket* buckets, int n_buckets, const ActRef& x,
                         float* out, long long cap, int n_mat, int n_in, int n_out, hipStream_t s) {
-    BASALT_GFX906_STUB("exl3_pair_rows_v8_kernel (f16 mma.sync)");   // HIP port M0
+    BASALT_GFX906_STUB("exl3_pair_rows_v8_kernel (f16 mma.sync)");   // HIP port
     int n_active = 0, total = 0;
     for (int bi = 0; bi < n_buckets; ++bi) {
         if (buckets[bi].count <= 0) continue;

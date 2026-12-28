@@ -215,11 +215,11 @@ public:
     /// Gives the VRAM slots that the prompt path's workspaces occupy back to the driver (call before they are
     /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
-    /// gfx906 port, round 5: `lend` (a long prompt's start): the ext arena stays allocated and is lent to the prompt's
-    /// workspaces (core::lend_open); the next grow takes it back without an allocation. BASALT_LEND_ARENA=0: freed as before.
+    /// gfx906 port: `lend` (a long prompt's start): the ext arena stays allocated and is lent to the prompt's
+    /// workspaces (core::lend_open); the next grow takes it back without an allocation. BASALT_LEND_ARENA=0: the arena is freed.
     void shrink(bool lend = false);
-    /// gfx906 port, round 5: `background` (the deferred refill): the arena opens in a thread and the restore copies
-    /// follow at the first lookup after it (bg_commit); BASALT_ASYNC_REFILL=0 or no recall: as before.
+    /// gfx906 port: `background` (the deferred refill): the arena opens in a thread and the restore copies
+    /// follow at the first lookup after it (bg_commit); BASALT_ASYNC_REFILL=0 or no recall: synchronous.
     void grow(bool background = false);
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
@@ -444,7 +444,7 @@ private:
     /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
     void restore(bool ranked_too);
-    /// gfx906 port, round 5: restore(true) without the wait: the copies go on bg_stream_ (one event a layer), the slots
+    /// gfx906 port: restore(true) without the wait: the copies go on bg_stream_ (one event a layer), the slots
     /// stay busy and the experts flagged in bg_flag_ until bg_land sees the layer's event done.
     void restore_async(bool sync_zero = true);
     void bg_land(int layer, bool block);

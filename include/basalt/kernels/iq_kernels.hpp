@@ -109,7 +109,7 @@ void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_lim
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                                    void* scratch, float* out, void* stream, int64_t grid_groups = 0);
-/// round 9 (gfx906): a verify window's call whose plan lists its `n_single` one-entry groups first; `n_groups` points at
+/// gfx906: a verify window's call whose plan lists its `n_single` one-entry groups first; `n_groups` points at
 /// three words {all groups, n_single, the rest}. The one-entry groups run on the one-token decode kernels, the others on
 /// the window kernel: every row keeps the bits of the plain call (both kernels give a row the one-token decode's bits).
 /// Shapes the gfx906 kernels do not take run as native_expert_grouped_clamped.

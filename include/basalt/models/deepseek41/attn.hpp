@@ -110,7 +110,7 @@ struct MqaArgs {
     const int32_t* pos = nullptr;                      ///< [T] absolute positions (inverse RoPE)
     RopeTable rope;                                    ///< the layer's flavour (the window rows' and queries')
     float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied
-    /// gfx906 port, round 5 (sparse_mqa_tc's gfx906 kernel only): q and out hold `heads` heads a token (a multiple of
+    /// gfx906 port (sparse_mqa_tc's gfx906 kernel only): q and out hold `heads` heads a token (a multiple of
     /// 32), heads head0.. of the layer (the sinks' index); the default is all 64.
     int head0 = 0;
     int heads = 64;

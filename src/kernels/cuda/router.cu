@@ -493,7 +493,7 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
 }
 
 
-// ---- gfx906 port, round 7: a decode token's router in one launch -------------------------------------------------------
+// ---- gfx906 port: a decode token's router in one launch -------------------------------------------------------
 // Block r < n_expert computes logit r with router_logits_row's code for one token (threads past kLogitThreads idle); the
 // last block to finish (a device counter it resets) runs router_select_token's code over the logits (one thread an
 // expert, threads past n_expert idle) and also writes the ids to `ids_host` (the session's mapped ids: stage_ids' copy).

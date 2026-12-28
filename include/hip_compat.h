@@ -58,10 +58,10 @@ template <class F> __device__ __forceinline__ unsigned bytewise(unsigned a, unsi
     return r;
 }
 }  // namespace basalt_hip_detail
-// gfx906 port, round 11 (BASALT_BYTEOPS_SWAR, default 1; build with -DBASALT_BYTEOPS_SWAR=0 for the per-byte loop):
+// BASALT_BYTEOPS_SWAR (default 1; build with -DBASALT_BYTEOPS_SWAR=0 for the per-byte loop):
 // the four byte-lane ops as SWAR words (Hacker's Delight 2-18): the same 32-bit result for every input (tests_hip/
 // swar_test.cpp checks all byte pairs in every lane plus random words), ~5 VALU instead of ~16-20. IQ2_XXS / IQ2_XS /
-// IQ2_S signs went through __vcmpne4 + __vsub4 four times a sub-block: most of the g9p IQ2_XXS down kernel's VALU.
+// IQ2_S signs use __vcmpne4 + __vsub4 four times a sub-block: most of the g9p IQ2_XXS down kernel's VALU.
 #ifndef BASALT_BYTEOPS_SWAR
 #define BASALT_BYTEOPS_SWAR 1
 #endif

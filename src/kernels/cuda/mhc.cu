@@ -493,7 +493,7 @@ __global__ void hc_post_kernel(const float* __restrict__ f, const float* __restr
 }
 
 
-// ---- gfx906 port, round 7: a decode token's sublayer entry in one launch -------------------------------------------------
+// ---- gfx906 port: a decode token's sublayer entry in one launch ----------------------------------------------------------
 // hc_pre_rms_norm (row_norm.cu) and hc_mixes both only read the streams x: blocks 0 .. kHcSplits*kHcCoef-1 run
 // hc_partial_kernel's (split, mix) partials, block kHcSplits*kHcCoef runs hc_pre_rms_norm_kernel's row, and the last
 // partial block to finish (a device counter, reset by that block for the next launch) runs hc_coef_kernel's token. Each
@@ -639,7 +639,7 @@ void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, 
         hc_mixes(x, hc_fn, hc_scale, hc_base, n_tokens, a, workspace, coef, stream);
         return;
     }
-    BASALT_GFX906_STUB("hc_partial_tiled_kernel (cp.async)");   // HIP port M0 (unreachable)
+    BASALT_GFX906_STUB("hc_partial_tiled_kernel (cp.async)");   // HIP port (unreachable)
     hipStream_t st = (hipStream_t) stream;
     if (n_tokens < 512) {
         hc_partial_tiled_kernel<16, 32, 3, 8, 8>

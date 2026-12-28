@@ -1309,7 +1309,7 @@ static void ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, c
 // (2 * index = qs << 1 | (qh * {512, 64, 8, 1}) & 0xE00) instead of 32 scalar shift/and/or chains, sign(q, g) is
 // summed by maddubs(1, .) (equal int16 lanes for g in {-1, 0, 1}), each sub-block's scale is a pshufb of the eight
 // scales, and the delta term's integer sum is one madd of bsums against (scale * sign) pairs.
-int basalt_iq1s_fast_on = 2;   // gfx906 port: A/B switch (dprof "fast="); round 7: 2 (the r7 dot) by default
+int basalt_iq1s_fast_on = 2;   // gfx906 port: A/B switch (dprof "fast="); 2 (the r7 dot) by default
 static inline float basalt_iq1s_q8k_avx2(int n, const block_iq1_s * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y) {
     const int nb = n / QK_K;
     const char * gb = (const char *) iq1s_grid;
@@ -1358,7 +1358,7 @@ static inline float basalt_iq1s_q8k_avx2(int n, const block_iq1_s * GGML_RESTRIC
     }
     return hsum_float_8(accum) + IQ1S_DELTA * accum1;
 }
-// gfx906 port, round 7 (BASALT_IQ1S_FAST=2): the same int32 lanes with fewer uops on Zen 1. The grid offsets go to
+// gfx906 port (BASALT_IQ1S_FAST=2): the same int32 lanes with fewer uops on Zen 1. The grid offsets go to
 // general registers through four 64-bit extracts per vector instead of a store and 32 narrow reloads; the sub-block
 // scale is maddubs' unsigned operand (|ls * (q1*g1 + q2*g2)| <= 15 * 256 fits int16), the eight sub-blocks add in int16
 // (<= 8 * 3840 = 30720) and one madd(., 1) per block widens them: each int32 lane is the same integer as the
@@ -1427,7 +1427,7 @@ static void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, c
     const block_iq1_s * GGML_RESTRICT x = vx;
     const block_q8_K  * GGML_RESTRICT y = vy;
 #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__BMI2__)
-    if (basalt_iq1s_fast_on == 2) {   // gfx906 port, round 7
+    if (basalt_iq1s_fast_on == 2) {   // gfx906 port
         *s = basalt_iq1s_q8k_avx2_r7(n, x, y);
         return;
     }

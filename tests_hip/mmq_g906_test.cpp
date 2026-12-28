@@ -245,9 +245,9 @@ int main(int argc, char** argv) {
             bad |= run_case({t, 96, 5120, 3, {5, 64, 21}}, true, 0, rng);
             bad |= run_case({t, 320, 1024, 4, {130, 65, 2, 97}}, true, 0, rng);
         }
-    if (ds > 0) {   // r4: DeepSeek-V4.1 dense prompt products at ds rows (Ruby comparison)
+    if (ds > 0) {   // DeepSeek-V4.1 dense prompt products at ds rows
         const int R = ds;
-        // round 4: the Q6_K int8 copy (v2 default schedule at >= 256 rows) must equal v1 bit for bit (and the CPU ref)
+        // the Q6_K int8 copy (v2 default schedule at >= 256 rows) must equal v1 bit for bit (and the CPU ref)
         int qbad = run_case({GGML_TYPE_Q6_K, 512, 1280, 1, {300}}, true, 0, rng);
         qbad |= run_case({GGML_TYPE_Q6_K, 256, 512, 3, {260, 300, 280}}, true, 0, rng);
         std::printf("q6 int8 check: %s\n", qbad ? "FAIL" : "ok");

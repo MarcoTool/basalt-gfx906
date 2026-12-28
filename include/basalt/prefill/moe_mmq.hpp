@@ -43,7 +43,7 @@ void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64
 /// bytes `quantize` writes when given those ids.
 void gather_q8(const void* xq, int64_t src_rows, const int32_t* ids, void* dst, int64_t rows, int64_t cols, void* stream);
 
-/// gfx906 port, round 4: n floats to fp16 (round to nearest even, saturated to +-65504) and back, for rows crossing a link.
+/// gfx906 port: n floats to fp16 (round to nearest even, saturated to +-65504) and back, for rows crossing a link.
 void rows_to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 void rows_from_f16(const uint16_t* x, float* y, int64_t n, void* stream);
 
@@ -67,7 +67,7 @@ struct Product {
     int64_t opt_rows = 0;
     /// Optional device array of `n` weight matrix pointers (one per expert); when set, overrides `w` + `expert_bytes`.
     const void* const* w_ptrs = nullptr;
-    /// gfx906 port, round 5: the weights under `w` never change while the prompt path is open (dense matrices), so a
+    /// gfx906 port: the weights under `w` never change while the prompt path is open (dense matrices), so a
     /// converted copy may be reused across calls.
     bool w_static = false;
 };

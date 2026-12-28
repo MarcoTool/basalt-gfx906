@@ -213,7 +213,7 @@ __global__ void wait_word_kernel(const volatile uint32_t* word, uint32_t value) 
     __threadfence_system();
 }
 
-// gfx906 port, round 7 (BASALT_TSTAMP): one stamp of the GPU's real-time clock (100 MHz on GFX9) and a tag into a
+// gfx906 port (BASALT_TSTAMP): one stamp of the GPU's real-time clock (100 MHz on GFX9) and a tag into a
 // device ring, in stream order.
 __global__ void tstamp_kernel(unsigned long long* buf, unsigned* idx, unsigned cap, unsigned tag) {
     const unsigned i = atomicAdd(idx, 1u);

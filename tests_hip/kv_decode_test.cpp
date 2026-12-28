@@ -4,7 +4,7 @@
 //    value * 2^(b - 127), bit for bit
 //  - fp4x8_h2: every E2M1 code in every nibble, every E4M3 scale byte (but the NaNs): the value, bit for bit
 //  - e2m1x4_i8: every code in every byte: twice the value as int8
-//  - fp8_values / fp4_values (the generic readers): the old software formulas, bit for bit
+//  - fp8_values / fp4_values (the generic readers): the plain software formulas, bit for bit
 //  - e4m3_value_fast: e4m3_value
 #include "../src/models/deepseek41/kernels/cache_rows.cuh"
 
@@ -81,7 +81,7 @@ __global__ void misc_kernel(unsigned* bad, unsigned* checked) {
         if ((float) (int8_t) ((r >> (8 * i)) & 0xffu) != want) atomicAdd(bad, 1u);
         atomicAdd(checked, 1u);
     }
-    // the generic readers against the old software formulas
+    // the generic readers against the plain software formulas
     const uint32_t codes = x | ((x * 2654435761u) & 0xffff0000u);
     for (uint32_t sc = 0; sc < 256; sc += 7) {
         float k[4];

@@ -41,8 +41,8 @@ namespace {
 // them to the host: a kernel writing to mapped host memory would hold the main card's SMs for the whole transfer.
 constexpr int64_t kQuantRows = 2048;
 
-// gfx906 port, round 4: the activations and the result rows cross by DMA (BASALT_PEER_DMA=0: kernels on mapped memory)
-bool peer_half() {   // round 4: result rows in fp16 across the links (BASALT_PEER_HALF=0: fp32)
+// gfx906 port: the activations and the result rows cross by DMA (BASALT_PEER_DMA=0: kernels on mapped memory)
+bool peer_half() {   // result rows in fp16 across the links (BASALT_PEER_HALF=0: fp32)
     static const bool v = [] {
         const char* e = std::getenv("BASALT_PEER_HALF");
         return !(e && e[0] == '0');
@@ -121,9 +121,9 @@ struct PeerShare::Impl {
     void* hq = nullptr;
     float *gu = nullptr, *h = nullptr, *out[kMaxBufs] = {};
     int32_t *ident = nullptr, *tok_dev = nullptr, *bounds_dev = nullptr;
-    void* dact = nullptr;   // round 4: the layer's activations on the second card (peer_dma)
-    uint16_t* outh[kMaxBufs] = {};   // round 4: the rows in fp16 (second card), peer_half
-    uint16_t* dh[kMaxBufs] = {};     // round 4: ... on the main card, before they widen into the caller's rows
+    void* dact = nullptr;   // the layer's activations on the second card (peer_dma)
+    uint16_t* outh[kMaxBufs] = {};   // the rows in fp16 (second card), peer_half
+    uint16_t* dh[kMaxBufs] = {};     // ... on the main card, before they widen into the caller's rows
     std::unique_ptr<mmq::Context> ctx;
     // pinned, portable; the activations mapped too
     void* hxq = nullptr;
@@ -324,9 +324,9 @@ static void layout(const PeerShare::Dims& d, Peer&& peer, Host&& host) {
     peer((size_t) R * 4);                                            // ident
     peer((size_t) d.max_rows * 4);                                   // tok
     peer((size_t) G * (size_t) (d.launch_experts + 1) * 4);          // bounds
-    if (peer_dma()) peer(d.act_bytes);                               // dact (round 4)
+    if (peer_dma()) peer(d.act_bytes);                               // dact
     if (peer_dma() && peer_half())
-        for (int b = 0; b < d.bufs; ++b) peer((size_t) R * (size_t) d.n_embd * 2);   // outh (round 4)
+        for (int b = 0; b < d.bufs; ++b) peer((size_t) R * (size_t) d.n_embd * 2);   // outh
     for (int s = 0; s < 2; ++s) {
         host((size_t) d.max_rows * 4);                               // tok
         host((size_t) G * (size_t) (d.launch_experts + 1) * 4);      // bounds
@@ -575,7 +575,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
             m.note_err(hipMemcpyAsync(m.tok_dev, tok, (size_t) r * 4, hipMemcpyHostToDevice, ps));
             m.note_err(hipMemcpyAsync(m.bounds_dev, bounds, (size_t) nb * 4, hipMemcpyHostToDevice, ps));
             m.note_err(hipStreamWaitEvent(ps, m.ev_xq, 0));
-            if (m.dact)   // round 4: the activations into the second card's memory once, the gathers read them there
+            if (m.dact)   // the activations into the second card's memory once, the gathers read them there
                 m.note_err(hipMemcpyAsync(m.dact, m.hxq, mmq::q8_bytes(n_tokens, d.n_embd), hipMemcpyHostToDevice, ps));
         }
         for (size_t gi = 0; gi < groups.size(); ++gi) {
@@ -604,7 +604,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                 // the rows out, once the main card has copied the last ones from there
                 const size_t bytes = (size_t) l.rows * (size_t) d.n_embd * 4;
                 const bool half = m.outh[b] != nullptr;
-                if (half) {   // round 4: the rows narrow to fp16 on the second card before they cross
+                if (half) {   // the rows narrow to fp16 on the second card before they cross
                     mmq::rows_to_f16(m.out[b], m.outh[b], l.rows * d.n_embd, ps);
                     m.note_err(hipGetLastError());
                     m.note_err(hipEventRecord(m.ev_done[b], ps));
@@ -619,10 +619,10 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                 m.flush_stream(so);
                 const core::OnDevice om(m.main);
                 m.note_err(hipStreamWaitEvent(mr, m.ev_out[b], 0));
-                if (half) {   // round 4: fp16 across, widened on the main card
+                if (half) {   // fp16 across, widened on the main card
                     m.note_err(hipMemcpyAsync(m.dh[b], m.hrows[b], bytes / 2, hipMemcpyHostToDevice, mr));
                     mmq::rows_from_f16(m.dh[b], dst + (size_t) l.r0 * (size_t) d.n_embd, l.rows * d.n_embd, mr);
-                } else if (peer_dma())   // round 4: a DMA copy, no workgroups held on the main card while the bus delivers
+                } else if (peer_dma())   // a DMA copy, no workgroups held on the main card while the bus delivers
                     m.note_err(hipMemcpyAsync(dst + (size_t) l.r0 * (size_t) d.n_embd, m.hrows[b], bytes, hipMemcpyHostToDevice, mr));
                 else
                     kernels::copy_from_mapped(dst + (size_t) l.r0 * (size_t) d.n_embd, m.hrows[b], (int64_t) (bytes / 4), mr);

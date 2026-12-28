@@ -128,7 +128,7 @@ class SourceModel:
         resolved_arch = for_architecture(arch_name).name
         allowed_prefixes = STANDARD_META_PREFIXES | {resolved_arch} | ({arch_name} if isinstance(arch_name, str) and arch_name else set())
         for p, g in zip(self.paths, self.files):
-            unknown_keys = sorted(k for k in g.metadata if k.split(".", 1)[0] not in allowed_prefixes and k != "unsloth.reflink_pad")  # 2026-12-15: 1214 shards carry this padding key
+            unknown_keys = sorted(k for k in g.metadata if k.split(".", 1)[0] not in allowed_prefixes and k != "unsloth.reflink_pad")  # some shards carry this padding key
             if unknown_keys:
                 shown = ", ".join(unknown_keys[:4]) + (f", and {len(unknown_keys) - 4} more" if len(unknown_keys) > 4 else "")
                 raise ConvertError(f"{p.name}: unsupported GGUF metadata ({shown})")

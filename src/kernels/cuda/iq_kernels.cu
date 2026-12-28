@@ -3246,7 +3246,7 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
         if (g_mmvq_mma && !g_old_kernels && ncols >= std::max(2, g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0)) && ncols <= kGmCols &&
             n_in % 512 == 0) {
             if (const int sms = mmvq_mma_sms()) {   // 32 rows per block while that gives every SM one, else 16
-                BASALT_GFX906_STUB("mmvq_iq3s_mma_kernel (int8 mma.sync + cp.async)");   // HIP port M0
+                BASALT_GFX906_STUB("mmvq_iq3s_mma_kernel (int8 mma.sync + cp.async)");
                 if ((n_out + 31) / 32 >= sms)
                     launch_pdl(mmvq_iq3s_mma_kernel<2>, dim3((unsigned) ((n_out + 31) / 32)), dim3(256), 0, s, W, rb, X,
                                y, n_in, n_out, ncols);
@@ -3293,7 +3293,7 @@ void launch_gu(dim3 grid, hipStream_t s, const unsigned long long* grp_ptr, cons
                float* gate, float* up, bool allow_mma, bool rows2 = false) {
     if constexpr (TG == 18) {
         if (allow_mma && (g_gu_mma == 1 || (g_gu_mma == 2 && t_gu_mma_hint)) && !g_old_kernels && gu_mma_usable(L)) {
-            BASALT_GFX906_STUB("native_gu_mma_kernel (int8 mma.sync + cp.async)");   // HIP port M0
+            BASALT_GFX906_STUB("native_gu_mma_kernel (int8 mma.sync + cp.async)");
             const dim3 gm((unsigned) (2 * L.n_ff / kGmRows), grid.y);
             native_gu_mma_kernel<<<gm, 256, gu_mma_smem(L.n_embd), s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L,
                                                                          gate, up);
@@ -3464,7 +3464,7 @@ void stream_smem() {
 template<int TY, int CT>
 void launch_gu_stream(hipStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L, float* gate, float* up) {
-    BASALT_GFX906_STUB("native_gu_stream_kernel (cp.async weight stream)");   // HIP port M0
+    BASALT_GFX906_STUB("native_gu_stream_kernel (cp.async weight stream)");
     stream_smem();
     native_gu_stream_kernel<TY, CT><<<(CT == 1 ? 2 : 1) * sm_count(), 256, kNvSmemBytes<TY, 2304, true, CT>, s>>>(
         grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -3473,7 +3473,7 @@ template<int TY, int CT>
 void launch_down_stream(hipStream_t s, bool chain, const unsigned long long* grp_ptr, const int32_t* grp_start,
                         const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                         float* out) {
-    BASALT_GFX906_STUB("native_down_stream_kernel (cp.async weight stream)");   // HIP port M0
+    BASALT_GFX906_STUB("native_down_stream_kernel (cp.async weight stream)");
     stream_smem();
     const dim3 gm((unsigned) (2 * sm_count()));
     constexpr size_t smem = kNvSmemBytes<TY, 1152, false, CT>;
@@ -3770,7 +3770,7 @@ __global__ void __launch_bounds__(256) gelu_q8_1_entries_kernel(const float* __r
     }
 }
 
-// ---------------------------------------------------------------- gfx906 decode experts (round 2)
+// ---------------------------------------------------------------- gfx906 decode experts
 // The decode step's routed experts (T = 1: every group holds exactly one entry) on IQ1_S / IQ2_XXS weights. The generic
 // kernels above (a 32-lane "warp" per row, codebook in global memory) read ~60 GB/s on gfx906; here a block takes 128
 // row units of one expert with the codebook and the entry's q8_1 activations staged in LDS, LPR lanes share a unit
@@ -3919,7 +3919,7 @@ __global__ void __launch_bounds__(256) g9_exp_kernel(const unsigned long long* _
     }
 }
 
-// ---- round 3: g9p = g9_exp_kernel with every raw weight word of a lane's sub-blocks loaded before any math
+// ---- g9p = g9_exp_kernel with every raw weight word of a lane's sub-blocks loaded before any math
 // (sched_barrier), so a lane keeps KI x 4-5 loads in flight instead of one sub-block's; the integer dots, the float
 // expression and the summation order are g9_sub's, so the output is bitwise g9_exp_kernel's (RPL 1).
 // BASALT_G906_EXP=3 picks it.
@@ -4040,7 +4040,7 @@ __global__ void __launch_bounds__(256) g9p_exp_kernel(const unsigned long long* 
     }
 }
 
-// ---- round 8: g9r = g9p on IQ1_S rows with less ALU a sub-block (BASALT_G906_EXP=5). g9p is ALU-bound on gfx906
+// ---- g9r = g9p on IQ1_S rows with less ALU a sub-block (BASALT_G906_EXP=5). g9p is ALU-bound on gfx906
 // (~90 VALU a 32-value sub-block: k=6 gate/up 89 us against a ~60 us VALU floor), so: the codebook is staged split
 // (each entry's low and high nibbles, already masked: one 64-bit LDS read instead of one read + 3 ops a lookup), the
 // activations' byte sums of each sub-block (sumy, 8 dp4a a sub-block in g9p) are taken once a block, and W waves
@@ -4220,7 +4220,7 @@ void g9r_launch(int nrows, hipStream_t s, int groups, const unsigned long long* 
     else g9r_exp_kernel<MODE, NSB, LPR, 8><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
 }
 
-// ---- round 11: g9d = IQ2_XXS down rows (n_ff 2304: 9 blocks, 72 sub-blocks, 8 lanes a row, T = 1 groups) with the
+// ---- g9d = IQ2_XXS down rows (n_ff 2304: 9 blocks, 72 sub-blocks, 8 lanes a row, T = 1 groups) with the
 // codebook and a sign-mask table in LDS, every raw weight word of a lane loaded before any math, and g9r's persistent
 // W-wave blocks. The signs: the reference makes each signed grid word as __vsub4(g ^ m, m) (m: 0xff bytes where the
 // sign bit is set) and dots it; here dot(g, u) - 2 dot(g & m, u), the same integer (|g| <= 43: no byte wraps; the int32
@@ -4347,7 +4347,7 @@ void g9d_launch(hipStream_t s, int groups, const unsigned long long* grp_ptr, co
     g9d_exp_kernel<ORD, W><<<dim3((unsigned) gx, (unsigned) groups), 64 * W, 0, s>>>(grp_ptr, grp_start, n_groups, ent, X, L, out);
 }
 
-// ---- round 12: g9e = the IQ2_XXS gate/up rows (n_embd 5120, n_ff 2304) of one-entry groups, bitwise native_gu2's:
+// ---- g9e = the IQ2_XXS gate/up rows (n_embd 5120, n_ff 2304) of one-entry groups, bitwise native_gu2's:
 // 32 lanes a row, lane l sums the calls l, l + 32, ..., l + 128 of the row in that order as fused multiply-adds of
 // the block scale product (fp16 d * activation d) and the float of the integer sum (dot * ls / 8), then the 32-lane
 // xor tree. The integers are made as g9d makes them (grid and sign-mask tables in LDS, dot(g,u) - 2 dot(g&m,u)),
@@ -4433,7 +4433,7 @@ void g9e_launch(hipStream_t s, int groups, const unsigned long long* grp_ptr, co
     g9e_gu_kernel<W><<<dim3((unsigned) gx, (unsigned) groups), 64 * W, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
 }
 
-// ---- track G: verify windows. A window's group holds every entry (row of the window) routed to its expert; the generic
+// ---- verify windows. A window's group holds every entry (row of the window) routed to its expert; the generic
 // kernels read such a group at ~140 GB/s on gfx906. g9m_exp_kernel stages up to NE entries' activations in LDS, decodes
 // each weight sub-block once (g9_dec) and dots it with every entry (g9_dot): the same integer dots and the same float
 // expression and order as g9_sub / g9_exp_kernel for one entry, so a window row's expert output keeps the bits a
@@ -4593,7 +4593,7 @@ __global__ void __launch_bounds__(256) g9m_exp_kernel(const unsigned long long* 
     }
 }
 
-// ---- round 12: g9q = g9m with the round 8-11 one-entry techniques: persistent 8-wave blocks, a lane's raw weight words
+// ---- g9q = g9m with the g9r / g9d one-entry techniques: persistent 8-wave blocks, a lane's raw weight words
 // all loaded before its math, IQ1_S grid pre-split in LDS with each entry's byte sums (ys) made once, IQ2_XXS signs
 // from an LDS mask table (bytes negated as (g ^ m) + (m & 0x01010101), no carries: grid bytes are 8..43). A sub-block
 // is decoded once and dotted with up to NE entries; each entry's integers, float expression and sums are g9m's (so a
@@ -4807,7 +4807,7 @@ template<int T, int MODE, int NSB, int LPR>
 void g9m_launch(int ne, int nrows, hipStream_t s, int groups, const unsigned long long* grp_ptr, const int32_t* grp_start,
                 const int32_t* n_groups, const int32_t* ent, const block_q8_1* X, const NativeExpertLayout& L, float* o0,
                 float* o1) {
-    if (g9q_mode() == 1) {   // round 12: g9q, g9m's bits
+    if (g9q_mode() == 1) {   // g9q, g9m's bits
         g9q_launch<T, MODE, NSB, LPR>(ne, nrows, s, groups, grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
         return;
     }
@@ -4828,8 +4828,8 @@ bool g9w_on() {
 int g9_mode() {
     static const int m = [] {
         const char* v = std::getenv("BASALT_G906_EXP");
-        return v && *v ? std::atoi(v) : 5;   // round 8: g9r on IQ1_S rows (g9p on the others) by default; 3 = round 3 g9p,
-                                                // 1 = round 2 g9, 2 = RPL 2, 0 = generic
+        return v && *v ? std::atoi(v) : 5;   // g9r on IQ1_S rows (g9p on the others) by default; 3 = g9p,
+                                                // 1 = g9, 2 = RPL 2, 0 = generic
     }();
     return m;
 }
@@ -4838,12 +4838,12 @@ template<int T, int MODE, int NSB, int LPR>
 void g9_launch(int rpl, int nrows, hipStream_t s, int groups, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent, const block_q8_1* X, const NativeExpertLayout& L, float* o0,
                float* o1) {
-    if (rpl == 5) {   // round 8: g9r on IQ1_S rows; g9p on the others
+    if (rpl == 5) {   // g9r on IQ1_S rows; g9p on the others
         if constexpr (T == 19) {
             g9r_launch<MODE, NSB, LPR>(nrows, s, groups, grp_ptr, grp_start, n_groups, ent, X, L, o0, o1);
             return;
         }
-        if constexpr (T == 16 && MODE == 1 && NSB == 72 && LPR == 8) {   // round 11: g9d, bitwise g9p's
+        if constexpr (T == 16 && MODE == 1 && NSB == 72 && LPR == 8) {   // g9d, bitwise g9p's
             if ((g9d_mode() & 1) && nrows == (int) L.n_embd) {
                 g9d_launch<0>(s, groups, grp_ptr, grp_start, n_groups, ent, X, L, o0);
                 return;
@@ -4873,7 +4873,7 @@ void g9_launch(int rpl, int nrows, hipStream_t s, int groups, const unsigned lon
 
 // The decode-shape grouped call on gfx906 kernels when it fits (DeepSeek-V4.1-Flash: n_embd 5120, n_ff 2304, IQ1_S
 // gate/up, IQ1_S or IQ2_XXS down, one entry a group); false: the caller runs the generic kernels.
-// round 9: native_expert_grouped_clamped_split's one-entry groups (-1: no split), read by the next g9_expert_grouped
+// native_expert_grouped_clamped_split's one-entry groups (-1: no split), read by the next g9_expert_grouped
 thread_local int64_t g_win_single = -1;
 
 bool g9_expert_grouped(const NativeExpertLayout& L, bool clamp, float limit, const unsigned long long* grp_ptr,
@@ -4882,14 +4882,14 @@ bool g9_expert_grouped(const NativeExpertLayout& L, bool clamp, float limit, con
                        block_q8_1* hq, float* out, hipStream_t s) {
     const int mode = g9_mode();
     if (mode <= 0 || g_old_kernels || g_grouped_v1 || g_exp_phase != 0) return false;
-    const bool win = cap_entries != cap_groups;   // track G: a verify window's groups (several entries each)
+    const bool win = cap_entries != cap_groups;   // a verify window's groups (several entries each)
     if (cap_groups <= 0 || cap_groups > 64 || cap_entries < cap_groups || (win && !g9w_on())) return false;
     if (L.n_embd != 5120 || L.n_ff != 2304 || L.gu_type != 19 || L.up_type != 19 || (L.d_type != 19 && L.d_type != 16))
         return false;
     if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f) return false;
     const int rpl = mode == 2 ? 2 : mode == 3 ? 3 : mode == 5 ? 5 : 1;
     const int ne = (int) (cap_entries - cap_groups + 1);   // the most entries a group can hold
-    // round 9 split: groups [0, ns) hold one entry each (the one-token kernels), [ns, cap_groups) the rest (window kernel)
+    // the split: groups [0, ns) hold one entry each (the one-token kernels), [ns, cap_groups) the rest (window kernel)
     const int ns = win && g_win_single > 0 ? (int) std::min<int64_t>(g_win_single, cap_groups) : 0;
     const int nm = (int) cap_groups - ns;
     if (ns > 0) {
@@ -4901,7 +4901,7 @@ bool g9_expert_grouped(const NativeExpertLayout& L, bool clamp, float limit, con
     else
         g9_launch<19, 0, 160, 32>(rpl, 2 * (int) L.n_ff, s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     check("g9_expert_grouped/gu");
-    // round 8: BASALT_G9R_SWF=1 makes the clamped SwiGLU in g9r's down kernel instead of its own launch. Bitwise the
+    // BASALT_G9R_SWF=1 makes the clamped SwiGLU in g9r's down kernel instead of its own launch. Bitwise the
     // same, but off: every block of the down kernel redoes the n_ff SwiGLU (exp_bench k=6 125.7 vs 121.5 us).
     static const bool swf_env = [] {
         const char* v = std::getenv("BASALT_G9R_SWF");
@@ -4965,7 +4965,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     float* h = (float*) ((uint8_t*) scratch + 2 * fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
-    if constexpr (ACT == Act::Clamp || ACT == Act::Plain) {   // gfx906 port, round 2: the decode shape on its own kernels
+    if constexpr (ACT == Act::Clamp || ACT == Act::Plain) {   // gfx906 port: the decode shape on its own kernels
         if (g9_expert_grouped(L, ACT == Act::Clamp, limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups,
                               cap_entries, X, gate, up, hq, out, s))
             return;
@@ -4997,7 +4997,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else if (!v1 && !g_old_kernels && g_gu2 && L.gu_type == 16 && cap_entries == cap_groups && cap_groups <= 64 &&
                L.n_ff == 2304 && L.n_embd == 5120 && gu2_usable(L, 160) && (g9d_mode() & 4)) {
-        g9e_launch(s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // round 12: gu2's bits
+        g9e_launch(s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // gu2's bits
     } else
     switch (L.gu_type) {
 #define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, !v1, gu_rows2_on() && cap_entries <= 16); break;
@@ -5056,7 +5056,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else if (!v1 && !g_old_kernels && !g_grouped_v1 && L.d_type == 16 && cap_entries == cap_groups && cap_groups <= 64 &&
                L.n_ff == 2304 && L.n_embd == 5120 && (g9d_mode() & 2)) {
-        g9d_launch<1>(s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // round 11: sub8's bits
+        g9d_launch<1>(s, (int) cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // sub8's bits
     } else switch (L.d_type) {
 #define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain); break;
         D_FMTS(DOWN_CASE)

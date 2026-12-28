@@ -344,7 +344,7 @@ void check(const char* what) {
 
 template <bool kPacked>
 void launch_fused(const MqaArgs& a, bool sparse, hipStream_t s) {
-    BASALT_GFX906_STUB("deepseek41 mqa_tc_fused_kernel (f16 mma.sync + ldmatrix, 77 KB LDS)");   // HIP port M0
+    BASALT_GFX906_STUB("deepseek41 mqa_tc_fused_kernel (f16 mma.sync + ldmatrix, 77 KB LDS)");   // HIP port
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
     int dev = 0;
     hipGetDevice(&dev);
@@ -373,7 +373,7 @@ void sparse_mqa_tc(const MqaArgs& a, float* workspace, void* stream) {
 void sparse_mqa_tc_portable(const MqaArgs& a, float* workspace, void* stream) {
     // HIP port: mqa_tc_fused (fp16 mma + ldmatrix, 77 KB of LDS) is out on gfx906; the prompt's tokens go through the
     // decode path's portable split-K sparse_mqa in groups of kAttnMaxTokens (same chunk math, fp32 throughout; the
-    // fused kernel rounded the queries and the softmax weights to fp16). `workspace` is sized for one group
+    // fused kernel rounds the queries and the softmax weights to fp16). `workspace` is sized for one group
     // (attn_batch.cpp z.mws).
     for (int t0 = 0; t0 < a.n_tokens; t0 += kAttnMaxTokens) {
         MqaArgs g = a;

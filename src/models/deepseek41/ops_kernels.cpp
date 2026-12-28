@@ -41,7 +41,7 @@
 
 namespace basalt::models::deepseek41 {
 namespace {
-// gfx906 port, round 3: BASALT_RTRACE=path writes one 20-byte record per decode layer call (routed_run): layer, K,
+// gfx906 port: BASALT_RTRACE=path writes one 20-byte record per decode layer call (routed_run): layer, K,
 // the K expert ids (int16) and where each ran (0 VRAM hit, 1 bus fetch, 2 second card, 3 CPU, 4 dropped)
 inline FILE* rtrace_file() {
     static FILE* f = [] {
@@ -51,7 +51,7 @@ inline FILE* rtrace_file() {
     return f;
 }
 
-// gfx906 port, round 7: BASALT_NOSPIN=1 (diagnostic) launches a layer's weighted sum only after the host joined the CPU's
+// gfx906 port: BASALT_NOSPIN=1 (diagnostic) launches a layer's weighted sum only after the host joined the CPU's
 // share, instead of queueing it behind a GPU spin on the join word: no kernel spins on host memory, so rocprofv3 can
 // trace decode (slower: the sum's launch is back on the path).
 inline bool nospin() {
@@ -82,7 +82,7 @@ static_assert(kAttnMaxRows == kMaxRows, "the projections take a batch window's r
 constexpr int32_t kIdPending = INT32_MIN;
 
 // Joins a started CPU share on every way out of a layer's experts.
-// round 10 (BASALT_WSTALL=1): how long the window's stream waits at the join word, i.e. the part of the CPU's (and
+// BASALT_WSTALL=1: how long the window's stream waits at the join word, i.e. the part of the CPU's (and
 // the second card's) share that is on the GPU's path. Two timed events around wait_word, read 128 windows later.
 struct WStall {
     static constexpr int N = 128, D = 4;
@@ -260,7 +260,7 @@ struct CardScratch {
     float* ex_rows = nullptr;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
-    int32_t *h_pred = nullptr, *d_pred_host = nullptr;   // round 3: predicted ids, 8 a layer of the card (mapped)
+    int32_t *h_pred = nullptr, *d_pred_host = nullptr;   // predicted ids, 8 a layer of the card (mapped)
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t join_seq = 0;                           // the value it was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
@@ -1081,7 +1081,7 @@ public:
 
     // Kernels write the mapped activation and ids: no copy-engine job queues behind the copies of experts.
     void stage_rows(int T, const float* x, void* stream) override {
-        // round 7 (BASALT_STAGE_FUSE, default 1): the host copy of the rows rides in the quantize's launch (the same
+        // BASALT_STAGE_FUSE (default 1): the host copy of the rows rides in the quantize's launch (the same
         // words; quantize_q8_1_rows_copy's extra blocks)
         static const bool fuse = dprof::env_int("BASALT_STAGE_FUSE", 1) != 0;
         if (fuse && ex_xq_ && !ex_xf32_) {
@@ -1102,7 +1102,7 @@ public:
         if (!sc_ || !sc_->d_pred_host || tl < 0 || tl >= 64) return;
         copy_words(ids, sc_->d_pred_host + (size_t) tl * 8, g_.n_used, stream);
     }
-    // round 3: the candidates (predicted for the next layer, not in VRAM then) noted at the end of a layer's routed call
+    // the candidates (predicted for the next layer, not in VRAM then) noted at the end of a layer's routed call
     int32_t pred_cand_[64][8] = {};
     int pred_ncand_[64] = {};
     void pred_note_next(int tl, int K) {
@@ -1259,17 +1259,17 @@ public:
             g_wexp.before(stream, cpu, T);
         }
         // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed
-        // round 9 (BASALT_WIN_SPLIT=1): a plan whose one-entry groups come first (make_plan) runs them on the one-token
+        // BASALT_WIN_SPLIT=1: a plan whose one-entry groups come first (make_plan) runs them on the one-token
         // kernels and only the groups of several entries on the window kernel; the rows keep their bits.
         // BASALT_WIN_SPLIT=2: every entry its own group (an expert shared by rows is read once per row), the whole window
         // on the one-token kernels when it has at most 64 entries; the rows keep their bits as well
         // BASALT_WIN_SPLIT=3: groups of at most BASALT_WIN_EXPAND (default 2) entries become one-entry groups on the
         // one-token kernels, larger groups (an expert most rows share) stay one group on the window kernel
         // BASALT_WIN_SPLIT=4 (default): as 2 for windows of at most BASALT_WIN_EXPAND_T (default 4) rows, wider windows as
-        // 0 (r9 serve draft logs, verify ms by window size 0 vs 2: T2 39.2 -> 37.9, T3 48.9 -> 47.9, T4 61.4 -> 59.8, T6
+        // 0 (serve draft logs, verify ms by window size 0 vs 2: T2 39.2 -> 37.9, T3 48.9 -> 47.9, T4 61.4 -> 59.8, T6
         // 76.6 -> 77.0; wide windows share experts across many rows, where reading them once per row costs more).
-        // BASALT_WIN_SPLIT=0: every window on the window kernel as before
-        // BASALT_WIN_SPLIT=5 (round 12): as 2 for windows of at most BASALT_WIN_EXPAND_T rows, wider windows as 1 (their
+        // BASALT_WIN_SPLIT=0: every window on the window kernel
+        // BASALT_WIN_SPLIT=5: as 2 for windows of at most BASALT_WIN_EXPAND_T rows, wider windows as 1 (their
         // one-entry groups on the one-token kernels, the shared experts on the window kernel once)
         static const int win_mode = dprof::env_int("BASALT_WIN_SPLIT", 4);
         static const int win_expand_t = dprof::env_int("BASALT_WIN_EXPAND_T", 4);
@@ -1777,7 +1777,7 @@ public:
                 kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
                                                        dp->tok, nhits, nhits, act_buf, ex_scr_, ex_rows_, stream);
             };
-            // round 7 (BASALT_SHARE_GRAPH=0): the hits' plan copy and expert kernels as plain launches, not a graph
+            // BASALT_SHARE_GRAPH=0: the hits' plan copy and expert kernels as plain launches, not a graph
             static const bool share_graph = dprof::env_int("BASALT_SHARE_GRAPH", 1) != 0;
             if (shared_out && nhits && share_graph) {
                 hipGraphExec_t& exec = sc_->share_g[(size_t) il * (kMaxK + 1) + (size_t) nhits];
@@ -1911,10 +1911,10 @@ public:
             kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
             kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
         }
-        // round 7 (BASALT_SWQ_FUSE=1, default 0): the clamped SwiGLU and its quantize in one launch. Not bit-identical:
+        // BASALT_SWQ_FUSE=1 (default 0): the clamped SwiGLU and its quantize in one launch. Not bit-identical:
         // native_mmvq.cu builds with -ffast-math (approximate divide and exp), dense_ops.cu's swiglu_clamped without it.
-        // round 8: BASALT_SWQ_FUSE=2 is a bit-identical version in dense_ops.cu (the quantize replays the -ffast-math
-        // build's gfx906 arithmetic); 1 = round 7's, 0 = the two kernels (default until measured)
+        // BASALT_SWQ_FUSE=2 is a bit-identical version in dense_ops.cu (the quantize replays the -ffast-math
+        // build's gfx906 arithmetic); 1 = the -ffast-math fusion, 0 = the two kernels (default)
         static const int swq = dprof::env_int("BASALT_SWQ_FUSE", 0);
         if (swq == 2) {   // T columns are contiguous: one vector of nf * T, as native_quantize_q8_1 takes them
             kernels::swiglu_clamped_quantize_q8_1(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_q2_, nf * T, stream);

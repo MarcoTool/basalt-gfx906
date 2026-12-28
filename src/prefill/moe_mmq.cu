@@ -18,7 +18,7 @@ namespace basalt::prefill::mmq {
 namespace g906 {
 bool supported(int t);
 bool run(const Product& p, void* stream);
-void release_scratch();   // round 4
+void release_scratch();
 }  // namespace g906
 namespace {
 
@@ -309,7 +309,7 @@ Context::Context() {
     ctx_ = new ggml_backend_cuda_context(dev);
 }
 Context::~Context() {
-    // round 4: the Q6_K int8 copies' scratch of this context's card goes with it
+    // the Q6_K int8 copies' scratch of this context's card goes with it
     const int dev = ((ggml_backend_cuda_context*) ctx_)->device;
     int prev = 0;
     hipGetDevice(&prev);

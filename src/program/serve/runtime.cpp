@@ -234,9 +234,9 @@ int Runtime::next_idle_line(int ms) {
 
 void Runtime::start_guard() {
     basalt::platform::stop_memory_watchdog();
-    // 2026-12-15: BASALT_PARK_FLOOR_MIB sets the RAM guard and the conversation tiers' floor apart from --ram-reserve-mib,
-    // which also sizes the load. On a box that loads to about 4 GB free, the 20 GB reserve kept the guard tripped for
-    // good: every disk-tier write was refused and every request waited 30 s for RAM that never came back.
+    // BASALT_PARK_FLOOR_MIB sets the RAM guard and the conversation tiers' floor apart from --ram-reserve-mib,
+    // which also sizes the load. When a load leaves only a few GB free, a 20 GB reserve keeps the guard tripped for
+    // good: every disk-tier write is refused and every request waits 30 s for RAM that never comes back.
     guard_floor = basalt::platform::ram_reserve();
     if (const char* e = std::getenv("BASALT_PARK_FLOOR_MIB"); e && std::atoll(e) > 0) guard_floor = (uint64_t) std::atoll(e) << 20;
     if (guard_floor > 0) basalt::platform::start_ram_guard(guard_floor);

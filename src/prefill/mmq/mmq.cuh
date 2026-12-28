@@ -830,7 +830,7 @@ static void mul_mat_q_raise_smem(const int nbytes_shared) {
 
 template <ggml_type type, int J, bool fallback>
 static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_args & args, hipStream_t stream) {
-    BASALT_GFX906_STUB("mmq mul_mat_q (int8 tensor-core mma/ldmatrix)");   // HIP port M0
+    BASALT_GFX906_STUB("mmq mul_mat_q (int8 tensor-core mma/ldmatrix)");   // HIP port
     const int id = ggml_cuda_get_device();
     const int nsm = ggml_cuda_info().devices[id].nsm;
     const int warp_size = ggml_cuda_info().devices[id].warp_size;

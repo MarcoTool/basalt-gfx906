@@ -113,8 +113,8 @@ public:
             int can = 0;
             hipDeviceCanAccessPeer(&can, dev_[0], dev_[1]);
             peer_ = can != 0;
-            // gfx906 port, round 4: the pinned staging serves only a hand-off without peer access (a 16K chunk
-            // page-locked 1.34 GB of it at every prompt's open for nothing)
+            // gfx906 port: the pinned staging serves only a hand-off without peer access (else a 16K chunk
+            // page-locks 1.34 GB of it at every prompt's open for nothing)
             if (!peer_ && (hipHostMalloc((void**) &h_x_, C * kHcMult * n * sizeof(float)) != hipSuccess ||
                 hipHostMalloc((void**) &h_c_, C * kHcCoef * sizeof(float)) != hipSuccess)) {
                 err = "out of pinned memory for the split hand-off";
@@ -320,7 +320,7 @@ public:
         for (int c = 0; c < 2; ++c) {
             std::string te;
             if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer_share()) continue;
-            // gfx906 port, round 5: deeper staging first (the second card's groups stream during the attention)
+            // gfx906 port: deeper staging first (the second card's groups stream during the attention)
             static const int deep = [] {
                 const char* e = std::getenv("BASALT_PEER_STAGE");
                 return e && *e ? std::atoi(e) : 32;
@@ -374,7 +374,7 @@ public:
             err = "positions must be consecutive from 0 (the session keeps one sequence)";
             return false;
         }
-        // gfx906 port, round 4: a read longer than the chunk takes equal chunks (multiples of 256 up to cap_): every chunk
+        // gfx906 port: a read longer than the chunk takes equal chunks (multiples of 256 up to cap_): every chunk
         // streams the RAM experts, and with prompt skip the second card's rows all sit in the last one (17277 tokens:
         // 8704 + 8573, not 16384 + 893 where the second card streams twice). BASALT_BALANCE_CHUNKS=0: cap_-sized chunks.
         static const bool balance = [] {

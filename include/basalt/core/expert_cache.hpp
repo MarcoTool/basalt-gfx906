@@ -119,15 +119,15 @@ public:
     /// slots of the given sizes, back to back (a native pack's blobs differ per layer, and a profile-filled tier never
     /// moves an expert to another layer's slot, so each slot keeps its first size).
     bool open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert, std::string& err);
-    /// gfx906 port, round 5: zero the next arena with hipMemsetAsync on this (non-blocking) stream and wait for it there,
-    /// instead of hipMemset on the legacy stream (a background open beside a capturing decode). nullptr: as before.
+    /// gfx906 port: zero the next arena with hipMemsetAsync on this (non-blocking) stream and wait for it there,
+    /// instead of hipMemset on the legacy stream (a background open beside a capturing decode). nullptr: the legacy-stream hipMemset.
     void set_zero_stream(hipStream_t s) { zero_stream_ = s; }
     /// Byte offset of each slot in the arena (null for uniform slots).
     const uint64_t* slot_offsets() const { return off_.empty() ? nullptr : off_.data(); }
     void close();
 
     bool valid() const { return base_ != nullptr; }
-    uint8_t* base_ptr() const { return (uint8_t*) base_; }   ///< gfx906 port, round 5: the arena (lent to a prompt)
+    uint8_t* base_ptr() const { return (uint8_t*) base_; }   ///< gfx906 port: the arena (lent to a prompt)
     /// The slots usable now: all of them, unless `shrink` gave the tail's VRAM back - then the ones wholly inside the
     /// VRAM still backed, always a prefix.  The prompt path's loan (the last slots) and every report follow this;
     /// `full_slots()` is what `open` allocated.

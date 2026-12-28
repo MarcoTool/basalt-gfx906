@@ -41,7 +41,7 @@ struct Q81 {
 };
 
 __device__ __forceinline__ int dot4(int a, int b, int c) { return __builtin_amdgcn_sdot4(a, b, c, false); }
-// loads at 2- or 4-byte aligned addresses (gfx9 unaligned mode, as ruby / the fork)
+// loads at 2- or 4-byte aligned addresses (gfx9 unaligned mode, as ruby-gfx906 does)
 __device__ __forceinline__ u4v ld16(const void* p) { return *(const u4v*) p; }
 __device__ __forceinline__ uint32_t ld4(const void* p) { return *(const uint32_t*) p; }
 __device__ __forceinline__ uint32_t ld2(const void* p) { return *(const unsigned short*) p; }

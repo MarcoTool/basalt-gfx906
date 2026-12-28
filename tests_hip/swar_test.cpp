@@ -1,4 +1,4 @@
-// tests_hip/swar_test.cpp - round 11: the SWAR byte-lane ops of hip_compat.h against the per-byte definitions
+// tests_hip/swar_test.cpp - the SWAR byte-lane ops of hip_compat.h against the per-byte definitions
 #include <cstdint>
 #include <cstdio>
 #include <random>

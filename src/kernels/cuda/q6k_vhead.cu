@@ -433,7 +433,7 @@ int vscore_grid(int n_out) {
 template <int BPR, int NC>
 void vscore_launch(const void* proxy, const void* x, float* y, int n_out, VScratch* vs, const int* col_from,
                    hipStream_t s) {
-    BASALT_GFX906_STUB("q6k_vscore_kernel (int8 mma.sync)");   // HIP port M0
+    BASALT_GFX906_STUB("q6k_vscore_kernel (int8 mma.sync)");   // HIP port
     const unsigned grid = (unsigned) vscore_grid<BPR>(n_out);
     const uint4* wq = (const uint4*) proxy;
     const uint4* sc = (const uint4*) ((const char*) proxy + vlevels_bytes(BPR, n_out));

@@ -2027,7 +2027,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
             sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, cs>>>(
                 logits, n_vocab, history, history_len, p, out, query, n_query, qprob);
         } else if (split == 2 && k <= kSortSpan) {
-            BASALT_GFX906_STUB("sampler_sort_kernel (named barrier bar.sync 1,64)");   // HIP port M0
+            BASALT_GFX906_STUB("sampler_sort_kernel (named barrier bar.sync 1,64)");   // HIP port
             sampler_sort_kernel<<<grid, kSortWarps * 32, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
                                                                   scratch, done, out, query, n_query, qprob);
         } else if (split >= 1) {
@@ -2084,7 +2084,7 @@ SamplerParams* rows_params_device(void* stream) {
 
 void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int* history, int history_len,
                         const SamplerParams* host_params, int* out, void* stream) {
-    BASALT_GFX906_STUB("sampler_sort_kernel (named barrier bar.sync 1,64)");   // HIP port M0
+    BASALT_GFX906_STUB("sampler_sort_kernel (named barrier bar.sync 1,64)");   // HIP port
     const hipStream_t cs = (hipStream_t) stream;
     SamplerParams* d_params = rows_params_device(stream);
     if (d_params == nullptr ||

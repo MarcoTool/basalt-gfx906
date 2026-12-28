@@ -1,7 +1,7 @@
 // CUDA warp-32 code on AMD wave64 (gfx906): every wave runs two 32-lane warps, lanes 0-31 and 32-63. Shuffles take
 // width 32 (they stay inside a half), ballots / any / all / activemask return the 32 bits of the caller's half, and
-// warpSize-dependent code sees 32. port.sh renames the CUDA intrinsics to these (ROCm's own *_sync take 64-bit masks).
-// (hip/tree copy: the device helpers are guarded so plain host C++ that includes a hipified header still compiles.)
+// warpSize-dependent code sees 32. The port renames the CUDA intrinsics to these (ROCm's own *_sync take 64-bit masks).
+// (The device helpers are guarded so plain host C++ that includes a hipified header still compiles.)
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdint>

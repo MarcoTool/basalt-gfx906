@@ -48,7 +48,7 @@
 namespace basalt::models::deepseek41 {
 namespace {
 
-// gfx906 port, round 3: BASALT_RTRACE=path also writes path.p: per prompt chunk and layer, uint16 layer, uint16 T and the
+// gfx906 port: BASALT_RTRACE=path also writes path.p: per prompt chunk and layer, uint16 layer, uint16 T and the
 // layer's per-expert row counts (uint16 x n_expert)
 inline void ptrace_counts(int il, int T, const std::vector<std::vector<int32_t>>& by) {
     static FILE* f = [] {

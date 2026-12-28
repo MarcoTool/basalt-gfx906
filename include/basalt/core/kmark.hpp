@@ -1,4 +1,4 @@
-// include/basalt/core/kmark.hpp - gfx906 port, round 7: per-op GPU time of decode layers (BASALT_HEADBENCH).
+// include/basalt/core/kmark.hpp - gfx906 port: per-op GPU time of decode layers (BASALT_HEADBENCH).
 // A bench pass records an event between the ops of an uncaptured head/tail on its one stream; outside a pass a mark is a
 // single branch. Each card has its own events (an event belongs to the device it was created on).
 #pragma once

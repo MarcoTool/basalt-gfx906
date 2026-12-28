@@ -255,7 +255,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     // --diag-logits: a file's row i is the distribution the pick at token i came from, and a session owes
     // DecodeRequest::logits the logits of one row - the window's last - so a drafted window would leave the file's later
     // slots unwritten and its earlier ones the wrong position. One row per window keeps every row of the dump real.
-    // round 8 (diagnostic): BASALT_DIAG_TEACHER_WINDOWS=1 keeps a teacher run's windows (the expected text as drafts) with
+    // diagnostic: BASALT_DIAG_TEACHER_WINDOWS=1 keeps a teacher run's windows (the expected text as drafts) with
     // --diag-logits: every row goes through the T > 1 verify path and is written (n_write = T below), so its logits can be
     // compared with a --spec 0 dump of the same text
     static const bool teacher_windows = [] {

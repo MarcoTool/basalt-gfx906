@@ -1,7 +1,7 @@
 // win_exp_test [d_type] : verify-window shape of the grouped routed-expert call (native_expert_grouped_clamped) on
 // DeepSeek-V4.1-Flash experts (n_embd 5120, n_ff 2304, IQ1_S gate/up, IQ1_S or IQ2_XXS down), random IQ blocks.
 // 1. parity: a window of T tokens x 6 experts as ONE call (groups of several entries, the verify path) against T
-//    one-token calls (the decode path): bitwise equal rows expected with the g9 window kernel (BASALT_G906_EXPW=1),
+//    one-token calls (the decode path): bitwise equal rows expected with the gfx906 window kernel (BASALT_G906_EXPW=1),
 //    rel RMS printed either way.
 // 2. bench: us per window call for T = 1, 2, 3, 4, 6, 8 with cold weights (a different expert set every call).
 #include <hip/hip_runtime.h>
@@ -21,7 +21,7 @@ struct Plan {   // one call: groups (expert pointer, entry range), entries (outp
     unsigned long long ptr[NMAX];
     int32_t start[NMAX + 1];
     int32_t ng;
-    int32_t ng1 = 0, ng2 = 0;   // round 9 split: one-entry groups first, then the rest (WIN_SPLIT=1)
+    int32_t ng1 = 0, ng2 = 0;   // split: one-entry groups first, then the rest (WIN_SPLIT=1)
     int32_t dst[NMAX];
     int32_t tok[NMAX];
     int n_entries;
@@ -56,7 +56,7 @@ Plan window_plan(std::mt19937& rng, int T, const std::vector<int>& pool_ids, uin
     return p;
 }
 
-// round 9 (WIN_SPLIT=1): the same window with its one-entry groups first, for native_expert_grouped_clamped_split
+// (WIN_SPLIT=1): the same window with its one-entry groups first, for native_expert_grouped_clamped_split
 Plan split_plan(const Plan& w) {
     Plan p;
     std::memset(&p, 0, sizeof(p));
@@ -79,7 +79,7 @@ Plan split_plan(const Plan& w) {
     return p;
 }
 
-// round 9 (WIN_SPLIT=3): groups of at most 2 entries become one-entry groups (first), larger groups stay (after)
+// (WIN_SPLIT=3): groups of at most 2 entries become one-entry groups (first), larger groups stay (after)
 Plan hybrid_plan(const Plan& w) {
     Plan p;
     std::memset(&p, 0, sizeof(p));
@@ -106,7 +106,7 @@ Plan hybrid_plan(const Plan& w) {
     return p;
 }
 
-// round 9 (WIN_SPLIT=2): every entry its own group
+// (WIN_SPLIT=2): every entry its own group
 Plan expand_plan(const Plan& w) {
     Plan p;
     std::memset(&p, 0, sizeof(p));

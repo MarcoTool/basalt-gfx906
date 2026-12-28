@@ -69,13 +69,13 @@ Sizes sizes(CacheFormat f) {
     z.mws = (sparse_mqa_workspace_floats(kAttnMaxTokens, kTopK) + 64) * 4;
     z.cws = compress_batch_workspace_bytes(kSub);
     z.iws = kIndexBudget;
-    z.fixed = (size_t) (kAttnGroups * S + 16 + 4 * S + 8) * 4;   // each of the two sub-chunk sizes' index arrays (round 5: + the half)
+    z.fixed = (size_t) (kAttnGroups * S + 16 + 4 * S + 8) * 4;   // each of the two sub-chunk sizes' index arrays (+ the half)
     return z;
 }
 // per token of the chunk: positions, window bounds, both visible-row limits, top-k ids and count, candidates and count
 constexpr size_t kTokenBytes = 4 * (5 + kTopK + 1 + kMaxCandBlocks + 1);
 
-// gfx906 port, round 5: heads 32..63 of a split card's layers on the other card of the split, while this card runs heads
+// gfx906 port: heads 32..63 of a split card's layers on the other card of the split, while this card runs heads
 // 0..31 (BASALT_HEAD_SPLIT=0: off; chunks of fewer than BASALT_HEAD_SPLIT_MIN rows, default 512, stay on one card). Per
 // 1024-row sub-chunk this card sends (through pinned host memory: the cards have no peer path) q_b's input (q8), the
 // staged window rows, the top-k ids of an index-source layer and the compressed rows the other card has not seen; the
@@ -324,8 +324,8 @@ struct Helper {
             uint8_t*& c = comp1[(size_t) ks];
             if (!c) {
                 void* v = nullptr;
-                // r6: a layer's compressed rows are max_pos / ratio (+ the partial one), not max_pos: sizing every layer's copy
-                // for max_pos took (ratio - 1) / ratio of it for nothing and, at a 1M context, the second card's last ~1.4 GiB
+                // a layer's compressed rows are max_pos / ratio (+ the partial one), not max_pos: sizing every layer's copy
+                // for max_pos wastes (ratio - 1) / ratio of it and, at a 1M context, the second card's last ~1.4 GiB
                 const size_t layer_room = (size_t) (max_pos / ratio + 2) * rb;
                 if (core::ws_malloc(&v, std::min(layer_room, comp_room)) != hipSuccess) return false;
                 c = (uint8_t*) v;
@@ -539,7 +539,7 @@ private:
             bd[0] = 0;
             bd[1] = S;
             for (int g = 0; g <= kAttnGroups; ++g) bd[2 + g] = g * S;
-            int32_t* hh = bd + 16;   // round 5: heads 0..31's groups 0..3 (t * 4 + g), then their bounds
+            int32_t* hh = bd + 16;   // heads 0..31's groups 0..3 (t * 4 + g), then their bounds
             for (int g = 0; g < kAttnGroups / 2; ++g)
                 for (int t = 0; t < S; ++t) hh[(size_t) g * S + t] = t * (kAttnGroups / 2) + g;
             int32_t* hbd = hh + (size_t) (kAttnGroups / 2) * S;
@@ -713,7 +713,7 @@ private:
             sel = kTopK;
         }
         (void) pos_last;
-        if (!attend) return true;   // round 5: the head split runs the attention itself
+        if (!attend) return true;   // the head split runs the attention itself
 
         for (int l0 = 0; l0 < S; l0 += kMqaT) {
             MqaArgs a;
@@ -767,7 +767,7 @@ private:
     int32_t *d_pos_ = nullptr, *d_start_ = nullptr, *d_n_ = nullptr, *d_lim_[2] = {nullptr, nullptr}, *ids_ = nullptr,
             *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr, *ident_ = nullptr, *wo_ids_ = nullptr, *bounds_ = nullptr;
     basalt::prefill::mmq::Context ctx_;
-    // round 5: the head split
+    // the head split
     std::unique_ptr<Helper> helper_;
     bool helper_failed_ = false;
     int32_t *half_ids_ = nullptr, *half_bounds_ = nullptr;

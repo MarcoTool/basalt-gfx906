@@ -2209,8 +2209,8 @@ Flow SessionRequest::read_to(int64_t to) {
     const bool cap_span = can_yield || blocks_.size() > 64;
     const bool one_part = to - at < rt_.session().prefill_between_min_rows();
     // SVL1: rows live in host RAM only while the read is near them. A long re-read of a chat with hundreds of pictures
-    // would otherwise hold every picture at once (2026-12-15: 470 pictures, about 4.7 GB, with 1-2 GB free: the engine's
-    // RAM floor killed it). Pictures the read has passed drop their rows; the ones ahead load one span at a time.
+    // would otherwise hold every picture at once (470 pictures take about 4.7 GB; with 1-2 GB free the engine's
+    // RAM floor kills it). Pictures the read has passed drop their rows; the ones ahead load one span at a time.
     const auto lazy_window = [&]() -> bool {
         for (size_t k = 0; k < next_block_ && k < blocks_.size(); ++k)
             if (!blocks_[k].path.empty()) blocks_[k].rows.reset();

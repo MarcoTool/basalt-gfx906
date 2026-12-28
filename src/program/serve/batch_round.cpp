@@ -176,7 +176,7 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
     return slot_window_end(b, w);
 }
 
-// Round 9 (BASALT_SPEC_GATE, default on): whether the drafter runs for the next window is decided before it runs. After K windows in a
+// BASALT_SPEC_GATE (default on): whether the drafter runs for the next window is decided before it runs. After K windows in a
 // row whose own drafts took nothing (none accepted, or the policy verified none; K = BASALT_SPEC_GATE_K, default 3), the
 // slot drafts nothing for 16 tokens, then drafts one probe window: a probe that takes nothing doubles the pause (32, then
 // 64 at most), a probe with an accepted draft resumes. Prompt-lookup windows run while paused (they need no drafter).
@@ -184,7 +184,7 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
 namespace {
 int spec_gate_k() {
     static const int k = [] {
-        // on by default (r9: fixed-bench decode request 25.3/26.2 -> 29.5-33.0 tok/s server tg, realistic code/zh/en level);
+        // on by default (fixed-bench decode request 25.3/26.2 -> 29.5-33.0 tok/s server tg, realistic code/zh/en level);
         // BASALT_SPEC_GATE=0: the drafter runs every window
         const char* e = std::getenv("BASALT_SPEC_GATE");
         if (e && e[0] == '0') return 0;
