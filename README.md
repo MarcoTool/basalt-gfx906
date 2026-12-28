@@ -60,6 +60,27 @@ CLI, fp8 KV, 16,384-token chunks, 1017 file:
 |---|---|---|---|---|---|---|---|---|
 | Prefill | 523 | 939 | 1,081 | 1,160 | 1,177 | 1,147 | 1,056 | 897 |
 
+#### Concurrency (`--max-running N`)
+
+Server, `--spec 3`, 1017 file, measured on an earlier build of this fork (not re-measured on the current one). Output:
+N short prompts sent together, 400 generated tokens each, temperature 0, thinking off, second (warm) round. Prompt reads: one
+different prompt of about 16K tokens per request, all sent at once.
+
+| N | Decode per request (tok/s) | Decode, all requests (tok/s) | Time to first token, 16K prompts (s) |
+|---|---|---|---|
+| 1 | 40–42 | 40–42 | — |
+| 2 | 22.1 ¹ | 49–58 | 17.3 / 39.5 |
+| 3 | 14.6 / 16.3 / 25.8 | 54 | 18.4 / 47.3 / 65.4 |
+| 4 | 12.7–19.0 | 64 (peak) | 18.4 / 47.1 / 67.4 / 93.9 |
+
+¹ The request whose output overlapped the other's for its whole length.
+
+- Total output gains little past two requests. Probable cause, not profiled: requests in different conversations
+  route to different experts, so batching rows does not cut the CPU expert work.
+- Prompts are read one at a time, so time to first token grows with the queue. While a prompt is being read, the other
+  requests decode at about 9 tok/s (N = 4).
+- Load-time VRAM and RAM were the same with 4 slots as with 1 (`cuda0` 15.2 GiB, `cuda1` 15.9 GiB, RAM 84.7 GiB).
+
 #### Images
 
 A 1078×904 screenshot (596 image tokens): time to first token about 5.7 s for a new image, 0.33 s for the same image
@@ -103,6 +124,7 @@ unless it lives under `docs/gfx906/`.
 | Configuration | Notes |
 |---|---|
 | DeepSeek-V4.1-Flash-1214 UD-IQ1_S, 2× MI50, `--gpu-mode split`, `--kv fp8`, `--spec 3`, `--vision dynamic`, `--max-running 1`, 1M context | Reference setup; the settings used in this README |
+| Same, `--max-running 2`–`4` | Measured on the 1017 file with an earlier build; see [Concurrency](#concurrency---max-running-n) |
 | One MI50, MI60, other quants, other host RAM sizes | Not tested |
 | Any other model | Not built |
 
@@ -192,8 +214,8 @@ The server speaks the OpenAI and Anthropic APIs as upstream does.
 1. **No VMM on gfx906.** The KV pool and expert cache are one fixed allocation each. VRAM lent to the expert cache is not
    given back, so leave headroom with `--vram-reserve-mib` (2048 in the reference setup).
 2. **Decode is bound by the CPU experts.** Experts that do not fit in VRAM run on the CPU, and the GPU waits for them.
-3. **Concurrency does not scale well.** Prompts queue, and the checkpoint pool turns off when RAM runs short.
-   `--max-running 1` is the tested setting.
+3. **Concurrency does not scale well.** Total output was 49–58 tok/s with two requests, 54 with three and 64 at peak
+   with four, and prompts are read one at a time. See [Concurrency](#concurrency---max-running-n). The reference setup uses `--max-running 1`.
 4. **Set `BASALT_PARK_FLOOR_MIB`.** Without it, the serving RAM guard and the conversation cache take
    `--ram-reserve-mib` as their floor. That value is sized for loading and is never met again once the model is loaded
    on a 128 GB host, so the guard stays tripped: disk cache writes are refused and every request waits 30 s first. This
