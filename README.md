@@ -8,8 +8,13 @@
 
 ![llama.cpp vs Basalt-gfx906, same prompt](docs/gfx906/img/llamacpp-vs-basalt-gfx906.gif)
 
-Same model file, same 2× MI50, same prompt, real time: llama.cpp 1.2.0 ([mixa3607 gfx906 build](https://github.com/mixa3607/ML-gfx906),
-`--fit on`) decodes at 2.1 tok/s; Basalt-gfx906 decodes at 54.6 tok/s.
+Same model file, same 2× MI50, same prompt, real time. llama.cpp 1.2.0 ([mixa3607 gfx906 build](https://github.com/mixa3607/ML-gfx906),
+`--fit on`) vs Basalt-gfx906:
+
+| | llama.cpp | Basalt-gfx906 |
+|---|---|---|
+| Decode | 2.1 tok/s | **54.6 tok/s** |
+| Prefill, ~23K-token prompt | 4.1 tok/s | **1,039–1,063 tok/s** |
 
 In [dsh](clients/dsh/README.md), with its 22.5K-token system prompt, real time:
 
