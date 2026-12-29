@@ -6,6 +6,15 @@
 
 ## Overview
 
+![llama.cpp vs Basalt-gfx906, same prompt](docs/gfx906/img/llamacpp-vs-basalt-gfx906.gif)
+
+Same model file, same 2× MI50, same prompt, real time: llama.cpp 1.2.0 ([mixa3607 gfx906 build](https://github.com/mixa3607/ML-gfx906),
+`--fit on`) decodes at 2.1 tok/s; Basalt-gfx906 decodes at 54.6 tok/s.
+
+In [dsh](clients/dsh/README.md), with its 22.5K-token system prompt, real time:
+
+![Basalt-gfx906 in dsh](docs/gfx906/img/dsh-basalt-gfx906.gif)
+
 Recommended model: **DeepSeek-V4.1-Flash-1214 UD-IQ1_S** from
 [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), with its DSpark
 drafter and mmproj. DeepSeek-V4.1-Flash UD-IQ1_S on 2× MI50 32 GB, `--gpu-mode split`, fp8 KV, 1M-token context:
@@ -18,11 +27,6 @@ drafter and mmproj. DeepSeek-V4.1-Flash UD-IQ1_S on 2× MI50 32 GB, `--gpu-mode 
 | Prefill, full 1M prompt | **897 tok/s** |
 | Prompt with 60 screenshots (54,863 tokens) | **1,001–1,101 tok/s** |
 | KL divergence vs reference, fp8 KV | **≈ 0.010** |
-
-![llama.cpp vs Basalt-gfx906, same prompt](docs/gfx906/img/llamacpp-vs-basalt-gfx906.gif)
-
-Same model file, same 2× MI50, same prompt, real time: llama.cpp 1.2.0 ([mixa3607 gfx906 build](https://github.com/mixa3607/ML-gfx906),
-`--fit on`) decodes at 2.1 tok/s; Basalt-gfx906 decodes at 54.6 tok/s.
 
 Next to NVIDIA cards running upstream Basalt on the same model:
 
@@ -61,10 +65,6 @@ Prefill by prompt length, CLI, 16,384-token chunks:
   with fp16 KV.
 - Concurrency: with `--max-running N`, total decode is 49–58 tok/s at N = 2, 54 at N = 3 and 64 at N = 4 (peak);
   prompts are read one at a time.
-
-In [dsh](clients/dsh/README.md), with its 22.5K-token system prompt, real time:
-
-![Basalt-gfx906 in dsh](docs/gfx906/img/dsh-basalt-gfx906.gif)
 
 ## Test hardware
 
