@@ -231,7 +231,7 @@ docker run -d --name basalt-gfx906 --network host \
 | `--kv fp8` | A 1M context needs 1.0 GiB of KV, on card 0 only. |
 | `--vram-reserve-mib 2048` | Headroom, since the expert cache cannot shrink on gfx906 (no VMM). |
 | `--spec 3` | DSpark speculative decoding, 3 draft tokens. |
-| `--max-running 1` | One request at a time. `N` lets up to N requests decode together; the slots share a KV pool and each can reach `--max-context`. Load totals (0.1 GiB precision) were the same with 4 as with 1, though batch windows sized for N take more memory at start. Total output gains little past 2 and prompts are read one at a time; see [Concurrency](../../README.md#concurrency---max-running-n) in the README. |
+| `--max-running 1` | One request at a time. `N` lets up to N requests decode together; the slots share a KV pool and each can reach `--max-context`. Load totals (0.1 GiB precision) were the same with 4 as with 1, though batch windows sized for N take more memory at start. Total output gains little past 2 and prompts are read one at a time; see [Results](../../README.md#results) in the README. |
 | `--vision dynamic` | Vision encoder inside the engine (log shows `vision=gpu0`). The encoder is not resident by default and the mmproj bytes stay in host RAM. |
 
 A healthy load looks like: `loaded 115.8GiB 61.5s cuda0=15.7GiB cuda1=18.0GiB ram=82.1GiB`, then
