@@ -21,8 +21,8 @@ In [dsh](clients/dsh/README.md), with its 22.5K-token system prompt, real time:
 ![Basalt-gfx906 in dsh](docs/gfx906/img/dsh-basalt-gfx906.gif)
 
 Recommended model: **DeepSeek-V4.1-Flash-1214 UD-IQ1_S** from
-[unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), with its DSpark
-drafter and mmproj. DeepSeek-V4.1-Flash UD-IQ1_S on 2× MI50 32 GB, `--gpu-mode split`, fp8 KV, 1M-token context:
+[unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), with its
+[DSpark drafter](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/main/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf) and [mmproj](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/main/mmproj-F16.gguf). DeepSeek-V4.1-Flash UD-IQ1_S on 2× MI50 32 GB, `--gpu-mode split`, fp8 KV, 1M-token context:
 
 | Metric | 2× MI50 32 GB |
 |---|---|
@@ -87,8 +87,8 @@ Prefill by prompt length, CLI, 16,384-token chunks:
 
 | Model | Files | GPUs |
 |---|---|---|
-| DeepSeek-V4.1-Flash-1214 UD-IQ1_S | `UD-IQ1_S` (5 shards), `dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf`, `mmproj-F16.gguf` | 2× MI50 32 GB |
-| DeepSeek-V4.1-Flash-1017 UD-IQ1_S | `UD-IQ1_S` with its DSpark drafter and mmproj | 2× MI50 32 GB |
+| [DeepSeek-V4.1-Flash-1214 UD-IQ1_S](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) | [`UD-IQ1_S`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_S) (5 shards), [`dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/main/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf), [`mmproj-F16.gguf`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/main/mmproj-F16.gguf) | 2× MI50 32 GB |
+| [DeepSeek-V4.1-Flash-1017 UD-IQ1_S](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | [`UD-IQ1_S`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ1_S) (5 shards), [`dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf), [`mmproj-F16.gguf`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/mmproj-F16.gguf) | 2× MI50 32 GB |
 
 ## Requirements
 
@@ -133,7 +133,7 @@ full steps are in the [build guide](docs/gfx906/building.md).
 
 ## How it works
 
-- **Split mode across two cards.** Layers 0–19, the DSpark drafter, the KV cache and the vision encoder sit on the
+- **Split mode across two cards.** Layers 0–19, the [DSpark drafter](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/main/dspark/README.md), the KV cache and the vision encoder sit on the
   first card; layers 20–39 and the output head on the second. The remaining VRAM holds experts; the rest of the experts
   run on the CPU with Basalt's AVX2 kernel.
 - **gfx906 kernels.** `g906_mv` (decode matvec, Q5_K / Q6_K / Q8_0), `mmq_g906` (prompt-path MoE and dense with int8
@@ -179,7 +179,7 @@ port. Third-party code and licence texts are listed in [THIRD_PARTY_NOTICES.md](
 - **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)**, MIT License, © The ggml authors: the GGUF block layouts
   and the code the above derives from.
 - **[mixa3607/ML-gfx906](https://github.com/mixa3607/ML-gfx906)**, MIT License: the ROCm 7.14 gfx906 container image.
-- **[Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF)**: the UD-IQ1_S GGUFs, the DSpark drafter
+- **Unsloth** ([1214](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), [1017](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)): the UD-IQ1_S GGUFs, the DSpark drafter
   and the mmproj file.
 
 The model weights are not part of this repository; DeepSeek-V4.1-Flash is released by DeepSeek under the MIT License.
