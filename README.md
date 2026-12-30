@@ -8,7 +8,7 @@
 
 ![llama.cpp vs Basalt-gfx906, same prompt](docs/gfx906/img/llamacpp-vs-basalt-gfx906.gif)
 
-Same model file, same 2× MI50, same prompt, real time. llama.cpp 1.2.0 ([mixa3607 gfx906 build](https://github.com/mixa3607/ML-gfx906),
+Same model file, same 2× MI50, same coding prompt, real time. llama.cpp 1.2.0 ([mixa3607 gfx906 build](https://github.com/mixa3607/ML-gfx906),
 `--fit on`) vs Basalt-gfx906:
 
 | | llama.cpp | Basalt-gfx906 |
@@ -26,7 +26,8 @@ drafter and mmproj. DeepSeek-V4.1-Flash UD-IQ1_S on 2× MI50 32 GB, `--gpu-mode 
 
 | Metric | 2× MI50 32 GB |
 |---|---|
-| Decode, speculative (`--spec 3`) | **43–46 tok/s** |
+| Decode, speculative (`--spec 3`), code | **50–60 tok/s** |
+| Decode, speculative (`--spec 3`), English / Chinese text | **42–44 tok/s** |
 | Decode, plain (`--spec 0`) | **31.5 tok/s** |
 | Prefill, 128K prompt | **1,177 tok/s** |
 | Prefill, full 1M prompt | **897 tok/s** |
